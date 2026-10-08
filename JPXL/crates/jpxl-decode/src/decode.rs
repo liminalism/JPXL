@@ -676,6 +676,257 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<DecodedImage> {
 /// # Errors
 ///
 /// Allocation rejection for the transformed copy.
+/// Finishes a smoothed LF stage into display pixels at 1/8 resolution.
+///
+/// The full VarDCT tail (HfGlobal, pass groups, IDCT render waves, Annex J
+/// restoration, Annex K features, K.2 upsampling) is skipped outright: the
+/// gathered LF planes are already dequantized XYB, so only Annex L's colour
+/// finish runs, at LF size. Patches, splines and noise are ignored by design —
+/// an LF image is a preview, and the full decode remains the reference.
+fn finish_lf_frame(
+    lf_groups: &[LfGroupState],
+    geometry: &FrameGeometry,
+    header: &FrameHeader,
+    headers: &ImageHeaders,
+    guard: &mut AllocGuard,
+) -> Result<DecodedImage> {
+    let metadata = &headers.metadata;
+    let [x, y, b] = gather_lf_frame(lf_groups, geometry, guard)?;
+    let (width, height) = (x.width, x.height);
+    let mut planes = crate::vardct::render::ColourPlanes {
+        width,
+        height,
+        planes: [x.samples, y.samples, b.samples],
+    };
+    // L.1, mirrored from the full tail: Y'CbCr is already gamma-encoded,
+    // XYB goes through the opsin inverse and the transfer function.
+    if header.do_ycbcr {
+        crate::vardct::render::ycbcr_to_rgb(&mut planes);
+    } else {
+        crate::vardct::render::to_linear_srgb(&mut planes, &opsin_inverse(metadata));
+        apply_transfer_function(&mut planes, metadata)?;
+    }
+    let extra = crate::vardct::render::ExtraPlanes {
+        width,
+        height,
+        planes: Vec::new(),
+    };
+    assemble_float_at(planes, extra, metadata, width, height)
+}
+
+/// Whether an LF-only decode serves a `max_w × max_h` request for a
+/// `full_w × full_h` image: the request must actually downscale, and the LF
+/// grid must resolve at least half the requested pixels per long edge.
+///
+/// The 2× rule bounds how much smaller an LF-served thumbnail can be than a
+/// full-decode one (at most 2× per axis — 500×375 instead of 512×384 for a
+/// 4000×3000 photo at edge 512), while medium and small images keep the
+/// exact full path. Long edges only, so orientation swaps cannot flip it.
+#[must_use]
+pub fn lf_serves(full_w: u32, full_h: u32, max_w: u32, max_h: u32) -> bool {
+    let full_max = u64::from(full_w.max(full_h));
+    if full_max == 0 {
+        return false;
+    }
+    let want = u64::from(max_w.max(max_h)).min(full_max);
+    if want >= full_max {
+        // Nothing to gain by resolving less; stay exact.
+        return false;
+    }
+    want <= 2 * full_max.div_ceil(8)
+}
+
+/// Decodes the first displayed regular frame's LF image: a preview at 1/8
+/// resolution (`ceil(width / 8)` × `ceil(height / 8)` of the stored frame)
+/// without touching any HF section.
+///
+/// LF (`kLFFrame`) reference frames ahead of it are decoded normally — they
+/// are already LF-sized and a `kUseLfFrame` frame reads them back.
+/// `kReferenceOnly` frames are skipped without decoding: nothing an LF image
+/// keeps (no patches, no blending, no extra channels) can read them.
+///
+/// The result is a [`DecodedImage`] like [`decode`]'s, oriented and
+/// ICC-attached, with integer and unclipped float planes. It is *not*
+/// bit-identical to a downsampled full decode: HF detail, restoration
+/// filters and image features are absent by construction.
+///
+/// Anything LF cannot represent is a typed [`DecodeError::Unsupported`] —
+/// never wrong pixels — so callers fall back to [`decode`] plus a downsample:
+/// non-VarDCT frames, frames with extra channels (alpha lives in the HF
+/// sections' modular data), non-trivially blended frames, and every
+/// construct [`decode`] itself refuses.
+pub fn decode_lf(data: &[u8], limits: &Limits) -> Result<DecodedImage> {
+    let mut guard = AllocGuard::new(limits);
+    let extracted;
+    let codestream = if container::is_container(data) {
+        extracted = container::extract_codestream(data, &mut guard)?;
+        extracted.as_slice()
+    } else {
+        data
+    };
+
+    let mut reader = BitReader::new(codestream);
+    let headers = decode_image_headers_metered(&mut reader, limits, &mut guard)?;
+
+    // A.1, mirrored from `decode`: the ICC profile sits between the headers
+    // and the first frame with no alignment in between and must be consumed
+    // even though an LF image never applies it.
+    let icc_profile = if headers.metadata.colour_encoding.want_icc {
+        Some(crate::icc::read_icc_profile(&mut reader, &mut guard)?)
+    } else {
+        None
+    };
+
+    if headers.metadata.preview.is_some() {
+        return Err(unsupported("preview frames", "18181-1 A.1"));
+    }
+
+    // F.1: each frame is byte-aligned by ZeroPadToByte() before it is read.
+    reader.zero_pad_to_byte()?;
+    let mut cursor = usize::try_from(reader.total_bits_read() / 8)
+        .map_err(|_| unsupported("a codestream larger than the address space", "18181-1 A.1"))?;
+
+    let mut lf_frames: LfFrameSlots = [None, None, None, None];
+    let mut frames = 0u32;
+    loop {
+        frames += 1;
+        if u64::from(frames) > u64::from(limits.max_frames) {
+            return Err(DecodeError::Core(jpxl_core::JpxlError::LimitExceeded(
+                format!("codestream has more than {} frames", limits.max_frames),
+            )));
+        }
+        let rest = codestream
+            .get(cursor..)
+            .ok_or_else(|| unsupported("a truncated frame", "18181-1 F.1"))?;
+        let mut frame_reader = BitReader::new(rest);
+
+        let header = read_frame_header(
+            &mut frame_reader,
+            &headers.metadata,
+            headers.width(),
+            headers.height(),
+            limits,
+            &mut guard,
+        )?;
+        let geometry = FrameGeometry::from_header(
+            &header,
+            headers.width(),
+            headers.height(),
+            limits,
+            &mut guard,
+        )?;
+        let toc = read_toc(
+            &mut frame_reader,
+            geometry.num_sections(),
+            limits,
+            &mut guard,
+        )?;
+        let section_base = cursor
+            + usize::try_from(frame_reader.total_bits_read() / 8)
+                .map_err(|_| unsupported("an oversized TOC", "18181-1 F.3.3"))?;
+
+        if header.frame_type == FrameType::RegularFrame {
+            if header.encoding != Encoding::VarDct {
+                return Err(unsupported(
+                    "an LF preview of a non-VarDCT frame",
+                    "18181-1 G.1",
+                ));
+            }
+            if headers.metadata.num_extra() != 0 {
+                // Alpha rides the pass groups' modular data, which LF skips.
+                return Err(unsupported(
+                    "an LF preview with extra channels",
+                    "18181-1 G.4.2",
+                ));
+            }
+            // Any regular frame reached here is the first: LF returns below,
+            // so a second one is unreachable. Only a trivially blended
+            // first frame is its own image; anything else needs the full
+            // F.2 composite.
+            if !is_identity_blend(&header, &headers.metadata) {
+                return Err(unsupported(
+                    "an LF preview of a blended frame",
+                    "18181-1 F.2",
+                ));
+            }
+            check_supported_vardct(&header, &headers.metadata)?;
+
+            let modular_options = ModularOptions {
+                stream_index: 0,
+                bits_per_sample: headers.metadata.bit_depth.bits_per_sample(),
+                ..ModularOptions::level10()
+            };
+            let single = geometry.is_single_section();
+            let whole = section_slice(codestream, section_base, &toc, 0)?;
+            let mut single_reader = BitReader::new(whole);
+            let stage = decode_lf_stage(
+                codestream,
+                section_base,
+                &toc,
+                &geometry,
+                &header,
+                &headers,
+                &lf_frames,
+                single,
+                &mut single_reader,
+                modular_options,
+                &mut guard,
+            )?;
+            let image =
+                finish_lf_frame(&stage.lf_groups, &geometry, &header, &headers, &mut guard)?;
+            // D.3.2, mirrored from `decode`: orientation applies to the
+            // finished image, whole-image, at the very end.
+            let mut image = apply_orientation(image, headers.metadata.orientation, &mut guard)?;
+            image.icc_profile = icc_profile;
+            return Ok(image);
+        } else if header.frame_type == FrameType::LfFrame {
+            // F.2, mirrored from `decode`: recorded as
+            // `LFFrame[lf_level - 1]`, never displayed — but a later
+            // `kUseLfFrame` regular frame reads it back, so decode it.
+            let frame = decode_lf_frame(
+                codestream,
+                section_base,
+                &toc,
+                &geometry,
+                &header,
+                &headers,
+                limits,
+                &mut guard,
+            )?;
+            let slot = usize::try_from(header.lf_level)
+                .ok()
+                .and_then(|level| level.checked_sub(1))
+                .unwrap_or(usize::MAX);
+            *lf_frames
+                .get_mut(slot)
+                .ok_or_else(|| unsupported("an LF frame level past four", "18181-1 F.2"))? =
+                Some(frame);
+        } else if header.frame_type == FrameType::ReferenceOnly {
+            // F.2: parked unread. A reference frame exists for K.3 patches,
+            // blending sources and animation slots — all full-decode
+            // constructs an LF image never touches — so unlike `decode`
+            // there is nothing to decode it into. The cursor advance below
+            // still skips it exactly.
+        } else {
+            return Err(unsupported("kSkipProgressive frames", "18181-1 F.2"));
+        }
+
+        let total = usize::try_from(toc.total_size())
+            .map_err(|_| unsupported("an oversized frame", "18181-1 F.3.3"))?;
+        cursor = section_base
+            .checked_add(total)
+            .ok_or_else(|| unsupported("a frame that overruns the codestream", "18181-1 F.3.3"))?;
+        if header.is_last {
+            break;
+        }
+    }
+
+    Err(unsupported(
+        "a codestream with no regular frame",
+        "18181-1 A.1",
+    ))
+}
+
 fn apply_orientation(
     image: DecodedImage,
     orientation: Orientation,
@@ -2492,64 +2743,46 @@ fn render_group_varblocks(
     Ok(rendered)
 }
 
-/// Decodes one `kVarDCT` frame (Table F.1's four section kinds) into planes.
+/// Output of the LF stage of a kVarDCT frame: the smoothed LF groups plus
+/// everything the HF passes still need. [`decode_vardct_frame`] continues
+/// with HfGlobal; an LF-only decode finishes the smoothed groups directly
+/// at 1/8 resolution instead.
+struct LfStageOutput {
+    lf_groups: Vec<LfGroupState>,
+    patches: crate::frame::patches::PatchDictionary,
+    noise_params: Option<crate::frame::noise::NoiseParams>,
+    vardct: crate::vardct::quantizer::LfGlobalVarDct,
+    global_tree: Option<crate::modular::GlobalTree>,
+    ec_partial: crate::modular::PartialModular,
+    use_lf_frame: bool,
+}
+
+/// LfGlobal (G.1), the LfGroup sections (G.2) and I.5.2's frame-wide LF
+/// smoothing: the shared prefix of a full VarDCT decode and an LF-only one.
 ///
-/// The section walk mirrors [`decode_modular_frame`]'s, with the two
-/// differences that make VarDCT a different pipeline rather than a variant:
-/// `LfGlobal` carries three extra bundles (I.2.1–I.2.3), and the `HfGlobal`
-/// section — which a modular frame leaves empty — carries the dequantization
-/// matrices and the per-pass coefficient orders and histograms.
-#[expect(
-    clippy::too_many_lines,
-    reason = "this is Table F.1 read top to bottom; splitting it would hide \
-              the one thing a reader needs to see, which is the order the \
-              sections are consumed in"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the frame layer needs all of this; a bundle struct would only \
-              move the argument list somewhere less visible"
-)]
-fn decode_vardct_frame(
-    codestream: &[u8],
+/// For single-section frames `single_reader` is advanced through the LF
+/// structures in place; the caller continues it into HfGlobal.
+#[allow(clippy::too_many_arguments)]
+fn decode_lf_stage<'a>(
+    codestream: &'a [u8],
     base: usize,
     toc: &Toc,
     geometry: &FrameGeometry,
     header: &FrameHeader,
     headers: &ImageHeaders,
-    references: &ReferenceSlots,
     lf_frames: &LfFrameSlots,
-    frame_seed: NoiseFrameSeed,
+    single: bool,
+    single_reader: &mut BitReader<'a>,
+    modular_options: ModularOptions,
     guard: &mut AllocGuard,
-) -> Result<DecodedImage> {
+) -> Result<LfStageOutput> {
     use crate::vardct::cfl::CflFactors;
-    use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
-    use crate::vardct::hf_coeff::{
-        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group, read_hf_passes,
-    };
     use crate::vardct::hf_meta::{place_varblocks, read_hf_metadata};
     use crate::vardct::lf::{dequantize_lf, read_lf_quant};
     use crate::vardct::quantizer::{read_lf_channel_dequantization, read_lf_global_vardct};
-    use crate::vardct::render;
 
     let metadata = &headers.metadata;
-    check_supported_vardct(header, metadata)?;
 
-    let modular_options = ModularOptions {
-        stream_index: 0,
-        bits_per_sample: metadata.bit_depth.bits_per_sample(),
-        ..ModularOptions::level10()
-    };
-
-    let single = geometry.is_single_section();
-    let whole = section_slice(codestream, base, toc, 0)?;
-    let mut single_reader = BitReader::new(whole);
-
-    // G.1.3's channel list for a kVarDCT frame is the extra channels alone:
-    // `num_channels = num_extra`, with the `+ 1` or `+ 3` colour channels only
-    // for kModular. They ride the same three sub-bitstreams a modular frame's
-    // channels do (G.1.3, G.2.3, G.4.2), interleaved into the sections the
-    // VarDCT structures already occupy.
     let (ec_specs, _) = initial_channels(header, metadata, geometry)?;
     let group_dim = geometry.group_dim();
 
@@ -2557,7 +2790,7 @@ fn decode_vardct_frame(
     let (patches, noise_params, lf_dequant, vardct, global_tree, mut ec_partial) = {
         let mut owned;
         let reader: &mut BitReader<'_> = if single {
-            &mut single_reader
+            &mut *single_reader
         } else {
             owned = BitReader::new(section_slice(codestream, base, toc, 0)?);
             &mut owned
@@ -2620,7 +2853,6 @@ fn decode_vardct_frame(
     };
 
     let ec_first_undecoded = ec_partial.first_undecoded();
-    let ec_nb_meta = ec_partial.header().layout().nb_meta_channels;
 
     let multipliers = vardct.quantizer.lf_multipliers(&lf_dequant);
     let smoothing = header.flags.adaptive_lf_smoothing();
@@ -2649,7 +2881,7 @@ fn decode_vardct_frame(
             .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
         let mut owned;
         let reader: &mut BitReader<'_> = if single {
-            &mut single_reader
+            &mut *single_reader
         } else {
             owned = BitReader::new(section_slice(
                 codestream,
@@ -2745,6 +2977,104 @@ fn decode_vardct_frame(
     if smoothing && !use_lf_frame {
         smooth_lf_image(&mut lf_groups, geometry, &multipliers, guard)?;
     }
+
+    Ok(LfStageOutput {
+        lf_groups,
+        patches,
+        noise_params,
+        vardct,
+        global_tree,
+        ec_partial,
+        use_lf_frame,
+    })
+}
+
+/// Decodes one `kVarDCT` frame (Table F.1's four section kinds) into planes.
+///
+/// The section walk mirrors [`decode_modular_frame`]'s, with the two
+/// differences that make VarDCT a different pipeline rather than a variant:
+/// `LfGlobal` carries three extra bundles (I.2.1–I.2.3), and the `HfGlobal`
+/// section — which a modular frame leaves empty — carries the dequantization
+/// matrices and the per-pass coefficient orders and histograms.
+///
+/// The LF prefix lives in [`decode_lf_stage`], shared with LF-only decoding;
+/// what remains here is HfGlobal, the pass groups, and the render tail.
+#[expect(
+    clippy::too_many_lines,
+    reason = "this is Table F.1 read top to bottom; splitting it would hide \
+              the one thing a reader needs to see, which is the order the \
+              sections are consumed in"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the frame layer needs all of this; a bundle struct would only \
+              move the argument list somewhere less visible"
+)]
+fn decode_vardct_frame(
+    codestream: &[u8],
+    base: usize,
+    toc: &Toc,
+    geometry: &FrameGeometry,
+    header: &FrameHeader,
+    headers: &ImageHeaders,
+    references: &ReferenceSlots,
+    lf_frames: &LfFrameSlots,
+    frame_seed: NoiseFrameSeed,
+    guard: &mut AllocGuard,
+) -> Result<DecodedImage> {
+    use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
+    use crate::vardct::hf_coeff::{
+        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group, read_hf_passes,
+    };
+    use crate::vardct::render;
+
+    let metadata = &headers.metadata;
+    check_supported_vardct(header, metadata)?;
+
+    let modular_options = ModularOptions {
+        stream_index: 0,
+        bits_per_sample: metadata.bit_depth.bits_per_sample(),
+        ..ModularOptions::level10()
+    };
+
+    let single = geometry.is_single_section();
+    let whole = section_slice(codestream, base, toc, 0)?;
+    let mut single_reader = BitReader::new(whole);
+
+    // G.1.3's channel list for a kVarDCT frame is the extra channels alone:
+    // `num_channels = num_extra`, with the `+ 1` or `+ 3` colour channels only
+    // for kModular. They ride the same three sub-bitstreams a modular frame's
+    // channels do (G.1.3, G.2.3, G.4.2), interleaved into the sections the
+    // VarDCT structures already occupy.
+    let group_dim = geometry.group_dim();
+
+    // LfGlobal, the LfGroup sections and I.5.2's smoothing: the shared
+    // prefix of a full decode and an LF-only one.
+    let LfStageOutput {
+        lf_groups,
+        patches,
+        noise_params,
+        vardct,
+        global_tree,
+        mut ec_partial,
+        use_lf_frame,
+    } = decode_lf_stage(
+        codestream,
+        base,
+        toc,
+        geometry,
+        header,
+        headers,
+        lf_frames,
+        single,
+        &mut single_reader,
+        modular_options,
+        guard,
+    )?;
+
+    let ec_first_undecoded = ec_partial.first_undecoded();
+    let ec_nb_meta = ec_partial.header().layout().nb_meta_channels;
+    let num_lf_groups = geometry.num_lf_groups();
 
     // ---- HfGlobal (G.3) --------------------------------------------------
     //
@@ -3243,13 +3573,24 @@ fn lf_frame_slot<'a>(
 ///
 /// A limit error if the frame-wide LF image exceeds the allocation budget, or
 /// [`DecodeError::FieldOutOfRange`] if the three planes disagree in shape.
-fn smooth_lf_image(
-    lf_groups: &mut [LfGroupState],
+/// One LF group's origin in the 1/8 frame image. An LF group rectangle starts
+/// at a multiple of `8 * group_dim`, so the division is exact.
+fn lf_image_origin(geometry: &FrameGeometry, index: usize) -> Result<(u32, u32)> {
+    let rect = geometry
+        .lf_group_rect(index as u64)
+        .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+    Ok((rect.x0 / 8, rect.y0 / 8))
+}
+
+/// Gathers the per-group dequantized LF planes into one frame-wide image at
+/// 1/8 resolution: the [X, Y, B] planes I.5.2 smooths, and the image an
+/// LF-only decode finishes directly.
+fn gather_lf_frame(
+    lf_groups: &[LfGroupState],
     geometry: &FrameGeometry,
-    multipliers: &crate::vardct::quantizer::LfDequantMultipliers,
     guard: &mut AllocGuard,
-) -> Result<()> {
-    use crate::vardct::lf::{DequantPlane, adaptive_smoothing};
+) -> Result<[crate::vardct::lf::DequantPlane; 3]> {
+    use crate::vardct::lf::DequantPlane;
 
     let width = geometry.width().div_ceil(8);
     let height = geometry.height().div_ceil(8);
@@ -3257,16 +3598,6 @@ fn smooth_lf_image(
         .checked_mul(height as usize)
         .ok_or_else(|| unsupported("an oversized LF image", "18181-1 I.5.2"))?;
     guard.charge(cells as u64 * 4 * 3)?;
-
-    // The LF group's block origin, for both the gather and the scatter. An LF
-    // group rectangle starts at a multiple of `8 * group_dim`, so the division
-    // is exact.
-    let origin = |index: usize| -> Result<(u32, u32)> {
-        let rect = geometry
-            .lf_group_rect(index as u64)
-            .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
-        Ok((rect.x0 / 8, rect.y0 / 8))
-    };
 
     let mut planes = [
         DequantPlane {
@@ -3286,7 +3617,7 @@ fn smooth_lf_image(
         },
     ];
     for (index, state) in lf_groups.iter().enumerate() {
-        let (x0, y0) = origin(index)?;
+        let (x0, y0) = lf_image_origin(geometry, index)?;
         for (c, source) in [&state.lf.x, &state.lf.y, &state.lf.b]
             .into_iter()
             .enumerate()
@@ -3310,13 +3641,18 @@ fn smooth_lf_image(
             }
         }
     }
+    Ok(planes)
+}
 
-    let [fx, fy, fb] = &planes;
-    let (sx, sy, sb) = adaptive_smoothing(fx, fy, fb, multipliers)?;
-    let smoothed = [sx, sy, sb];
-
+/// Scatters a smoothed frame-wide LF image back into the per-group planes
+/// the HF passes read.
+fn scatter_lf_frame(
+    lf_groups: &mut [LfGroupState],
+    geometry: &FrameGeometry,
+    smoothed: &[crate::vardct::lf::DequantPlane; 3],
+) -> Result<()> {
     for (index, state) in lf_groups.iter_mut().enumerate() {
-        let (x0, y0) = origin(index)?;
+        let (x0, y0) = lf_image_origin(geometry, index)?;
         for (c, dest) in [&mut state.lf.x, &mut state.lf.y, &mut state.lf.b]
             .into_iter()
             .enumerate()
@@ -3338,6 +3674,20 @@ fn smooth_lf_image(
         }
     }
     Ok(())
+}
+
+fn smooth_lf_image(
+    lf_groups: &mut [LfGroupState],
+    geometry: &FrameGeometry,
+    multipliers: &crate::vardct::quantizer::LfDequantMultipliers,
+    guard: &mut AllocGuard,
+) -> Result<()> {
+    use crate::vardct::lf::adaptive_smoothing;
+
+    let planes = gather_lf_frame(lf_groups, geometry, guard)?;
+    let [fx, fy, fb] = &planes;
+    let (sx, sy, sb) = adaptive_smoothing(fx, fy, fb, multipliers)?;
+    scatter_lf_frame(lf_groups, geometry, &[sx, sy, sb])
 }
 
 /// G.2.2's substitution: one LF group's worth of `LFFrame[...]`.
@@ -3573,6 +3923,26 @@ fn assemble_float(
     metadata: &ImageMetadata,
     geometry: &FrameGeometry,
 ) -> Result<DecodedImage> {
+    assemble_float_at(
+        planes,
+        extra,
+        metadata,
+        geometry.upsampled_width(),
+        geometry.upsampled_height(),
+    )
+}
+
+/// Quantizes finished float planes into a [`DecodedImage`] at an explicit
+/// output size: the frame's upsampled size for a full decode, the 1/8 LF
+/// grid for an LF-only one. Both paths share the quantization, the G.1.3
+/// channel order, and the unclipped float planes.
+fn assemble_float_at(
+    planes: crate::vardct::render::ColourPlanes,
+    extra: crate::vardct::render::ExtraPlanes,
+    metadata: &ImageMetadata,
+    width: u32,
+    height: u32,
+) -> Result<DecodedImage> {
     let num_colour = if metadata.colour_encoding.is_grey() {
         1
     } else {
@@ -3588,19 +3958,16 @@ fn assemble_float(
     };
     let max = full_scale(bits);
 
-    let (width, height) = (planes.width, planes.height);
-    // Colour and extra planes reach this point at the frame's *upsampled*
-    // size, by two different routes: the colour planes through `upsample_colour`
-    // after Annex J, the extra channels inside `extra_channel_planes` at their
-    // own L.4 factor. The two factors differ (F.2 only requires
-    // `ec_upsampling << dim_shift >= upsampling`), so agreeing here is a
-    // conclusion, not an invariant of the types — and every plane below is
-    // sized from `width`/`height` alone. Check it rather than truncate an
-    // extra channel silently.
-    let expected = (geometry.upsampled_width(), geometry.upsampled_height());
-    if (width, height) != expected || (extra.width, extra.height) != expected {
+    // Colour and extra planes reach this point at the output size by two
+    // different routes (a full decode: `upsample_colour` after Annex J for
+    // colour, `extra_channel_planes` at its own L.4 factor for the rest; an
+    // LF decode: the 1/8 grid for both). Agreeing here is a conclusion, not
+    // an invariant of the types — and every plane below is sized from
+    // `width`/`height` alone. Check it rather than truncate silently.
+    let expected = (width, height);
+    if (planes.width, planes.height) != expected || (extra.width, extra.height) != expected {
         return Err(DecodeError::out_of_range(
-            "plane size against the frame's upsampled size",
+            "plane size against the output size",
             "K.2",
             u64::from(extra.width),
         ));
@@ -3642,11 +4009,11 @@ fn assemble_float(
     }
 
     Ok(DecodedImage {
-        // The frame's *output* size: K.2 has already run on both the colour
-        // and the extra planes, so this is `geometry.width()` only when
-        // `upsampling == 1`.
-        width: geometry.upsampled_width(),
-        height: geometry.upsampled_height(),
+        // The caller's output size: the frame's upsampled size for a full
+        // decode (K.2 has already run on both the colour and the extra
+        // planes), the 1/8 LF grid for an LF-only one.
+        width,
+        height,
         planes: integer_planes,
         num_colour_channels: num_colour,
         icc_profile: None,

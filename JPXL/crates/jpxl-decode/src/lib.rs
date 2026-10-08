@@ -29,6 +29,11 @@
 //!   `upsampling` and `ec_upsampling`), K.3 patches, and Annex L colour
 //!   transforms.
 //!
+//! * LF-only previews: [`decode_lf`] decodes a VarDCT frame's LF image at 1/8
+//!   resolution without touching any HF section. Anything LF cannot represent
+//!   is a typed `Unsupported` so callers fall back to [`decode`] plus a
+//!   downsample.
+//!
 //! Not implemented: J.2 simple upsampling (`do_YCbCr` chroma subsampling),
 //! YCbCr reconstruction, splines, noise, animation, and upsampling in a
 //! `kModular` frame. Each is a typed [`DecodeError::Unsupported`] naming its
@@ -78,12 +83,14 @@ pub mod icc;
 pub mod modular;
 pub(crate) mod parallel;
 pub mod signature;
+#[cfg(feature = "thumb")]
+pub mod thumb;
 pub mod vardct;
 
 #[cfg(test)]
 mod testsupport;
 
-pub use decode::{DecodedImage, Plane, decode};
+pub use decode::{DecodedImage, Plane, decode, decode_lf, lf_serves};
 pub use error::{DecodeError, Result};
 pub use headers::{ImageHeaders, ImageMetadata, Orientation, SizeHeader, decode_image_headers};
 pub use icc::{IccError, extract_icc_profile};

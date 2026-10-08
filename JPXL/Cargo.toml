@@ -37,6 +37,12 @@ jpxl-conformance = { path = "crates/jpxl-conformance", version = "0.3.0" }
 jpxl = { path = "crates/jpxl", version = "0.3.0" }
 jpxl-perceptual = { path = "crates/jpxl-perceptual", version = "0.3.0" }
 jpxl-plan-render = { path = "crates/jpxl-plan-render", version = "0.3.0" }
+# Thumbnail fast path only (`jpxl-decode/thumb`, default-off): one full decode
+# then a premultiplied-alpha FIR downscale. Pinned exact: the resize kernel is
+# display output, not conformance output, and must not drift under callers.
+# Same terms as ssimulacra2 below — it pulls thiserror/num-traits/cfg-if, so
+# AGENTS.md §6 keeps it off the default path (decision in docs/PLAN.md).
+fast_image_resize = "=6.0.0"
 # Coarse group/section parallelism (EncodeResources ordered_map).
 rayon = "1.10"
 # Portable SIMD for leaf kernels (DCT butterflies, Gaborish, quantize).

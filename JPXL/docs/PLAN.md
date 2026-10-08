@@ -115,6 +115,15 @@ Do not add these without a decision recorded here first:
 - Perceptual metrics, encoder rate/distortion search, effort levels
 - Splines and noise synthesis (patches likewise, until slice 8 is stable)
 
+## Dependency decisions (AGENTS.md §6)
+
+- **`fast_image_resize =6.0.0`, optional behind `jpxl-decode/thumb`, default-off
+  (admitted 2026-10-08).** The thumbnail fast path (`crate::thumb`) is one full
+  decode plus a premultiplied-alpha box downscale — display output, never
+  on the conformance path. Same terms as the harness metrics: the crate pulls
+  thiserror/num-traits/cfg-if transitively, so the default build must not fetch
+  it. Pinned exact so the resize kernel cannot drift under callers.
+
 ## Admitted formerly-out-of-scope items
 
 - **Threading and SIMD in the decoder (admitted 2026-10-06).** The VarDCT

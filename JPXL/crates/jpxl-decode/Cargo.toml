@@ -15,11 +15,17 @@ default = []
 # Forwards to jpxl-bitstream's field tracing, so a mis-parsed header can be
 # localised to the bit at which it diverged.
 trace = ["jpxl-bitstream/trace"]
+# Thumbnail fast path (`crate::thumb`): full decode once, then a
+# premultiplied-alpha FIR downscale. Default-off per AGENTS.md §6 (decision in
+# docs/PLAN.md): fast_image_resize pulls thiserror transitively, which the
+# normative crates ban from the default path.
+thumb = ["dep:fast_image_resize"]
 
 [dependencies]
 jpxl-bitstream.workspace = true
 jpxl-core.workspace = true
 jpxl-entropy.workspace = true
+fast_image_resize = { workspace = true, optional = true }
 
 [dev-dependencies]
 jpxl-conformance.workspace = true
