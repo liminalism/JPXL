@@ -97,7 +97,7 @@ fn quality_100_routes_to_lossless() {
         "score 100 routes to lossless: {stdout}"
     );
     assert!(
-        stdout.contains("metric=ssimulacra2-jpxl-1"),
+        stdout.contains("metric=ssimulacra2-jpxl-2"),
         "the metric version is reported: {stdout}"
     );
     assert!(output.exists() && output.metadata().map(|m| m.len()).unwrap_or(0) > 0);
@@ -121,16 +121,17 @@ fn conflicting_targets_rejected() {
     assert!(stderr.contains("one lossy target"), "{stderr}");
 }
 
-/// The 64x64 gradient tops out below 99.5 on this metric, so `--quality
-/// 99.5 --effort fast` is a deterministic miss. Without a fallback the CLI
-/// must fail, exit 1, and leave no output file behind.
+/// The 64x64 gradient tops out below 99.99 on this metric (8-bit sRGB + XYB
+/// float precision floor), so `--quality 99.99 --effort fast` is a
+/// deterministic miss. Without a fallback the CLI must fail, exit 1, and leave
+/// no output file behind.
 #[test]
 fn an_unmet_quality_refuses_by_default_and_writes_nothing() {
     let (input, output) = fixture("quality_refused", 64, 64);
     let out = encode(
         &input,
         &output,
-        &["--effort", "fast", "--quality", "99.5", "--threads", "1"],
+        &["--effort", "fast", "--quality", "99.99", "--threads", "1"],
     );
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -154,7 +155,7 @@ fn quality_fallback_lossless_emits_and_says_so() {
             "--effort",
             "fast",
             "--quality",
-            "99.5",
+            "99.99",
             "--quality-fallback",
             "lossless",
             "--threads",
@@ -187,7 +188,7 @@ fn quality_fallback_best_effort_emits_the_under_target_stream() {
             "--effort",
             "fast",
             "--quality",
-            "99.5",
+            "99.99",
             "--quality-fallback",
             "best-effort",
             "--threads",

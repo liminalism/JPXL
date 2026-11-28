@@ -104,6 +104,17 @@ pub const ROUTE_MAX_COLOURS: u32 = 65_536;
 /// gap images peaked at one per ~119 pixels; photographs sit far denser).
 pub const ROUTE_MIN_PIXELS_PER_COLOUR: u64 = 50;
 
+/// Minimum share of 32x32 cells with dense crisp grain-free edges required to
+/// route a colour-sparse frame as [`ContentClass::TextUiLineArt`].
+pub const ROUTE_MIN_CRISP_SHARE: f32 = 0.01;
+
+/// Minimum share of `TextLike` cells sufficient to route a colour-sparse frame.
+pub const ROUTE_MIN_TEXTLIKE_SHARE: f32 = 0.005;
+
+/// Minimum share of structured (`TextLike` or `DirectionalEdge`) cells when
+/// accompanied by at least one crisp cell.
+pub const ROUTE_MIN_STRUCTURED_SHARE: f32 = 0.10;
+
 // --- 32x32-cell classification, ported from bpg-rs still265::preanalysis
 // (operator-owned code). Same thresholds, 8-bit units / q8 shares. ---
 
@@ -172,7 +183,7 @@ pub fn classify_srgb16(width: u32, height: u32, rgb: &[u16], bits_per_sample: u3
 fn classify_impl(width: u32, height: u32, pixel: impl Fn(usize) -> [u8; 3]) -> ContentHint {
     let start = Instant::now();
     let pixels = u64::from(width) * u64::from(height);
-    let (unique_colours, census_capped) =
+    let (unique_colours, census_capped, grayscale) =
         colour_census(usize::try_from(pixels).unwrap_or(usize::MAX), &pixel);
 
     let sparse = !census_capped
@@ -189,7 +200,19 @@ fn classify_impl(width: u32, height: u32, pixel: impl Fn(usize) -> [u8; 3]) -> C
         textlike_share = stats.textlike_share;
         structured_share = stats.structured_share;
         crisp_share = stats.crisp_share;
-        ContentClass::TextUiLineArt
+        let has_ui_structure = crisp_share >= ROUTE_MIN_CRISP_SHARE
+            || textlike_share >= ROUTE_MIN_TEXTLIKE_SHARE
+            || (structured_share >= ROUTE_MIN_STRUCTURED_SHARE && crisp_share > 0.0);
+        if has_ui_structure {
+            ContentClass::TextUiLineArt
+        } else if grayscale && unique_colours > 32 {
+            // An 8-bit grayscale photograph has at most 256 unique [v, v, v]
+            // triples, so it never saturates `CENSUS_CAP`. Without crisp UI
+            // structure it is photographic, not palette line art.
+            ContentClass::PhotoLike
+        } else {
+            ContentClass::Unknown
+        }
     } else {
         ContentClass::Unknown
     };
@@ -205,12 +228,15 @@ fn classify_impl(width: u32, height: u32, pixel: impl Fn(usize) -> [u8; 3]) -> C
     }
 }
 
-/// Counts unique RGB triples into a 2^24-bit set, stopping at [`CENSUS_CAP`].
-fn colour_census(pixels: usize, pixel: &impl Fn(usize) -> [u8; 3]) -> (u32, bool) {
+/// Counts unique RGB triples into a 2^24-bit set, stopping at [`CENSUS_CAP`],
+/// while tracking whether all visited pixels had `R == G == B`.
+fn colour_census(pixels: usize, pixel: &impl Fn(usize) -> [u8; 3]) -> (u32, bool, bool) {
     let mut seen = vec![0u64; (1usize << 24) / 64];
     let mut count = 0u32;
+    let mut grayscale = true;
     for i in 0..pixels {
         let px = pixel(i);
+        grayscale &= px[0] == px[1] && px[1] == px[2];
         let key = (usize::from(px[0]) << 16) | (usize::from(px[1]) << 8) | usize::from(px[2]);
         let word = key >> 6;
         let bit = 1u64 << (key & 63);
@@ -222,11 +248,11 @@ fn colour_census(pixels: usize, pixel: &impl Fn(usize) -> [u8; 3]) -> (u32, bool
             *slot |= bit;
             count += 1;
             if count >= CENSUS_CAP {
-                return (count, true);
+                return (count, true, grayscale);
             }
         }
     }
-    (count, false)
+    (count, false, grayscale)
 }
 
 struct CellStats {
@@ -485,6 +511,26 @@ mod tests {
         let hint = classify_srgb8(256, 256, &rgb);
         assert!(!hint.census_capped);
         assert_eq!(hint.class, ContentClass::Unknown);
+    }
+
+    #[test]
+    fn an_eight_bit_grayscale_photograph_is_not_misclassified_as_text_ui() {
+        let (w, h) = (256usize, 256usize);
+        let mut state = 0x1234_5678u32;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let grain = ((state >> 28) as i32) - 8;
+                let base = ((x * 180 / w) + (y * 60 / h)) as i32;
+                let g = (base + grain).clamp(0, 255) as u8;
+                rgb.extend_from_slice(&[g, g, g]);
+            }
+        }
+        let hint = classify_srgb8(w as u32, h as u32, &rgb);
+        assert!(hint.unique_colours <= 256);
+        assert_ne!(hint.class, ContentClass::TextUiLineArt);
+        assert_eq!(hint.class, ContentClass::PhotoLike);
     }
 
     #[test]

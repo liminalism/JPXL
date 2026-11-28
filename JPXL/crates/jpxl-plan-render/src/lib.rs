@@ -467,6 +467,16 @@ impl DepthClassifier {
     }
 }
 
+/// Final colour-stage output domain for [`PlanRenderer::render_inner`].
+enum RenderOutput<'a> {
+    /// Convert linear sRGB to gamma-encoded sRGB (`[0, 1]` nominal).
+    EncodedSrgb,
+    /// Quantize through `bits`-deep integer sRGB and re-linearise.
+    LinearAtDepth(&'a DepthClassifier),
+    /// Leave unquantized linear-light binary32 sRGB floats untouched.
+    LinearFloat,
+}
+
 /// Wall time of one render's stages, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RenderTimings {
@@ -683,11 +693,21 @@ impl PlanRenderer {
         bits: u32,
         executor: &EncodeExecutor,
     ) -> Result<(u32, u32, [Vec<f32>; NUM_CHANNELS])> {
+        if bits >= 32 {
+            let (frame, _) =
+                self.render_inner(pixels, Some(executor), RenderOutput::LinearFloat, false)?;
+            return Ok((frame.width, frame.height, frame.planes));
+        }
         let classifier = match self.depth.take() {
             Some(classifier) if classifier.bits == bits => classifier,
             _ => DepthClassifier::new(bits),
         };
-        let rendered = self.render_inner(pixels, Some(executor), Some(&classifier), false);
+        let rendered = self.render_inner(
+            pixels,
+            Some(executor),
+            RenderOutput::LinearAtDepth(&classifier),
+            false,
+        );
         self.depth = Some(classifier);
         let (frame, _) = rendered?;
         Ok((frame.width, frame.height, frame.planes))
@@ -718,11 +738,26 @@ impl PlanRenderer {
         bits: u32,
         executor: &EncodeExecutor,
     ) -> Result<(u32, u32, [Vec<f32>; NUM_CHANNELS])> {
+        if pixels.plan().extensions.is_some() {
+            return Err(RenderError::Unsupported(
+                "decimated surrogate render with Annex K extensions",
+            ));
+        }
+        if bits >= 32 {
+            let (frame, _) =
+                self.render_inner(pixels, Some(executor), RenderOutput::LinearFloat, true)?;
+            return Ok((frame.width, frame.height, frame.planes));
+        }
         let classifier = match self.depth.take() {
             Some(classifier) if classifier.bits == bits => classifier,
             _ => DepthClassifier::new(bits),
         };
-        let rendered = self.render_inner(pixels, Some(executor), Some(&classifier), true);
+        let rendered = self.render_inner(
+            pixels,
+            Some(executor),
+            RenderOutput::LinearAtDepth(&classifier),
+            true,
+        );
         self.depth = Some(classifier);
         let (frame, _) = rendered?;
         Ok((frame.width, frame.height, frame.planes))
@@ -738,19 +773,19 @@ impl PlanRenderer {
         pixels: &ValidatedPixelPlan,
         executor: Option<&EncodeExecutor>,
     ) -> Result<(RenderedFrame, RenderTimings)> {
-        self.render_inner(pixels, executor, None, false)
+        self.render_inner(pixels, executor, RenderOutput::EncodedSrgb, false)
     }
 
     /// The full render pipeline. The colour stage ends in the signalled sRGB
-    /// encoding by default; with `linear_at_depth` it instead classifies each
+    /// encoding by default; with `LinearAtDepth` it instead classifies each
     /// linear sample against the thresholds and takes the level's linear
-    /// value from the table, and the returned frame's planes hold those
-    /// depth-quantized linear samples rather than the signalled encoding.
+    /// value from the table, and with `LinearFloat` it leaves binary32 linear
+    /// light unquantized.
     fn render_inner(
         &mut self,
         pixels: &ValidatedPixelPlan,
         executor: Option<&EncodeExecutor>,
-        linear_at_depth: Option<&DepthClassifier>,
+        output_mode: RenderOutput<'_>,
         decimate: bool,
     ) -> Result<(RenderedFrame, RenderTimings)> {
         let mut timings = RenderTimings::default();
@@ -762,11 +797,6 @@ impl PlanRenderer {
         let spatial = &*plan.spatial;
         let quantized = &*plan.quantized;
         let geometry: VardctGeometry = pixels.geometry()?;
-        if spatial.lf.adaptive_smoothing {
-            return Err(RenderError::Unsupported(
-                "adaptive LF smoothing (the encoder always signals it skipped)",
-            ));
-        }
         if spatial.restoration.epf_iters > 3 {
             return Err(RenderError::Unsupported("epf_iters above 3"));
         }
@@ -818,6 +848,128 @@ impl PlanRenderer {
             i32::from(corr.b_factor_lf) - 128,
         );
 
+        // Pre-compute I.5.2 + I.6 LF planes per group, and when
+        // `spatial.lf.adaptive_smoothing` is enabled, run I.5.2's frame-wide
+        // 3x3 adaptive smoothing pass over the assembled 1/8-resolution LF
+        // image before scattering back to the per-group planes.
+        let mut group_lfs: Vec<[Vec<f32>; NUM_CHANNELS]> =
+            Vec::with_capacity(quantized.lf_groups.len());
+        for ir in quantized.lf_groups.iter() {
+            group_lfs.push(lf_planes(
+                ir,
+                &lf_mul,
+                spatial.lf.extra_precision,
+                (k_x_lf, k_b_lf),
+            )?);
+        }
+        if spatial.lf.adaptive_smoothing {
+            if group_lfs.len() == 1
+                && let (Some(lf0), Some(ir0)) = (group_lfs.first_mut(), quantized.lf_groups.first())
+            {
+                let bgrid = ir0.lf.blocks();
+                *lf0 = jpxl_core::lf_smoothing::adaptive_smooth_lf(
+                    &lf0[0],
+                    &lf0[1],
+                    &lf0[2],
+                    bgrid.width,
+                    bgrid.height,
+                    lf_mul,
+                )?;
+            } else if group_lfs.len() > 1 {
+                let lf_w = width.div_ceil(8);
+                let lf_h = height.div_ceil(8);
+                let lf_cells = (lf_w as usize).saturating_mul(lf_h as usize);
+                let mut full_lf: [Vec<f32>; NUM_CHANNELS] =
+                    core::array::from_fn(|_| vec![0.0f32; lf_cells]);
+                for ((group, ir), glf) in spatial
+                    .lf_groups
+                    .iter()
+                    .zip(quantized.lf_groups.iter())
+                    .zip(group_lfs.iter())
+                {
+                    let rect = geometry
+                        .lf_group_rect(group.id)
+                        .ok_or(RenderError::Unsupported("an LF group outside the frame"))?;
+                    let (ox, oy) = (rect.x0 / 8, rect.y0 / 8);
+                    let bgrid = ir.lf.blocks();
+                    for c in 0..NUM_CHANNELS {
+                        let Some(dst) = full_lf.get_mut(c) else {
+                            continue;
+                        };
+                        let Some(src) = glf.get(c) else {
+                            continue;
+                        };
+                        for ly in 0..bgrid.height {
+                            for lx in 0..bgrid.width {
+                                let (fx, fy) = (ox + lx, oy + ly);
+                                if fx < lf_w
+                                    && fy < lf_h
+                                    && let Some(slot) =
+                                        dst.get_mut(fy as usize * lf_w as usize + fx as usize)
+                                {
+                                    *slot = src
+                                        .get(ly as usize * bgrid.width as usize + lx as usize)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                let smoothed = jpxl_core::lf_smoothing::adaptive_smooth_lf(
+                    &full_lf[0],
+                    &full_lf[1],
+                    &full_lf[2],
+                    lf_w,
+                    lf_h,
+                    lf_mul,
+                )?;
+                for ((group, ir), glf) in spatial
+                    .lf_groups
+                    .iter()
+                    .zip(quantized.lf_groups.iter())
+                    .zip(group_lfs.iter_mut())
+                {
+                    let rect = geometry
+                        .lf_group_rect(group.id)
+                        .ok_or(RenderError::Unsupported("an LF group outside the frame"))?;
+                    let (ox, oy) = (rect.x0 / 8, rect.y0 / 8);
+                    let bgrid = ir.lf.blocks();
+                    for c in 0..NUM_CHANNELS {
+                        let Some(src) = smoothed.get(c) else {
+                            continue;
+                        };
+                        let Some(dst) = glf.get_mut(c) else {
+                            continue;
+                        };
+                        for ly in 0..bgrid.height {
+                            for lx in 0..bgrid.width {
+                                let (fx, fy) = (ox + lx, oy + ly);
+                                if fx < lf_w
+                                    && fy < lf_h
+                                    && let Some(slot) = dst
+                                        .get_mut(ly as usize * bgrid.width as usize + lx as usize)
+                                {
+                                    *slot = src
+                                        .get(fy as usize * lf_w as usize + fx as usize)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Custom I.2.4 dequantization matrices, if present on the plan.
+        let mut custom_cache: Vec<Option<[DequantMatrix; NUM_CHANNELS]>> =
+            if spatial.dequant_matrices.is_some() {
+                vec![None; jpxl_core::varblock::NUM_DEQUANT_MATRICES]
+            } else {
+                Vec::new()
+            };
+
         // The chunk's varblock slots and the workers' dequant/IDCT scratch,
         // reused across chunks, groups and renders: each varblock's compute
         // fully overwrites the slot it takes, so reuse cannot change a sample.
@@ -825,24 +977,46 @@ impl PlanRenderer {
         let worker_scratch: std::sync::Mutex<Vec<WorkerScratch>> =
             std::sync::Mutex::new(Vec::new());
 
-        for (group, ir) in spatial.lf_groups.iter().zip(quantized.lf_groups.iter()) {
+        for ((group, ir), lf) in spatial
+            .lf_groups
+            .iter()
+            .zip(quantized.lf_groups.iter())
+            .zip(group_lfs.iter())
+        {
             let rect = geometry
                 .lf_group_rect(group.id)
                 .ok_or(RenderError::Unsupported("an LF group outside the frame"))?;
             let blocks = ir.lf.blocks();
             let tiles = group.cfl.tiles();
 
-            // I.5.2 + I.6 (LF): dequantize the three planes, then borrow
-            // chroma from luma with the frame-wide LF factors.
-            let lf = lf_planes(ir, &lf_mul, spatial.lf.extra_precision, (k_x_lf, k_b_lf))?;
-
             // Warm the dequantization-matrix cache for every transform this
             // group uses, so the per-varblock render below reads it through a
             // shared immutable borrow and needs no `&mut self`.
-            for vb in group.blocks.iter() {
-                self.matrices_for(vb.transform)?;
+            if let Some(ref custom_dm) = spatial.dequant_matrices {
+                for vb in group.blocks.iter() {
+                    let idx = vb.transform.dequant_matrix_index();
+                    let slot = custom_cache.get_mut(idx).ok_or(RenderError::Unsupported(
+                        "a dequantization matrix index past Table I.4",
+                    ))?;
+                    if slot.is_none() {
+                        *slot = Some([
+                            custom_dm.matrix(idx, 0)?,
+                            custom_dm.matrix(idx, 1)?,
+                            custom_dm.matrix(idx, 2)?,
+                        ]);
+                    }
+                }
+            } else {
+                for vb in group.blocks.iter() {
+                    self.matrices_for(vb.transform)?;
+                }
             }
-            let matrices_cache = &self.cache;
+            let matrices_cache: &[Option<[DequantMatrix; NUM_CHANNELS]>] =
+                if spatial.dequant_matrices.is_some() {
+                    &custom_cache
+                } else {
+                    &self.cache
+                };
             let epf_params = &self.epf_params;
 
             // I.5.3, I.6, I.8, I.9 and J.4.3 for one varblock, filling its
@@ -1155,7 +1329,7 @@ impl PlanRenderer {
         // (in-range never-written blocks participate as zeros, preserving the
         // S2 pixel-domain semantics so the reconstruction is the only thing
         // this phase changes about the observation).
-        let (width, height, dims, len, sigma, blocks_x, blocks_y) = if decimate {
+        let (mut width, mut height, mut dims, len, sigma, blocks_x, blocks_y) = if decimate {
             let (hbx, hby) = block_grid(out_dims);
             let mut hsigma = vec![0.0f32; hbx.saturating_mul(hby)];
             for (j, row) in hsigma.chunks_exact_mut(hbx.max(1)).enumerate() {
@@ -1263,6 +1437,62 @@ impl PlanRenderer {
 
         timings.epf_ms = millis(stage_start);
 
+        // Annex K: non-separable K.2 upsampling, K.3 patches, K.4 splines, and
+        // K.5 film-grain noise synthesis (in normative order, ahead of Annex L).
+        if !decimate && let Some(ref ext) = plan.extensions {
+            let up = ext.effective_upsampling();
+            if up > 1 {
+                let (img_w, img_h) = ext.image_dimensions(width, height);
+                for plane in &mut planes {
+                    *plane = jpxl_core::upsampling::upsample_plane_default(
+                        plane, width, height, up, img_w, img_h,
+                    )?;
+                }
+                width = img_w;
+                height = img_h;
+                dims = PlaneDims::new(
+                    usize::try_from(width).unwrap_or(usize::MAX),
+                    usize::try_from(height).unwrap_or(usize::MAX),
+                );
+            }
+            if !ext.patches.is_empty() {
+                let quant_refs: Vec<jpxl_core::patches::PatchReference> = ext
+                    .patch_references
+                    .iter()
+                    .map(|r| r.quantize_xyb_default().1)
+                    .collect();
+                jpxl_core::patches::apply_patches_xyb(
+                    &mut planes,
+                    width,
+                    height,
+                    &ext.patches,
+                    &quant_refs,
+                )?;
+            }
+            if !ext.splines.is_empty() {
+                jpxl_core::splines::apply_splines_xyb(
+                    &mut planes,
+                    width,
+                    height,
+                    &ext.splines,
+                    corr.base_correlation_x,
+                    corr.base_correlation_b,
+                )?;
+            }
+            if let Some(ref noise) = ext.noise {
+                jpxl_core::noise::apply_noise_xyb(
+                    &mut planes,
+                    width,
+                    height,
+                    geometry.group_dim(),
+                    noise,
+                    corr.base_correlation_x,
+                    corr.base_correlation_b,
+                    1u64 << 32,
+                )?;
+            }
+        }
+
         // Annex L: XYB -> linear sRGB -> the signalled sRGB encoding, or,
         // for the scoring path, straight to the depth-quantized linear value.
         let stage_start = std::time::Instant::now();
@@ -1275,21 +1505,22 @@ impl PlanRenderer {
                 };
                 let [x, y, b] = &mut slices;
                 opsin.convert_planes(x, y, b);
-                match linear_at_depth {
-                    None => {
+                match output_mode {
+                    RenderOutput::EncodedSrgb => {
                         for plane in slices.iter_mut() {
                             for v in plane.iter_mut() {
                                 *v = linear_to_srgb(*v);
                             }
                         }
                     }
-                    Some(classifier) => {
+                    RenderOutput::LinearAtDepth(classifier) => {
                         for plane in slices.iter_mut() {
                             for v in plane.iter_mut() {
                                 *v = classifier.linear_at_depth(*v);
                             }
                         }
                     }
+                    RenderOutput::LinearFloat => {}
                 }
             });
         }

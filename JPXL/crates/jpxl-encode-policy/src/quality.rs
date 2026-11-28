@@ -278,13 +278,13 @@ pub const SURROGATE_PROBE_CAP: u32 = 2;
 /// surrogate's did.
 fn surrogate_slope(surrogate_score: f64) -> f64 {
     if surrogate_score >= 90.0 {
-        1.85
+        1.18
     } else if surrogate_score >= 80.0 {
-        1.98
+        1.25
     } else if surrogate_score >= 60.0 {
-        1.93
+        1.28
     } else {
-        2.20
+        1.38
     }
 }
 
@@ -1118,6 +1118,7 @@ struct Navigator<'c, 'a, 'r, 't, 'e> {
     policy_id: u32,
     anchor: Option<StructuralAnchor>,
     anchor_rung: Option<Rung>,
+    anchor_reuse_cfl: bool,
     /// A model-predicted local loss exponent used in place of
     /// [`PRIOR_LOSS_EXPONENT`] while only one probe exists (the one-shot
     /// program's slope prior). Measured slopes always win once two probes
@@ -1174,12 +1175,17 @@ impl Navigator<'_, '_, '_, '_, '_> {
             let anchor = self.anchor.as_ref().ok_or(PolicyError::Unsupported {
                 what: "a reused structure before any probe captured one",
             })?;
+            let reuse = if self.anchor_reuse_cfl {
+                AnchorReuse::CoverAndCfl(anchor)
+            } else {
+                AnchorReuse::CoverOnly(anchor)
+            };
             let planned = self.ctx.pixel_plan_for(
                 self.request,
                 quantizer,
-                false,
+                self.enable_cfl,
                 self.structure_tier,
-                AnchorReuse::CoverAndCfl(anchor),
+                reuse,
                 None,
             )?;
             (planned.0, planned.1, StructureSource::Reused)
@@ -1338,22 +1344,22 @@ impl Navigator<'_, '_, '_, '_, '_> {
         }
     }
 
-    /// The finest infeasible probe and the coarsest feasible probe, when both
-    /// exist.
+    /// The finest infeasible probe strictly below the coarsest feasible probe,
+    /// when both exist (monotone-envelope bracketing survives local pockets).
     fn bracket(&self) -> Option<((Rung, f64), (Rung, f64))> {
-        let lo = self
-            .probes
-            .iter()
-            .filter(|p| !p.feasible)
-            .max_by_key(|p| p.rung)
-            .map(|p| (p.rung, p.score))?;
         let hi = self
             .probes
             .iter()
             .filter(|p| p.feasible)
             .min_by_key(|p| p.rung)
             .map(|p| (p.rung, p.score))?;
-        (lo.0 < hi.0).then_some((lo, hi))
+        let lo = self
+            .probes
+            .iter()
+            .filter(|p| !p.feasible && p.rung < hi.0)
+            .max_by_key(|p| p.rung)
+            .map(|p| (p.rung, p.score))?;
+        Some((lo, hi))
     }
 
     fn coarsest_feasible(&self) -> Option<&ProbeRecord> {
@@ -1427,10 +1433,23 @@ impl Navigator<'_, '_, '_, '_, '_> {
     }
 
     /// The rung the crossing aim (with the effort's reserve) points at from
-    /// the current bracket, when one is worth probing.
+    /// the current bracket, when one is worth probing, falling back to a
+    /// geometric midpoint if a local non-monotonicity inverted the two scores.
     fn tighten_aim(&self) -> Option<Rung> {
         let (lo, hi) = self.bracket()?;
-        let rung = crossing_aim_from(lo, hi, self.threshold(), self.budget.reserve)?;
+        let rung =
+            crossing_aim_from(lo, hi, self.threshold(), self.budget.reserve).or_else(|| {
+                if hi.0.get() <= lo.0.get().saturating_add(1)
+                    || aim_score_for(self.threshold(), self.budget.reserve) >= hi.1
+                {
+                    return None;
+                }
+                let mid_scale = (0.5 * (ln_scale(lo.0) + ln_scale(hi.0))).exp();
+                Some(
+                    rung_for_scale(mid_scale)
+                        .clamp(Rung::new(lo.0.get() + 1), Rung::new(hi.0.get() - 1)),
+                )
+            })?;
         (!self.already_probed(rung)).then_some(rung)
     }
 
@@ -1520,13 +1539,24 @@ impl Navigator<'_, '_, '_, '_, '_> {
         met_band(self.threshold(), self.budget.reserve)
     }
 
+    /// Tighter cap for unbracketed one-shot acceptance so low targets (`q30..50`)
+    /// do not stop blind when Probe 1 overshoots by 4–8 points.
+    fn one_shot_band(&self) -> f64 {
+        self.band().min(2.5)
+    }
+
     /// Whether a canonical probe is feasible inside the accept band — the
     /// landing a bracketed search would keep without a coarser check.
     #[cfg(feature = "trusted-first-probe")]
     fn in_band(&self, index: usize) -> bool {
+        let cap = if index == 0 {
+            self.one_shot_band()
+        } else {
+            self.band()
+        };
         self.probes
             .get(index)
-            .is_some_and(|p| p.feasible && p.score - self.threshold() <= self.band())
+            .is_some_and(|p| p.feasible && p.score - self.threshold() <= cap)
     }
 
     /// One direct correction from a measured probe: the rung the loss curve
@@ -1600,8 +1630,20 @@ impl Navigator<'_, '_, '_, '_, '_> {
 
     /// Aims at the log-loss crossing (with the effort's reserve) and probes
     /// it, then once more from the refined bracket, while budget remains.
+    /// When the current coarsest feasible probe sits far from `anchor_rung`
+    /// and a structural-rebuild slot remains, holds back one probe slot so
+    /// the finalist's fresh-cover rebuild is never starved by tightening.
     fn tighten(&mut self) -> Result<()> {
         while self.pixel_budget_left() && !self.crossing_is_tight() {
+            if let (Some(anchor_rung), Some(coarsest)) =
+                (self.anchor_rung, self.coarsest_feasible())
+                && coarsest.structure == StructureSource::Reused
+                && structure_is_far(anchor_rung, coarsest.rung)
+                && self.local.structural_builds < self.budget.structural_builds
+                && self.local.pixel_probes.saturating_add(1) >= self.budget.pixel_probes
+            {
+                break;
+            }
             let Some(rung) = self.tighten_aim() else {
                 break;
             };
@@ -1802,6 +1844,7 @@ fn solve_baseline(
         policy_id: 0,
         anchor: None,
         anchor_rung: None,
+        anchor_reuse_cfl: true,
         prior_beta,
         probes: Vec::new(),
         trace,
@@ -1839,7 +1882,7 @@ fn solve_baseline(
         && nav
             .probes
             .first()
-            .is_some_and(|p| p.feasible && p.score - nav.threshold() <= nav.band());
+            .is_some_and(|p| p.feasible && p.score - nav.threshold() <= nav.one_shot_band());
     // Contract B trial (feature `corrected-stop`): one bounded direct
     // correction (and one slope-corrected retry) before the bracket
     // expansion, on cells the surrogate detour does not take.
@@ -1975,8 +2018,13 @@ fn solve_baseline(
         let (pixels, geometry) = match retained {
             Some(planned) => planned,
             None => {
-                let reuse = match (&nav.anchor, structure) {
-                    (Some(anchor), StructureSource::Reused) => AnchorReuse::CoverAndCfl(anchor),
+                let reuse = match (&nav.anchor, structure, nav.anchor_reuse_cfl) {
+                    (Some(anchor), StructureSource::Reused, true) => {
+                        AnchorReuse::CoverAndCfl(anchor)
+                    }
+                    (Some(anchor), StructureSource::Reused, false) => {
+                        AnchorReuse::CoverOnly(anchor)
+                    }
                     _ => AnchorReuse::None,
                 };
                 nav.local.work.pixel_plans = nav.local.work.pixel_plans.saturating_add(1);
@@ -2067,9 +2115,14 @@ fn solve_trial(
     finalist_entropy: EntropySearch,
     seed: Rung,
     shared_anchor: Option<&StructuralAnchor>,
+    anchor_reuse_cfl: bool,
     policy_id: u32,
     trace: &mut Vec<QualityProbe>,
-) -> Result<(Option<PricedFinalist>, QualityStats)> {
+) -> Result<(
+    Option<PricedFinalist>,
+    QualityStats,
+    Option<StructuralAnchor>,
+)> {
     let seed_fresh = shared_anchor.is_none();
     let anchor_rung = shared_anchor.as_ref().map(|_| seed);
     let mut nav = Navigator {
@@ -2093,6 +2146,7 @@ fn solve_trial(
         policy_id,
         anchor: shared_anchor.cloned(),
         anchor_rung,
+        anchor_reuse_cfl,
         prior_beta: None,
         probes: Vec::new(),
         trace,
@@ -2121,11 +2175,11 @@ fn solve_trial(
         .min_by_key(|(_, p)| p.rung)
         .map(|(i, _)| i);
     let Some(index) = chosen_index else {
-        return Ok((None, nav.local));
+        return Ok((None, nav.local, None));
     };
     let (quantizer, score, structure) = {
         let Some(p) = nav.probes.get(index) else {
-            return Ok((None, nav.local));
+            return Ok((None, nav.local, None));
         };
         (p.quantizer, p.score, p.structure)
     };
@@ -2133,8 +2187,9 @@ fn solve_trial(
     let (pixels, geometry) = match retained {
         Some(planned) => planned,
         None => {
-            let reuse = match (&nav.anchor, structure) {
-                (Some(anchor), StructureSource::Reused) => AnchorReuse::CoverAndCfl(anchor),
+            let reuse = match (&nav.anchor, structure, nav.anchor_reuse_cfl) {
+                (Some(anchor), StructureSource::Reused, true) => AnchorReuse::CoverAndCfl(anchor),
+                (Some(anchor), StructureSource::Reused, false) => AnchorReuse::CoverOnly(anchor),
                 _ => AnchorReuse::None,
             };
             nav.local.work.pixel_plans = nav.local.work.pixel_plans.saturating_add(1);
@@ -2149,8 +2204,9 @@ fn solve_trial(
         }
     };
     let finalist = price_pixels(&mut nav, quantizer, score, structure, &pixels, &geometry)?;
+    let trial_anchor = nav.anchor.take();
     let local = nav.local;
-    Ok((Some(finalist), local))
+    Ok((Some(finalist), local, trial_anchor))
 }
 
 /// Folds a trial's timings and whole-search work totals (not its probe/price
@@ -2563,41 +2619,78 @@ pub fn search_frame_perceptual_with_budget(
     // --- Policy bank (coordinate descent over ranked single-axis alternatives).
     // Skipped when the bank is disabled, when nothing met the target, or when
     // the ladder saturated — there is no reserve to trade in those cases.
+    let alt_gaborish_owned: Option<PreparedFrame> = if budget.policy_trials > 0
+        && !under_target
+        && !saturated
+        && !base_request.restoration.gaborish
+    {
+        Some(crate::prepare_gaborish_frame(frame)?)
+    } else {
+        None
+    };
+    let mut alt_base_request = base_request;
+    alt_base_request.restoration.gaborish = !base_request.restoration.gaborish;
+    let alt_tf_frame: &PreparedFrame = if alt_base_request.restoration.gaborish {
+        alt_gaborish_owned.as_ref().unwrap_or(frame)
+    } else {
+        frame
+    };
+    let mut alt_ctx_opt: Option<CandidateSearchContext<'_>> = None;
     if budget.policy_trials > 0 && !under_target && !saturated {
         let per_pass = usize::try_from(budget.policy_trials).unwrap_or(0);
-        // Fast/Balanced run one pass; the feature-gated Quality effort permits
-        // a bounded second pass around the updated winner, stopping when a pass
-        // yields no worthwhile saving (plan §6.3).
+        // Fast/Balanced run one pass; the Quality effort runs a bounded second
+        // pass around Pass 1's updated winner (`rank_alternatives_from`),
+        // composing winning axes (e.g. Chroma + Restoration + QuantLf).
         let max_passes = if preset == RateSearchPreset::Quality {
             2
         } else {
             1
         };
         let mut pass_seed = seed;
+        let mut active_anchor = baseline_anchor;
+        let mut active_anchor_policy = baseline_policy;
+        let mut visited_policies = vec![baseline_policy];
         for _pass in 0..max_passes {
-            let ranked = crate::policy_bank::rank_alternatives(&features, preset);
+            let ranked = crate::policy_bank::rank_alternatives_from(&features, &winner_policy);
             let mut improved = false;
-            for policy in ranked.into_iter().take(per_pass) {
-                if policy == winner_policy {
+            let mut pass_tried = 0usize;
+            for policy in ranked {
+                if pass_tried >= per_pass {
+                    break;
+                }
+                if visited_policies.contains(&policy) {
                     continue;
                 }
+                visited_policies.push(policy);
+                pass_tried += 1;
                 let policy_id = next_policy_id;
                 next_policy_id = next_policy_id.saturating_add(1);
-                // Every alternative solves on the shared baseline context. A
-                // quantizer-side alternative (`reuses_structure_of` true) reuses
-                // the baseline's captured cover and CfL via
-                // `AnchorReuse::CoverAndCfl` and spends zero structural builds;
-                // a CfL/restoration alternative passes no anchor and rebuilds
-                // its cover (one structural build), but still reads the warm
-                // forward DCTs rather than re-transforming the frame.
-                let shared_anchor = if policy.reuses_structure_of(&baseline_policy) {
-                    baseline_anchor.as_ref()
-                } else {
-                    None
-                };
+                let (shared_anchor, anchor_reuse_cfl) =
+                    if policy.reuses_structure_of(&active_anchor_policy) {
+                        (
+                            active_anchor.as_ref(),
+                            policy.reuses_cfl_of(&active_anchor_policy),
+                        )
+                    } else {
+                        (None, false)
+                    };
                 let trial_request = policy.apply(request);
-                let (trial_finalist, trial_stats) = solve_trial(
-                    &mut ctx,
+                let trial_ctx: &mut CandidateSearchContext<'_> =
+                    if policy.gaborish == base_request.restoration.gaborish {
+                        &mut ctx
+                    } else {
+                        alt_ctx_opt.get_or_insert_with(|| {
+                            CandidateSearchContext::new(
+                                frame,
+                                alt_tf_frame,
+                                atlas,
+                                &alt_base_request,
+                                executor,
+                            )
+                        })
+                    };
+                let (trial_finalist, trial_stats, trial_anchor) = solve_trial(
+                    trial_ctx,
                     &trial_request,
                     evaluator,
                     target_score,
@@ -2608,6 +2701,7 @@ pub fn search_frame_perceptual_with_budget(
                     finalist_entropy,
                     pass_seed,
                     shared_anchor,
+                    anchor_reuse_cfl,
                     policy_id,
                     &mut trace,
                 )?;
@@ -2617,8 +2711,6 @@ pub fn search_frame_perceptual_with_budget(
                     Some(finalist) => {
                         let bytes = finalist.sizing.total;
                         let saving = incumbent_bytes.saturating_sub(bytes);
-                        // Quality demands a minimum saving; a single Balanced
-                        // pass keeps any strict improvement.
                         let enough = if preset == RateSearchPreset::Quality {
                             #[allow(clippy::cast_precision_loss)]
                             let floor = MIN_TRIAL_SAVING_FRACTION * incumbent_bytes as f64;
@@ -2643,6 +2735,10 @@ pub fn search_frame_perceptual_with_budget(
                             winner_trial_id = Some(policy_id);
                             incumbent_bytes = bytes;
                             improved = true;
+                            if let Some(new_anchor) = trial_anchor {
+                                active_anchor = Some(new_anchor);
+                                active_anchor_policy = policy;
+                            }
                         }
                     }
                     None => {
@@ -2677,12 +2773,20 @@ pub fn search_frame_perceptual_with_budget(
         && !under_target
         && winner.feasible
     {
+        drop(alt_ctx_opt);
         let winner_request = winner_policy.apply(request);
+        let winner_tf = if winner_policy.gaborish == base_request.restoration.gaborish {
+            transform_frame
+        } else if winner_policy.gaborish {
+            alt_gaborish_owned.as_ref().unwrap_or(frame)
+        } else {
+            frame
+        };
         reduce_winner(
             &mut winner,
             &winner_request,
             frame,
-            transform_frame,
+            winner_tf,
             atlas,
             evaluator,
             executor,
@@ -3349,7 +3453,7 @@ mod tests {
             "a chroma-only alternative must reuse structure"
         );
         let qs_request = qs_policy.apply(&request);
-        let (qs_finalist, qs_stats) = solve_trial(
+        let (qs_finalist, qs_stats, _) = solve_trial(
             &mut ctx,
             &qs_request,
             &mut evaluator,
@@ -3361,6 +3465,7 @@ mod tests {
             finalist_entropy,
             seed,
             Some(&anchor),
+            qs_policy.reuses_cfl_of(&baseline_policy),
             1,
             &mut trace,
         )
@@ -3380,7 +3485,7 @@ mod tests {
             "a CfL flip must not reuse structure"
         );
         let st_request = st_policy.apply(&request);
-        let (st_finalist, st_stats) = solve_trial(
+        let (st_finalist, st_stats, _) = solve_trial(
             &mut ctx,
             &st_request,
             &mut evaluator,
@@ -3392,6 +3497,7 @@ mod tests {
             finalist_entropy,
             seed,
             None,
+            false,
             2,
             &mut trace,
         )

@@ -775,6 +775,24 @@ mod tests {
         })
     }
 
+    fn hf_quantizers_for_request(aq: &AqSetup, request: &EncodeRequest) -> HfQuantizers {
+        HfQuantizers::new_with_scales(
+            aq.global_scale.get(),
+            aq.baseline,
+            &aq.muls(),
+            request.effective_x_qm_scale().get(),
+            request.effective_b_qm_scale().get(),
+            request.cover_size_penalty,
+            request.cover_frequency_weight,
+            request.quantizer_choice,
+            request.lambda_scale,
+        )
+        .expect("quantizers")
+        .with_dead_zone_scale(request.dead_zone_scale)
+        .with_zero_token_bits(request.zero_token_bits)
+        .with_rate_model(request.cover_rate_model)
+    }
+
     /// Measures all legal cover decisions at `quantizer`, sharing the
     /// quantizer-independent forward cache with the other Phase-32 rungs.
     fn measure_exact_nodes_at(
@@ -785,8 +803,7 @@ mod tests {
         cache: &mut CandidateForwardCache,
     ) -> BTreeMap<CoverNodeKey, ExactNodeEvidence> {
         let aq = AqSetup::build(atlas, request, quantizer);
-        let hf_quants =
-            HfQuantizers::new(aq.global_scale.get(), aq.baseline, &aq.muls()).expect("quantizers");
+        let hf_quants = hf_quantizers_for_request(&aq, request);
         let decision = jpxl_encode::vardct::FrameDecision {
             width: frame.width(),
             height: frame.height(),
@@ -1092,8 +1109,7 @@ mod tests {
         let atlas = AnalysisAtlas::analyze(frame);
         let quantizer = QuantizerChoice::from_request(&request);
         let aq = AqSetup::build(&atlas, &request, quantizer);
-        let hf_quants =
-            HfQuantizers::new(aq.global_scale.get(), aq.baseline, &aq.muls()).expect("quantizers");
+        let hf_quants = hf_quantizers_for_request(&aq, &request);
         let decision = jpxl_encode::vardct::FrameDecision {
             width: frame.width(),
             height: frame.height(),
@@ -1235,8 +1251,7 @@ mod tests {
         let atlas = AnalysisAtlas::analyze(frame);
         let quantizer = QuantizerChoice::from_request(&request);
         let aq = AqSetup::build(&atlas, &request, quantizer);
-        let hf_quants =
-            HfQuantizers::new(aq.global_scale.get(), aq.baseline, &aq.muls()).expect("quantizers");
+        let hf_quants = hf_quantizers_for_request(&aq, &request);
         let decision = jpxl_encode::vardct::FrameDecision {
             width: frame.width(),
             height: frame.height(),
@@ -1331,8 +1346,7 @@ mod tests {
         let atlas = AnalysisAtlas::analyze(&frame);
         let quantizer = QuantizerChoice::from_request(&request);
         let aq = AqSetup::build(&atlas, &request, quantizer);
-        let hf_quants =
-            HfQuantizers::new(aq.global_scale.get(), aq.baseline, &aq.muls()).expect("quantizers");
+        let hf_quants = hf_quantizers_for_request(&aq, &request);
         let decision = jpxl_encode::vardct::FrameDecision {
             width: frame.width(),
             height: frame.height(),
@@ -1443,8 +1457,7 @@ mod tests {
         let atlas = AnalysisAtlas::analyze(frame);
         let quantizer = QuantizerChoice::from_request(&request);
         let aq = AqSetup::build(&atlas, &request, quantizer);
-        let hf_quants =
-            HfQuantizers::new(aq.global_scale.get(), aq.baseline, &aq.muls()).expect("quantizers");
+        let hf_quants = hf_quantizers_for_request(&aq, &request);
         let decision = jpxl_encode::vardct::FrameDecision {
             width: frame.width(),
             height: frame.height(),

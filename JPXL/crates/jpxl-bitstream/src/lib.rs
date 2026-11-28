@@ -45,7 +45,10 @@ pub mod trace;
 pub mod writer;
 
 pub use error::{BitstreamError, Result};
-pub use primitives::{U32Dist, U32Spec, read_bool, read_f16_as_f32, read_u32, read_u64};
+pub use primitives::{
+    U32Dist, U32Spec, f16_bits_to_f32, f32_to_f16_bits, read_bool, read_f16_as_f32, read_u32,
+    read_u64,
+};
 pub use reader::BitReader;
 pub use trace::{TraceEvent, TraceLog};
 pub use writer::BitWriter;

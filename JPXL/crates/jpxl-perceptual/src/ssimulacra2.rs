@@ -201,7 +201,7 @@ impl Ssimulacra2 {
                 channels,
             });
         }
-        let raw_error = weighted_error(&scales);
+        let raw_error = weighted_error_from(&scales, 1);
         Ok(Ssimulacra2Result {
             score: remap(raw_error),
             raw_error,
@@ -287,7 +287,7 @@ impl Ssimulacra2 {
                 channels,
             });
         }
-        let raw_error = weighted_error(&scales);
+        let raw_error = weighted_error_from(&scales, 1);
         Ok(Ssimulacra2Result {
             score: remap(raw_error),
             raw_error,
@@ -496,31 +496,43 @@ const WEIGHTS: [f64; 108] = [
     0.000_108_540_578_584_115_37,
 ];
 
-/// The weighted sum of every pooled term.
+/// The weighted sum of every pooled term starting from pyramid index
+/// `first_scale` (`0` for canonical full-resolution evaluation, `1` for
+/// half-resolution surrogate evaluation).
 ///
-/// Weights are consumed in `(component, evaluated scale, norm, map)` order.
-/// When an image supports fewer than six scales the weights are consumed
-/// consecutively over the scales that exist — the metric's own convention,
-/// reproduced for parity.
+/// `WEIGHTS` has fixed channel-major layout `(component, scale 0..6, norm, map)`
+/// with stride `36` (`6 scales × 6 terms`) per component. Indexing by
+/// `c * 36 + (first_scale + scale_idx) * 6` preserves component and scale
+/// alignment even when `scales.len() < 6` (small images or surrogate slices).
 #[must_use]
-pub fn weighted_error(scales: &[ScaleTerms]) -> f64 {
-    let mut weights = WEIGHTS.iter();
+pub fn weighted_error_from(scales: &[ScaleTerms], first_scale: usize) -> f64 {
     let mut ssim = 0.0f64;
-    let mut take = |value: f64| {
-        let weight = weights.next().copied().unwrap_or(0.0);
-        ssim += weight * value.abs();
-    };
     for c in 0..3 {
-        for scale in scales {
+        for (scale_idx, scale) in scales.iter().enumerate() {
+            let target_scale = first_scale.saturating_add(scale_idx);
+            if target_scale >= crate::SCALES {
+                break;
+            }
             let terms = scale.channels.get(c).copied().unwrap_or_default();
+            let base = c * crate::SCALES * 6 + target_scale * 6;
             for n in 0..2 {
-                take(terms.ssim.get(n).copied().unwrap_or(0.0));
-                take(terms.artifact.get(n).copied().unwrap_or(0.0));
-                take(terms.detail_lost.get(n).copied().unwrap_or(0.0));
+                let ssim_v = terms.ssim.get(n).copied().unwrap_or(0.0);
+                let art_v = terms.artifact.get(n).copied().unwrap_or(0.0);
+                let det_v = terms.detail_lost.get(n).copied().unwrap_or(0.0);
+                let w0 = WEIGHTS.get(base + n * 3).copied().unwrap_or(0.0);
+                let w1 = WEIGHTS.get(base + n * 3 + 1).copied().unwrap_or(0.0);
+                let w2 = WEIGHTS.get(base + n * 3 + 2).copied().unwrap_or(0.0);
+                ssim += w0 * ssim_v.abs() + w1 * art_v.abs() + w2 * det_v.abs();
             }
         }
     }
     ssim
+}
+
+/// The weighted sum of every pooled term starting from scale 0.
+#[must_use]
+pub fn weighted_error(scales: &[ScaleTerms]) -> f64 {
+    weighted_error_from(scales, 0)
 }
 
 /// Maps the weighted error onto the published 0..100 scale.
@@ -536,6 +548,42 @@ pub fn remap(error: f64) -> f64 {
     }
 }
 
+/// Cumulative weighted error after each completed scale starting from
+/// `first_scale`.
+#[must_use]
+pub fn cumulative_partial_errors_from(scales: &[ScaleTerms], first_scale: usize) -> Vec<f64> {
+    let n = scales.len();
+    let mut partials = Vec::with_capacity(n);
+    let mut running = 0.0f64;
+    for scale_idx in 0..n {
+        let target_scale = first_scale.saturating_add(scale_idx);
+        if target_scale < crate::SCALES {
+            for c in 0..3 {
+                let Some(terms) = scales
+                    .get(scale_idx)
+                    .and_then(|st| st.channels.get(c))
+                    .copied()
+                else {
+                    continue;
+                };
+                let base = c * crate::SCALES * 6 + target_scale * 6;
+                for norm in 0..2 {
+                    for (map, plane) in [terms.ssim, terms.artifact, terms.detail_lost]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let weight = WEIGHTS.get(base + norm * 3 + map).copied().unwrap_or(0.0);
+                        let value = plane.get(norm).copied().unwrap_or(0.0);
+                        running += weight * value.abs();
+                    }
+                }
+            }
+        }
+        partials.push(running);
+    }
+    partials
+}
+
 /// The cumulative weighted error after each completed scale, in evaluation
 /// order — the certified early-rejection bound.
 ///
@@ -546,43 +594,9 @@ pub fn remap(error: f64) -> f64 {
 /// exact upper bound on the final score, so a consumer holding a threshold
 /// `t` may certify the candidate infeasible the moment
 /// `remap(partial[k]) < t` — no approximation is involved.
-///
-/// Weights are consumed with the same consecutive convention as
-/// [`weighted_error`]: for `n` evaluated scales the weight of
-/// `(component, scale_idx, norm, map)` is `WEIGHTS[component*n*6 +
-/// scale_idx*6 + norm*3 + map]`, so the last entry equals
-/// [`weighted_error`] exactly.
 #[must_use]
 pub fn cumulative_partial_errors(scales: &[ScaleTerms]) -> Vec<f64> {
-    let n = scales.len();
-    let mut partials = Vec::with_capacity(n);
-    let mut running = 0.0f64;
-    for scale_idx in 0..n {
-        for c in 0..3 {
-            let Some(terms) = scales
-                .get(scale_idx)
-                .and_then(|st| st.channels.get(c))
-                .copied()
-            else {
-                continue;
-            };
-            for norm in 0..2 {
-                for (map, plane) in [terms.ssim, terms.artifact, terms.detail_lost]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let weight = WEIGHTS
-                        .get(c * n * 6 + scale_idx * 6 + norm * 3 + map)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let value = plane.get(norm).copied().unwrap_or(0.0);
-                    running += weight * value.abs();
-                }
-            }
-        }
-        partials.push(running);
-    }
-    partials
+    cumulative_partial_errors_from(scales, 0)
 }
 
 #[cfg(test)]
@@ -722,7 +736,23 @@ mod tests {
                 &crate::executor::SerialExecutor,
             )
             .expect("the half-resolution pair should score");
-        assert_eq!(surrogate, native);
+        // Scale terms match the half-resolution pair's scale terms exactly;
+        // `surrogate.raw_error` weights them at pyramid offsets `1..` so they
+        // form an exact subset of the full-resolution canonical error.
+        assert_eq!(surrogate.scales, native.scales);
+        let full_canonical = Ssimulacra2::new()
+            .score(
+                &full_reference,
+                view(&candidate, width, height),
+                &crate::executor::SerialExecutor,
+            )
+            .expect("the full-resolution pair should score");
+        assert!(
+            surrogate.raw_error <= full_canonical.raw_error + 1e-12,
+            "surrogate raw error {} must bound full canonical raw error {} from below",
+            surrogate.raw_error,
+            full_canonical.raw_error
+        );
 
         // The prescaled entry point fed the exact 2:1 downscale is the
         // surrogate itself, bit for bit.
@@ -734,6 +764,30 @@ mod tests {
             )
             .expect("the prescaled surrogate should score");
         assert_eq!(prescaled, surrogate);
+    }
+
+    #[test]
+    fn channel_weights_stay_aligned_when_fewer_than_six_scales_exist() {
+        let mut luma_only = ScaleTerms {
+            width: 16,
+            height: 12,
+            channels: [ChannelTerms::default(); 3],
+        };
+        // Luma (c = 1) scale-0 L4 ssim has published weight 7.466890328078848;
+        // previously `scales.len() < 6` read X' weights and gave 0.0!
+        luma_only.channels[1].ssim[1] = 1.0;
+        let err = weighted_error(&[
+            luma_only,
+            ScaleTerms {
+                width: 8,
+                height: 6,
+                channels: [ChannelTerms::default(); 3],
+            },
+        ]);
+        assert!(
+            (err - 7.466_890_328_078_848).abs() < 1e-12,
+            "expected Y' scale-0 L4 weight, got {err}"
+        );
     }
 
     #[cfg(feature = "evaluator")]

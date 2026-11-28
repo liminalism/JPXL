@@ -250,6 +250,20 @@ impl Geometry {
 /// [`EncodeError::ValueOutOfRange`] for a `group_size_shift` above 3, or a bit
 /// writer error.
 pub fn write_frame_header(w: &mut BitWriter, group_size_shift: u32) -> Result<()> {
+    write_frame_header_with_extra(w, group_size_shift, 0)
+}
+
+/// Writes the `FrameHeader` of a single modular frame with `num_extra` extra
+/// channels (`ec_upsampling = 1`, `ec_blending_info = kReplace`).
+///
+/// # Errors
+///
+/// As [`write_frame_header`].
+pub fn write_frame_header_with_extra(
+    w: &mut BitWriter,
+    group_size_shift: u32,
+    num_extra: usize,
+) -> Result<()> {
     if group_size_shift > 3 {
         return Err(EncodeError::ValueOutOfRange {
             what: "group_size_shift",
@@ -267,7 +281,9 @@ pub fn write_frame_header(w: &mut BitWriter, group_size_shift: u32) -> Result<()
     // do_YCbCr is false, so jpeg_upsampling is absent.
 
     w.write_u32(&UPSAMPLING_SPEC, 1)?;
-    // num_extra is 0, so no ec_upsampling entries.
+    for _ in 0..num_extra {
+        w.write_u32(&UPSAMPLING_SPEC, 1)?;
+    }
 
     w.write_bits(2, group_size_shift)?; // present because encoding == kModular
     // xyb_encoded is false, so x_qm_scale / b_qm_scale are absent.
@@ -276,10 +292,12 @@ pub fn write_frame_header(w: &mut BitWriter, group_size_shift: u32) -> Result<()
     // frame_type is not kLFFrame, so lf_level is absent and have_crop present.
     w.write_bool(false); // have_crop
 
-    // BlendingInfo (Table F.7): kReplace. num_extra is 0 so alpha_channel and
-    // clamp are absent, and the frame is full with kReplace, which makes
-    // resets_canvas true and suppresses `source`.
+    // BlendingInfo (Table F.7): kReplace over a full frame makes resets_canvas
+    // true and suppresses `source`, `alpha_channel` and `clamp`.
     w.write_u32(&BLEND_MODE_SPEC, 0)?;
+    for _ in 0..num_extra {
+        w.write_u32(&BLEND_MODE_SPEC, 0)?;
+    }
     // No animation, so no duration or timecode.
     w.write_bool(true); // is_last
 

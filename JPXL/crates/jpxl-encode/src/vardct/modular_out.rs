@@ -53,13 +53,17 @@
 
 use jpxl_bitstream::{BitWriter, U32Dist, U32Spec};
 use jpxl_core::modular_weighted::narrow_to_i32;
+use jpxl_entropy::HybridUintConfig;
 use jpxl_entropy::encode::{
-    CodingMode, EncoderPlan, EntropyTables, TokenCensus, TokenTapeRecorder,
+    CodingMode, ContextMap, ContextMapForm, EncoderPlan, EntropyTables, SymbolEncoder, TokenCensus,
+    TokenTapeRecorder,
 };
 
 use crate::entropy::{TREE_CODE, pack_signed};
 use crate::error::{EncodeError, Result};
-use crate::modular::{best_hybrid_config, seed_empty_contexts};
+use crate::modular::{
+    best_hybrid_config, best_hybrid_config_for_ctx, encode_ans_stream_lz77, seed_empty_contexts,
+};
 
 /// 18181-1 H.2: `U32(0, 1, 2 + u(4), 18 + u(8))` for `nb_transforms`.
 const NB_TRANSFORMS_SPEC: U32Spec = U32Spec::new([
@@ -74,6 +78,10 @@ const NB_TRANSFORMS_SPEC: U32Spec = U32Spec::new([
 
 /// Number of pre-clustered contexts the MA-tree stream uses (18181-1 H.4.2).
 const TREE_NUM_CONTEXTS: usize = 6;
+
+/// Table H.3 row 0..=5 predictors considered per control channel:
+/// `0 = Zero`, `1 = West`, `2 = North`, `4 = Select`, `5 = Gradient`.
+const PREDICTOR_CANDIDATES: [u32; 5] = [0, 1, 2, 4, 5];
 
 /// Table H.3 row 5: `clamp(W + N - NW, min(W, N), max(W, N))`.
 const PREDICTOR_GRADIENT: u32 = 5;
@@ -291,47 +299,232 @@ fn write_residual_payload(
         }
     }
     seed_empty_contexts(&mut census, num_contexts, total == 0);
-    let config = best_hybrid_config(&census, num_contexts, None)?;
+    let shared_config = best_hybrid_config(&census, num_contexts, None)?;
 
-    let ans_plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
-    let mut recorder = TokenTapeRecorder::new(&ans_plan)?;
-    for (channel, ctxs) in coded.iter().zip(contexts) {
-        for (&value, &ctx) in channel.packed.iter().zip(ctxs) {
-            recorder.record(ctx as usize, value)?;
-        }
-    }
-    let tape = recorder.take_tape();
-    let mut counts = recorder.into_counts();
-    // A context the tree defines but no sample reached still needs a legal
-    // (one-symbol) distribution; the census was seeded the same way.
-    for slot in counts.iter_mut() {
-        if slot.iter().all(|&c| c == 0) {
-            if slot.is_empty() {
-                slot.push(0);
-            }
-            if let Some(first) = slot.first_mut() {
-                *first = 1;
+    // Cluster nearly-identical MA-tree leaf contexts (e.g. constant-zero leaves
+    // across `Sharpness`, `Cfl`, and quiet `LfQuant` regions) so each cluster
+    // gets its own `HybridUintConfig` without paying redundant histogram headers.
+    let (cluster_map, num_clusters) = cluster_control_contexts(&census, num_contexts);
+    let mut cluster_census = TokenCensus::new(num_clusters)?;
+    for ctx in 0..num_contexts {
+        let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+        if let Some(hist) = census.context(ctx) {
+            for (val, count) in hist.iter() {
+                cluster_census.record_many(cl, val, count)?;
             }
         }
     }
+    seed_empty_contexts(&mut cluster_census, num_clusters, total == 0);
+    let per_cluster_configs: Vec<HybridUintConfig> = (0..num_clusters)
+        .map(|cl| best_hybrid_config_for_ctx(&cluster_census, cl).unwrap_or(shared_config))
+        .collect();
 
-    let encode = |plan: &EncoderPlan, counts: Vec<Vec<u64>>| -> Result<BitWriter> {
+    let encode_plan = |plan: &EncoderPlan| -> Result<BitWriter> {
+        let mut recorder = TokenTapeRecorder::new(plan)?;
+        for (channel, ctxs) in coded.iter().zip(contexts) {
+            for (&value, &ctx) in channel.packed.iter().zip(ctxs) {
+                recorder.record(ctx as usize, value)?;
+            }
+        }
+        let tape = recorder.take_tape();
+        let mut counts = recorder.into_counts();
+        for slot in counts.iter_mut() {
+            if slot.iter().all(|&c| c == 0) {
+                if slot.is_empty() {
+                    slot.push(0);
+                }
+                if let Some(first) = slot.first_mut() {
+                    *first = 1;
+                }
+            }
+        }
         let tables = EntropyTables::build_from_token_counts(plan, counts)?;
         let mut scratch = BitWriter::new();
         tables.write_bundle(&mut scratch)?;
         tape.write_stream(&tables, &mut scratch)?;
         Ok(scratch)
     };
-    let mut best = encode(&ans_plan, counts.clone())?;
+
+    let ans_identity = EncoderPlan::identity(num_contexts, CodingMode::Ans, shared_config)?;
+    let mut best = encode_plan(&ans_identity)?;
+
+    if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+        let form = ContextMapForm::Auto;
+        let clustered_ans = EncoderPlan {
+            mode: CodingMode::Ans,
+            context_map: cmap.clone(),
+            context_map_form: form,
+            configs: per_cluster_configs.clone(),
+            log_alphabet_size: None,
+            lz77: None,
+        };
+        if let Ok(cand) = encode_plan(&clustered_ans)
+            && cand.bit_len() < best.bit_len()
+        {
+            best = cand;
+        }
+        if total < PREFIX_TRIAL_MAX_SYMBOLS {
+            let clustered_prefix = EncoderPlan {
+                mode: CodingMode::Prefix,
+                context_map: cmap,
+                context_map_form: form,
+                configs: per_cluster_configs,
+                log_alphabet_size: None,
+                lz77: None,
+            };
+            if let Ok(cand) = encode_plan(&clustered_prefix)
+                && cand.bit_len() < best.bit_len()
+            {
+                best = cand;
+            }
+        }
+    }
+
     if total < PREFIX_TRIAL_MAX_SYMBOLS {
-        let prefix_plan = EncoderPlan::identity(num_contexts, CodingMode::Prefix, config)?;
-        let prefix = encode(&prefix_plan, counts)?;
-        if prefix.bit_len() < best.bit_len() {
+        let prefix_identity =
+            EncoderPlan::identity(num_contexts, CodingMode::Prefix, shared_config)?;
+        if let Ok(prefix) = encode_plan(&prefix_identity)
+            && prefix.bit_len() < best.bit_len()
+        {
             best = prefix;
         }
     }
+
+    // Repetitive control streams (`BlockInfo`, `Sharpness`, `Cfl`) often have
+    // long zero runs; try an LZ77 residual stream with H.3's `dist_multiplier`
+    // and adopt it strictly when smaller.
+    if total >= 64 {
+        let zero_count: u32 = (0..num_contexts)
+            .filter_map(|ctx| dense.get(ctx * DENSE_VALUES).copied())
+            .fold(0u32, u32::saturating_add);
+        if usize::try_from(zero_count).unwrap_or(0).saturating_mul(10) >= total.saturating_mul(6) {
+            let dist_multiplier = coded.iter().map(|c| c.width).max().unwrap_or(0);
+            let mut events = Vec::with_capacity(total);
+            for (channel, ctxs) in coded.iter().zip(contexts) {
+                for (&value, &ctx) in channel.packed.iter().zip(ctxs) {
+                    events.push((ctx as usize, value));
+                }
+            }
+            if let Ok(lz_w) = encode_ans_stream_lz77(num_contexts, &events, dist_multiplier)
+                && lz_w.bit_len() < best.bit_len()
+            {
+                best = lz_w;
+            }
+        }
+    }
+
     w.append_writer(&best)?;
     Ok(())
+}
+
+/// Greedy Jensen-Shannon clustering of control-stream contexts when merging
+/// saves more than an ~14-byte histogram header.
+#[allow(clippy::cast_precision_loss, reason = "entropy pricing only")]
+fn cluster_control_contexts(census: &TokenCensus, num_contexts: usize) -> (Vec<u8>, usize) {
+    if num_contexts <= 1 || num_contexts > 255 {
+        let map: Vec<u8> = (0..num_contexts)
+            .map(|i| u8::try_from(i.min(255)).unwrap_or(0))
+            .collect();
+        let n = map.iter().copied().max().map_or(1, |m| usize::from(m) + 1);
+        return (map, n);
+    }
+    const MERGE_THRESHOLD_BITS: f64 = 112.0;
+    let mut hists: Vec<[u64; 32]> = vec![[0u64; 32]; num_contexts];
+    let mut totals: Vec<u64> = vec![0u64; num_contexts];
+    for ctx in 0..num_contexts {
+        if let Some(raw) = census.context(ctx)
+            && let (Some(bins), Some(tot)) = (hists.get_mut(ctx), totals.get_mut(ctx))
+        {
+            for (val, cnt) in raw.iter() {
+                let (tok, _) = cheap_token(val);
+                let bucket = tok.min(31);
+                if let Some(b) = bins.get_mut(bucket) {
+                    *b = b.saturating_add(cnt);
+                }
+                *tot = tot.saturating_add(cnt);
+            }
+        }
+    }
+    let shannon = |bins: &[u64; 32], total: u64| -> f64 {
+        if total == 0 {
+            return 0.0;
+        }
+        let tf = total as f64;
+        bins.iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| -(c as f64) * (c as f64 / tf).log2())
+            .sum()
+    };
+    let mut alive: Vec<bool> = vec![true; num_contexts];
+    let mut parent: Vec<usize> = (0..num_contexts).collect();
+    loop {
+        let mut best_pair: Option<(f64, usize, usize)> = None;
+        for i in 0..num_contexts {
+            if !alive.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let (Some(hi), Some(&ti)) = (hists.get(i), totals.get(i)) else {
+                continue;
+            };
+            let ci = shannon(hi, ti);
+            for j in (i + 1)..num_contexts {
+                if !alive.get(j).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (Some(hj), Some(&tj)) = (hists.get(j), totals.get(j)) else {
+                    continue;
+                };
+                let cj = shannon(hj, tj);
+                let mut merged = [0u64; 32];
+                for ((m, &a), &b) in merged.iter_mut().zip(hi.iter()).zip(hj.iter()) {
+                    *m = a + b;
+                }
+                let delta = shannon(&merged, ti + tj) - (ci + cj);
+                if delta <= MERGE_THRESHOLD_BITS && best_pair.is_none_or(|(b, _, _)| delta < b) {
+                    best_pair = Some((delta, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best_pair else {
+            break;
+        };
+        if let (Some(&hj), Some(&tj)) = (hists.get(j), totals.get(j)) {
+            if let Some(hi) = hists.get_mut(i) {
+                for (a, &b) in hi.iter_mut().zip(hj.iter()) {
+                    *a += b;
+                }
+            }
+            if let Some(ti) = totals.get_mut(i) {
+                *ti += tj;
+            }
+        }
+        if let Some(aj) = alive.get_mut(j) {
+            *aj = false;
+        }
+        for p in &mut parent {
+            if *p == j {
+                *p = i;
+            }
+        }
+    }
+    let mut dense_id = vec![u8::MAX; num_contexts];
+    let mut next = 0u8;
+    let mut out = Vec::with_capacity(num_contexts);
+    for &root in &parent {
+        let id = match dense_id.get(root).copied() {
+            Some(existing) if existing != u8::MAX => existing,
+            _ => {
+                let assigned = next;
+                next = next.saturating_add(1);
+                if let Some(slot) = dense_id.get_mut(root) {
+                    *slot = assigned;
+                }
+                assigned
+            }
+        };
+        out.push(id);
+    }
+    (out, usize::from(next).max(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +536,11 @@ fn write_residual_payload(
 struct CodedChannel {
     /// Index in the caller's channel list (Table H.4 property 0).
     channel_index: u32,
+    /// Chosen Table H.3 predictor (`0, 1, 2, 4, 5`).
+    predictor: u32,
     width: u32,
     height: u32,
-    /// `pack_signed(sample - gradient prediction)`, raster order.
+    /// `pack_signed(sample - prediction)`, raster order.
     packed: Vec<u32>,
     /// The Table H.4 property index of every column of `props`.
     properties: Vec<u32>,
@@ -354,11 +549,9 @@ struct CodedChannel {
 }
 
 impl CodedChannel {
-    /// Residuals and properties of `channels[index]`.
-    ///
-    /// `previous_channel_properties` offers H.4.1's per-earlier-channel
-    /// `|rC - rG|` to the learner; production passes
-    /// [`USE_PREVIOUS_CHANNEL_PROPERTIES`].
+    /// Residuals and properties of `channels[index]`, choosing the lowest-cost
+    /// Table H.3 static predictor for this channel (so 2-row `BlockInfo` uses
+    /// `West`/`Zero` instead of predicting `HfMul` from `DctSelect`!).
     fn analyse(
         channels: &[OutChannel<'_>],
         index: usize,
@@ -368,9 +561,20 @@ impl CodedChannel {
             .get(index)
             .copied()
             .ok_or_else(|| EncodeError::unsupported("a control channel past its list", "H.2"))?;
-        // H.4.1: earlier channels of identical shape, most recent first, each
-        // contributing four properties; only `|rC - rG|` (the third) is offered
-        // to the learner.
+        let predictor = choose_channel_predictor(&channel);
+        Self::analyse_with_predictor(channels, index, previous_channel_properties, predictor)
+    }
+
+    fn analyse_with_predictor(
+        channels: &[OutChannel<'_>],
+        index: usize,
+        previous_channel_properties: bool,
+        predictor: u32,
+    ) -> Result<Self> {
+        let channel = channels
+            .get(index)
+            .copied()
+            .ok_or_else(|| EncodeError::unsupported("a control channel past its list", "H.2"))?;
         let mut properties: Vec<u32> = STATIC_SPLIT_PROPERTIES.to_vec();
         let mut previous: Vec<OutChannel<'_>> = Vec::new();
         for earlier in channels.iter().take(index).rev() {
@@ -378,14 +582,11 @@ impl CodedChannel {
                 && earlier.width == channel.width
                 && earlier.height == channel.height
             {
-                // Slots count matching channels only, most recent first.
                 let slot = u32::try_from(previous.len()).unwrap_or(u32::MAX);
                 properties.push(NUM_STATIC_PROPERTIES + 4 * slot + 2);
                 previous.push(*earlier);
             }
         }
-        // Zero-size channels are skipped by H.2 and take no part in the
-        // "identical shape" comparison because the current one is non-empty.
 
         let width = usize::try_from(channel.width).unwrap_or(usize::MAX).max(1);
         let n = channel.samples.len();
@@ -394,7 +595,6 @@ impl CodedChannel {
         let mut props: Vec<i32> = Vec::with_capacity(n * num_props);
         let mut prev_row: Option<&[i32]> = None;
         let mut prev2_row: Option<&[i32]> = None;
-        // The same rows of every earlier identical-shape channel.
         let mut other_rows: Vec<(&[i32], Option<&[i32]>)> = Vec::with_capacity(previous.len());
         for (y, row) in channel.samples.chunks_exact(width).enumerate() {
             other_rows.clear();
@@ -407,13 +607,11 @@ impl CodedChannel {
                 };
                 other_rows.push((cur, up));
             }
-            // Property 8 wants property 9 of the west neighbour, which is the
-            // previous iteration's unclamped `W + N - NW`.
             let mut west_nb: Option<Neighbours> = None;
             for (x, &sample) in row.iter().enumerate() {
                 let sample = i64::from(sample);
                 let nb = Neighbours::gather(row, prev_row, prev2_row, x);
-                let prediction = gradient(nb.w, nb.n, nb.nw);
+                let prediction = predict_h3(predictor, &nb);
                 let residual = sample - prediction;
                 let residual =
                     i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
@@ -437,8 +635,6 @@ impl CodedChannel {
                     narrow_to_i32(nb.w - nb.ww),
                 ]);
                 for (cur, up) in &other_rows {
-                    // H.4.1's previous-channel edge rules are NOT the H.3 ones:
-                    // rW is zero at the left edge, and rN/rNW fall back to rW.
                     let at = |r: &[i32], i: usize| r.get(i).copied().map_or(0, i64::from);
                     let rc = at(cur, x);
                     let rw = if x > 0 { at(cur, x - 1) } else { 0 };
@@ -458,6 +654,7 @@ impl CodedChannel {
         }
         Ok(Self {
             channel_index: u32::try_from(index).unwrap_or(u32::MAX),
+            predictor,
             width: channel.width,
             height: channel.height,
             packed,
@@ -525,6 +722,86 @@ impl Neighbours {
             ww,
         }
     }
+}
+
+/// Evaluates one of Table H.3's static predictors `{0, 1, 2, 4, 5}` at `nb`.
+#[inline]
+const fn predict_h3(predictor: u32, nb: &Neighbours) -> i64 {
+    match predictor {
+        0 => 0,
+        1 => nb.w,
+        2 => nb.n,
+        4 => {
+            if (nb.n - nb.nw).abs() < (nb.w - nb.nw).abs() {
+                nb.w
+            } else {
+                nb.n
+            }
+        }
+        _ => gradient(nb.w, nb.n, nb.nw),
+    }
+}
+
+/// Picks the lowest-entropy Table H.3 predictor for `channel` (evaluated on a
+/// bounded row subsample when large, ties preferring `PREDICTOR_GRADIENT`).
+fn choose_channel_predictor(channel: &OutChannel<'_>) -> u32 {
+    let width = usize::try_from(channel.width).unwrap_or(1).max(1);
+    let height = usize::try_from(channel.height).unwrap_or(0);
+    let n = channel.samples.len();
+    if n < 8 || height == 0 {
+        return PREDICTOR_GRADIENT;
+    }
+    let stride = n.div_ceil(LEARN_SAMPLE_TARGET).max(1);
+    let mut hists = [[0u32; 64]; PREDICTOR_CANDIDATES.len()];
+    let mut extras = [0.0f64; PREDICTOR_CANDIDATES.len()];
+
+    for y in (0..height).step_by(stride) {
+        let Some(row) = channel.samples.get(y * width..(y + 1) * width) else {
+            continue;
+        };
+        let prev = if y > 0 {
+            channel.samples.get((y - 1) * width..y * width)
+        } else {
+            None
+        };
+        let prev2 = if y > 1 {
+            channel.samples.get((y - 2) * width..(y - 1) * width)
+        } else {
+            None
+        };
+        for (x, &sample) in row.iter().enumerate() {
+            let s = i64::from(sample);
+            let nb = Neighbours::gather(row, prev, prev2, x);
+            for (slot_idx, &pred_id) in PREDICTOR_CANDIDATES.iter().enumerate() {
+                let res = narrow_to_i32(s - predict_h3(pred_id, &nb));
+                let (tok, ext) = cheap_token(pack_signed(res));
+                if let Some(bin) = hists.get_mut(slot_idx).and_then(|h| h.get_mut(tok.min(63))) {
+                    *bin += 1;
+                }
+                if let Some(e) = extras.get_mut(slot_idx) {
+                    *e += f64::from(ext);
+                }
+            }
+        }
+    }
+
+    let grad_idx = PREDICTOR_CANDIDATES.len() - 1;
+    let mut best_pred = PREDICTOR_GRADIENT;
+    let mut best_cost = histogram_bits(
+        hists.get(grad_idx).map_or(&[][..], |h| &h[..]),
+        extras.get(grad_idx).copied().unwrap_or(0.0),
+    );
+    for (slot_idx, &pred_id) in PREDICTOR_CANDIDATES.iter().enumerate() {
+        let cost = histogram_bits(
+            hists.get(slot_idx).map_or(&[][..], |h| &h[..]),
+            extras.get(slot_idx).copied().unwrap_or(0.0),
+        );
+        if cost + 4.0 < best_cost {
+            best_cost = cost;
+            best_pred = pred_id;
+        }
+    }
+    best_pred
 }
 
 /// Table H.3 row 5.
@@ -915,7 +1192,7 @@ fn learn_channel_tree(channel: &CodedChannel) -> ChannelTree {
 #[derive(Debug, Clone, Copy)]
 enum StreamNode {
     Decision { property: u32, value: i32 },
-    Leaf,
+    Leaf { predictor: u32 },
 }
 
 /// The MA tree of one control-image stream and the leaf numbering H.4.2's
@@ -1019,7 +1296,10 @@ impl StreamTree {
                     {
                         *slot = u32::try_from(ctx).unwrap_or(u32::MAX);
                     }
-                    nodes.push(StreamNode::Leaf);
+                    let predictor = coded
+                        .get(channel)
+                        .map_or(PREDICTOR_GRADIENT, |c| c.predictor);
+                    nodes.push(StreamNode::Leaf { predictor });
                     ctx += 1;
                 }
                 None => {}
@@ -1032,24 +1312,73 @@ impl StreamTree {
         }
     }
 
-    /// Writes the tree as H.4.2's breadth-first stream under [`TREE_CODE`].
+    /// Writes the tree as H.4.2's breadth-first stream, picking whichever of
+    /// `TREE_CODE`, full `Prefix`, or `Ans` produces the shortest bitstream.
     fn write(&self, w: &mut BitWriter) -> Result<()> {
-        TREE_CODE.write_bundle(w, TREE_NUM_CONTEXTS)?;
+        let mut events: Vec<(usize, u32)> = Vec::with_capacity(self.nodes.len() * 5);
         for node in &self.nodes {
             match *node {
                 StreamNode::Decision { property, value } => {
-                    TREE_CODE.write_uint(w, property.saturating_add(1))?; // ctx 1
-                    TREE_CODE.write_uint(w, pack_signed(value))?; // ctx 0
+                    events.push((1, property.saturating_add(1)));
+                    events.push((0, pack_signed(value)));
                 }
-                StreamNode::Leaf => {
-                    TREE_CODE.write_uint(w, 0)?; // ctx 1: property + 1 == 0 marks a leaf
-                    TREE_CODE.write_uint(w, PREDICTOR_GRADIENT)?; // ctx 2: predictor
-                    TREE_CODE.write_uint(w, pack_signed(0))?; // ctx 3: offset
-                    TREE_CODE.write_uint(w, 0)?; // ctx 4: mul_log
-                    TREE_CODE.write_uint(w, 0)?; // ctx 5: mul_bits, so multiplier = 1
+                StreamNode::Leaf { predictor } => {
+                    events.push((1, 0));
+                    events.push((2, predictor));
+                    events.push((3, pack_signed(0)));
+                    events.push((4, 0));
+                    events.push((5, 0));
                 }
             }
         }
+        let mut legacy = BitWriter::new();
+        let legacy_ok = (|| -> Result<()> {
+            TREE_CODE.write_bundle(&mut legacy, TREE_NUM_CONTEXTS)?;
+            for &(_, val) in &events {
+                TREE_CODE.write_uint(&mut legacy, val)?;
+            }
+            Ok(())
+        })()
+        .is_ok();
+
+        let mut census = TokenCensus::new(TREE_NUM_CONTEXTS)?;
+        for &(ctx, val) in &events {
+            census.record(ctx, val)?;
+        }
+        seed_empty_contexts(&mut census, TREE_NUM_CONTEXTS, events.is_empty());
+        let config = best_hybrid_config(&census, TREE_NUM_CONTEXTS, None)?;
+
+        let mut best: Option<BitWriter> = legacy_ok.then_some(legacy);
+        for mode in [CodingMode::Prefix, CodingMode::Ans] {
+            let Ok(plan) = EncoderPlan::identity(TREE_NUM_CONTEXTS, mode, config) else {
+                continue;
+            };
+            let Ok(tables) = EntropyTables::build(&plan, &census) else {
+                continue;
+            };
+            let mut cand = BitWriter::new();
+            if tables.write_bundle(&mut cand).is_err() {
+                continue;
+            }
+            let mut enc = SymbolEncoder::new(&tables);
+            let mut ok = true;
+            for &(ctx, val) in &events {
+                if enc.push_uint(ctx, val).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || enc.write_stream(&mut cand).is_err() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| cand.bit_len() < b.bit_len()) {
+                best = Some(cand);
+            }
+        }
+        let chosen = best.ok_or_else(|| {
+            EncodeError::unsupported("control-stream MA tree encoding failed", "H.4.2")
+        })?;
+        w.append_writer(&chosen)?;
         Ok(())
     }
 }
@@ -1123,7 +1452,8 @@ mod tests {
             height,
             samples: &samples,
         }];
-        let coded = CodedChannel::analyse(&channels, 0, true).expect("analyses");
+        let coded = CodedChannel::analyse_with_predictor(&channels, 0, true, PREDICTOR_GRADIENT)
+            .expect("analyses");
         for y in 0..height {
             for x in 0..width {
                 let expected =
@@ -1144,7 +1474,8 @@ mod tests {
             height: 3,
             samples: &samples,
         }];
-        let coded = CodedChannel::analyse(&channels, 0, true).expect("analyses");
+        let coded = CodedChannel::analyse_with_predictor(&channels, 0, true, PREDICTOR_GRADIENT)
+            .expect("analyses");
         let i = 2 * 4 + 2;
         let by_property = |p: u32| {
             let column = coded
@@ -1264,7 +1595,8 @@ mod tests {
             height,
             samples: &samples,
         }];
-        let coded = CodedChannel::analyse(&channels, 0, true).expect("analyses");
+        let coded = CodedChannel::analyse_with_predictor(&channels, 0, true, PREDICTOR_GRADIENT)
+            .expect("analyses");
         let tree = learn_channel_tree(&coded);
         assert!(
             tree.num_leaves >= 2,

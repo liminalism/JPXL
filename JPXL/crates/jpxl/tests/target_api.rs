@@ -48,7 +48,7 @@ fn score_100_routes_to_lossless() {
             assert_eq!(outcome.status, PerceptualStatus::RoutedToLossless);
             assert_eq!(outcome.achieved_score, Some(100.0));
             assert!((outcome.requested_score - 100.0).abs() < f64::EPSILON);
-            assert_eq!(outcome.metric_version.as_str(), "ssimulacra2-jpxl-1");
+            assert_eq!(outcome.metric_version.as_str(), "ssimulacra2-jpxl-2");
             assert_eq!(
                 outcome.exact_bytes,
                 u64::try_from(routed.len()).unwrap_or(u64::MAX)

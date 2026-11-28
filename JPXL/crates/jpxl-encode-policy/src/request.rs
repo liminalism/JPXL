@@ -77,13 +77,13 @@ impl RateTarget {
 }
 
 /// A perceptual metric the quality controller can target.
-///
-/// One metric today; the enum exists so a future metric is an added variant,
-/// not a breaking change to [`PerceptualTarget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerceptualMetric {
-    /// SSIMULACRA 2, in this project's own calibration.
+    /// SSIMULACRA 2, in this project's own calibration (primary `--quality` contract).
     Ssimulacra2,
+    /// Clean-room hybrid perceptual metric combining SSIMULACRA 2 with
+    /// full-resolution locally-masked $L_8$ edge-ringing pooling.
+    Hybrid,
 }
 
 impl PerceptualMetric {
@@ -94,7 +94,8 @@ impl PerceptualMetric {
     #[must_use]
     pub const fn version(self) -> MetricVersion {
         match self {
-            Self::Ssimulacra2 => MetricVersion("ssimulacra2-jpxl-1"),
+            Self::Ssimulacra2 => MetricVersion("ssimulacra2-jpxl-2"),
+            Self::Hybrid => MetricVersion("jpxl-hybrid-perceptual-1"),
         }
     }
 }
@@ -428,6 +429,27 @@ pub enum EpfSharpnessMode {
     /// Butteraugli hot spots against `cjxl` at matched bytes — are smoothed
     /// less while flat and gently textured blocks keep the Phase 5I filter.
     Adaptive(AdaptiveSharpness),
+    /// Wave 5: border- and edge-asymmetry-aware sharpness. Interior 8×8 cells
+    /// of merged varblocks (`16x16`..`64x64`) and high-noise organic textures
+    /// drop sharpness (`1..3`) so internal 8×8 grid lines and grain are not
+    /// blurred, while real varblock seams and flat-bordered step edges raise
+    /// sharpness (`5..7`) so J.4 suppresses flat-side Gibbs ringing without
+    /// crossing step edges.
+    EdgeAndBorderAdaptive,
+}
+
+/// Custom I.2.4 dequantization-matrix policy for `HfGlobal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DequantMatrixMode {
+    /// Table I.6 `all_default` (`1`-bit header).
+    #[default]
+    Default,
+    /// Flatter high-frequency `Mult(v)` slopes (`0.75x`), preserving fine
+    /// texture at high fidelity.
+    HighFidelity,
+    /// Steeper high-frequency `Mult(v)` rolloff (`1.22x`), damping mosquito
+    /// noise at low bitrates.
+    SteepLowRate,
 }
 
 /// The three constants of [`EpfSharpnessMode::Adaptive`].
@@ -637,6 +659,69 @@ impl CoverRateModel {
             },
         }
     }
+
+    /// Transform-aware residual-bit multiplier covering square, rectangular,
+    /// intra-8x8, and 64x64 transforms.
+    #[must_use]
+    pub fn scale_for_transform(self, transform: jpxl_core::varblock::TransformType) -> f64 {
+        use jpxl_core::varblock::TransformType;
+        match self {
+            Self::Legacy => 1.0,
+            Self::Calibrated => match transform {
+                TransformType::Dct16x8 | TransformType::Dct8x16 => 1.59,
+                TransformType::Dct16x16 => 1.63,
+                TransformType::Dct32x8 | TransformType::Dct8x32 => 1.66,
+                TransformType::Dct32x16 | TransformType::Dct16x32 => 1.75,
+                TransformType::Dct32x32 => 1.88,
+                TransformType::Dct64x32 | TransformType::Dct32x64 => 1.98,
+                TransformType::Dct64x64
+                | TransformType::Dct128x64
+                | TransformType::Dct64x128
+                | TransformType::Dct128x128
+                | TransformType::Dct256x128
+                | TransformType::Dct128x256
+                | TransformType::Dct256x256 => 2.08,
+                _ => 1.56,
+            },
+            Self::Custom { .. } => self.scale(transform.coeff_cols()),
+        }
+    }
+
+    /// Transform-aware fixed bits covering square, rectangular, intra-8x8, and
+    /// 64x64 transforms (including `DctSelect != 0` cost on intra-8x8 specials).
+    #[must_use]
+    pub fn fixed_bits_for_transform(self, transform: jpxl_core::varblock::TransformType) -> f64 {
+        use jpxl_core::varblock::TransformType;
+        match self {
+            Self::Legacy => {
+                if transform == TransformType::Dct8x8 {
+                    2.0
+                } else {
+                    34.0
+                }
+            }
+            Self::Calibrated => match transform {
+                TransformType::Dct8x8 => 5.5,
+                TransformType::Dct4x4
+                | TransformType::Dct2x2
+                | TransformType::Dct8x4
+                | TransformType::Dct4x8
+                | TransformType::Afv0
+                | TransformType::Afv1
+                | TransformType::Afv2
+                | TransformType::Afv3
+                | TransformType::Hornuss => 5.5 + 3.5,
+                TransformType::Dct16x8 | TransformType::Dct8x16 => 7.0 + 3.5,
+                TransformType::Dct16x16 => 8.4 + 4.0,
+                TransformType::Dct32x8 | TransformType::Dct8x32 => 8.4 + 4.0,
+                TransformType::Dct32x16 | TransformType::Dct16x32 => 7.5 + 4.0,
+                TransformType::Dct32x32 => 6.5 + 4.0,
+                TransformType::Dct64x32 | TransformType::Dct32x64 => 8.0 + 4.5,
+                _ => 9.0 + 4.5,
+            },
+            Self::Custom { .. } => self.fixed_bits(transform.coeff_cols()),
+        }
+    }
 }
 
 /// Research policy for the cover objective's per-cell frequency weight.
@@ -828,6 +913,24 @@ pub struct EncodeRequest {
     /// samples in, so the decoder does not quantize a 16-bit original down to
     /// 8-bit on the way out.
     pub bits_per_sample: u32,
+    /// Whether I.5.2 adaptive LF smoothing is signalled (`flags` clearing
+    /// `kSkipAdaptiveLFSmoothing`). `false` on [`Self::defaults`] to keep
+    /// Contract A fixed-quantizer bitstreams identical; `true` on target-rate
+    /// and quality presets.
+    pub adaptive_lf_smoothing: bool,
+    /// Custom I.2.4 dequantization-matrix selection (`Default` emits the 1-bit
+    /// `all_default` table).
+    pub dequant_matrices: DequantMatrixMode,
+    /// §F.6 2-pass progressive HF coefficient bit-plane splitting (`shift = [2]`).
+    pub progressive: bool,
+    /// §K.2 `frame_header.upsampling` (`1, 2, 4, 8`).
+    pub upsampling: u32,
+    /// §K.3 automatic recurring high-contrast tile dictionary extraction.
+    pub enable_patches: bool,
+    /// §K.4 automatic isolated thin-stroke spline extraction.
+    pub enable_splines: bool,
+    /// §K.5 automatic flat-region photon-noise LUT estimation (`upsampling == 1`).
+    pub enable_noise: bool,
 }
 
 impl EncodeRequest {
@@ -876,6 +979,13 @@ impl EncodeRequest {
             zero_token_bits: crate::ZERO_TOKEN_BITS,
             resources: jpxl_encode::EncodeResources::auto(),
             bits_per_sample: jpxl_encode::vardct::headers::DEFAULT_BITS_PER_SAMPLE,
+            adaptive_lf_smoothing: false,
+            dequant_matrices: DequantMatrixMode::Default,
+            progressive: false,
+            upsampling: 1,
+            enable_patches: false,
+            enable_splines: false,
+            enable_noise: false,
         }
     }
 
@@ -900,28 +1010,19 @@ impl EncodeRequest {
         let mut request = Self::defaults();
         request.target = Some(target);
         request.quant_lf = QuantLf::new(4).unwrap_or(QuantLf::MIN);
-        request.budget.aq_mode = crate::field::AqMode::Off;
+        request.budget.aq_mode = crate::field::AqMode::EdgeMasked;
         request.budget.rate.lf_fill_probes = 0;
-        request.restoration.epf_iters = 1;
-        request.epf_sharpness = EpfSharpnessMode::Uniform7;
+        request.adaptive_lf_smoothing = true;
+        request.restoration.epf_iters = 2;
+        request.epf_sharpness = EpfSharpnessMode::EdgeAndBorderAdaptive;
         request.cover_frequency_weight = CoverFrequencyWeight::QuantDonor;
-        // Phase 7.2: trailing truncation at lambda×4 is the first rate-aware
-        // quantizer setting that improves SSIMULACRA2 while keeping butteraugli
-        // gain (24/28 and 23/28 pooled; 7/7 both on the clean 1 bpp row).
+        // Phase 7.2 + Wave 3: trailing truncation at lambda×4 paired with a
+        // 1.12x zero-threshold scale (`~0.52 * step` true R-D deadzone,
+        // compensating `quant_bias = 0.93`'s narrow `0.465 * step` window).
         request.quantizer_choice = QuantizerChoiceMode::TrailingTruncation;
         request.lambda_scale = 4.0;
-        // Phase Q2/Q8 established Quality's graduated chroma policy. Phase Q9
-        // extended the same automatic policy boundary to production Balanced
-        // with X=3/B=3 after the full standing screen passed; Fast remains
-        // neutral and explicit scales still pin Manual.
+        request.dead_zone_scale = 1.12;
         request.chroma_hf_policy = ChromaHfPolicy::PresetChroma;
-        // Phase Q4: price the cover objective's rate the way the writer
-        // spends it (per-size residual scales and per-varblock fixed bits
-        // measured by tests/rate_proxy_audit.rs). Passed the standing photo
-        // ladder and seven-scene gate: SSIMULACRA2 +0.048 / +0.059 mean with
-        // worst -0.19, Butteraugli 3-norm -0.15% / -0.13%, max-norm mean
-        // +0.04% / +0.61%, timing neutral. `--cover-rate-model legacy`
-        // reproduces the Phase Q3 streams.
         request.cover_rate_model = CoverRateModel::Calibrated;
         request
     }
@@ -970,6 +1071,16 @@ impl EncodeRequest {
         };
         request.x_qm_scale = x;
         request.b_qm_scale = b;
+        match preset {
+            RateSearchPreset::Fast => {
+                request.restoration.epf_iters = 1;
+                request.epf_sharpness = EpfSharpnessMode::Uniform7;
+            }
+            RateSearchPreset::Balanced => {}
+            RateSearchPreset::Quality => {
+                request.restoration.gaborish = true;
+            }
+        }
         request
     }
 
@@ -1121,10 +1232,15 @@ mod tests {
         let request = EncodeRequest::for_target(target);
         assert_eq!(request.target, Some(target));
         assert_eq!(request.quant_lf.get(), 4);
-        assert_eq!(request.budget.aq_mode, crate::field::AqMode::Off);
+        assert_eq!(request.budget.aq_mode, crate::field::AqMode::EdgeMasked);
+        assert!((request.dead_zone_scale - 1.12).abs() < 1e-6);
         assert_eq!(request.budget.rate.lf_fill_probes, 0);
-        assert_eq!(request.restoration.epf_iters, 1);
-        assert_eq!(request.epf_sharpness, EpfSharpnessMode::Uniform7);
+        assert!(request.adaptive_lf_smoothing);
+        assert_eq!(request.restoration.epf_iters, 2);
+        assert_eq!(
+            request.epf_sharpness,
+            EpfSharpnessMode::EdgeAndBorderAdaptive
+        );
         assert_eq!(request.rate_preset, RateSearchPreset::Balanced);
         assert_eq!(request.chroma_hf_policy, ChromaHfPolicy::PresetChroma);
     }
@@ -1259,8 +1375,12 @@ mod tests {
     #[test]
     fn the_metric_version_is_the_frozen_string() {
         let version = PerceptualMetric::Ssimulacra2.version();
-        assert_eq!(version.as_str(), "ssimulacra2-jpxl-1");
-        assert_eq!(version.to_string(), "ssimulacra2-jpxl-1");
+        assert_eq!(version.as_str(), "ssimulacra2-jpxl-2");
+        assert_eq!(version.to_string(), "ssimulacra2-jpxl-2");
+        assert_eq!(
+            PerceptualMetric::Hybrid.version().as_str(),
+            "jpxl-hybrid-perceptual-1"
+        );
     }
 
     #[test]

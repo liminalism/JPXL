@@ -129,6 +129,7 @@ fn legal_plan(width: u32, height: u32, shift: u32) -> EmissionPlan {
             },
             lf: LfDecision::default(),
             restoration: RestorationDecision::default(),
+            dequant_matrices: None,
             lf_groups: lf_groups.into_boxed_slice(),
         },
         QuantizedFrameIr {

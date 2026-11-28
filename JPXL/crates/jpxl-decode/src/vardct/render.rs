@@ -776,6 +776,27 @@ pub fn apply_patches(
     Ok(())
 }
 
+/// K.4.2: renders centripetal Catmull-Rom splines onto the frame's XYB planes
+/// via pixel-by-pixel addition, after [`apply_patches`] and before [`apply_noise`].
+pub fn apply_splines(
+    planes: &mut ColourPlanes,
+    splines: &jpxl_core::splines::SplinesBundle,
+    lf_chan_corr: &crate::vardct::quantizer::LfChannelCorrelation,
+) -> Result<()> {
+    if splines.is_empty() {
+        return Ok(());
+    }
+    jpxl_core::splines::apply_splines_xyb(
+        &mut planes.planes,
+        planes.width,
+        planes.height,
+        splines,
+        lf_chan_corr.base_correlation_x,
+        lf_chan_corr.base_correlation_b,
+    )?;
+    Ok(())
+}
+
 /// K.5.2: synthesizes and modulates in film-grain-style noise onto the
 /// frame's XYB planes.
 ///

@@ -37,7 +37,7 @@ use crate::vardct::error::{PlanError, PlanResult};
 use crate::vardct::geometry::VardctGeometry;
 use crate::vardct::ids::{LfGroupId, MAX_EXTRA_PRECISION, MAX_SHARPNESS};
 use crate::vardct::plan::{
-    EmissionPlan, EntropyModelPlan, EntropyPlan, HfBlockContextPlan, LfGroupPlan,
+    EmissionPlan, EntropyModelPlan, EntropyPlan, FrameExtensions, HfBlockContextPlan, LfGroupPlan,
     MAX_BLOCK_CTX_MAP_LEN, MAX_CLUSTERS, MAX_NB_BLOCK_CTX, NUM_CHANNELS, PixelPlan,
     QuantizedFrameIr, QuantizedLfGroup, SectionLayout, SpatialPlan,
 };
@@ -91,6 +91,7 @@ pub fn validate(plan: EmissionPlan) -> PlanResult<ValidatedEmissionPlan> {
     let geometry = plan.spatial.frame.geometry()?;
     validate_spatial(&plan.spatial, &geometry)?;
     validate_quantized(&plan.spatial, &plan.quantized, &geometry)?;
+    validate_extensions(&plan.spatial, plan.extensions.as_deref(), &geometry)?;
     validate_entropy(&plan.entropy, &geometry)?;
     validate_sections(&plan, &geometry)?;
     Ok(ValidatedEmissionPlan(plan))
@@ -138,6 +139,7 @@ pub fn validate_pixels(plan: PixelPlan) -> PlanResult<ValidatedPixelPlan> {
     let geometry = plan.spatial.frame.geometry()?;
     validate_spatial(&plan.spatial, &geometry)?;
     validate_quantized(&plan.spatial, &plan.quantized, &geometry)?;
+    validate_extensions(&plan.spatial, plan.extensions.as_deref(), &geometry)?;
     Ok(ValidatedPixelPlan(plan))
 }
 
@@ -491,6 +493,33 @@ fn validate_entropy(entropy: &EntropyPlan, geometry: &VardctGeometry) -> PlanRes
                     i64::try_from(map.len()).unwrap_or(i64::MAX),
                 ));
             }
+            if qf_thresholds.len() > 15 {
+                return Err(PlanError::out_of_range(
+                    "nb_qf_thr",
+                    "I.2.2",
+                    i64::try_from(qf_thresholds.len()).unwrap_or(i64::MAX),
+                ));
+            }
+            for &threshold in qf_thresholds {
+                // 18181-1 I.2.2 reads `1 + U32(u(2), 4 + u(3), 12 + u(5), 44 + u(8))`,
+                // whose representable range is `1..=300`.
+                if !(1..=300).contains(&threshold) {
+                    return Err(PlanError::out_of_range(
+                        "qf_threshold",
+                        "I.2.2",
+                        i64::from(threshold),
+                    ));
+                }
+            }
+            for row in lf_thresholds {
+                if row.len() > 15 {
+                    return Err(PlanError::out_of_range(
+                        "nb_lf_thr",
+                        "I.2.2",
+                        i64::try_from(row.len()).unwrap_or(i64::MAX),
+                    ));
+                }
+            }
         }
     }
     let nb_block_ctx = entropy.block_context.nb_block_ctx();
@@ -657,4 +686,144 @@ fn validate_sections(plan: &EmissionPlan, geometry: &VardctGeometry) -> PlanResu
 #[must_use]
 pub fn lf_group_id(index: usize) -> LfGroupId {
     LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX))
+}
+
+fn validate_extensions(
+    spatial: &SpatialPlan,
+    ext: Option<&FrameExtensions>,
+    geometry: &VardctGeometry,
+) -> PlanResult<()> {
+    let Some(ext) = ext else {
+        return Ok(());
+    };
+    let up = ext.effective_upsampling();
+    if !matches!(up, 1 | 2 | 4 | 8) {
+        return Err(PlanError::out_of_range("upsampling", "F.2", i64::from(up)));
+    }
+    let (img_w, img_h) = ext.image_dimensions(geometry.width(), geometry.height());
+    if img_w == 0 || img_h == 0 {
+        return Err(PlanError::out_of_range("upsampled_size", "D.2", 0));
+    }
+    if img_w.div_ceil(up) != geometry.width() || img_h.div_ceil(up) != geometry.height() {
+        return Err(PlanError::shape(
+            "stored frame dimensions vs upsampled_size",
+            "F.1",
+            u64::from(img_w.div_ceil(up)),
+            u64::from(geometry.width()),
+        ));
+    }
+    if up > 1 && ext.noise.is_some() {
+        return Err(PlanError::out_of_range(
+            "noise combined with upsampling",
+            "K.5",
+            i64::from(up),
+        ));
+    }
+    if !ext.pass_shifts.is_empty() {
+        let expected_shifts = spatial.frame.num_passes.saturating_sub(1) as usize;
+        if ext.pass_shifts.len() != expected_shifts {
+            return Err(PlanError::shape(
+                "pass_shifts length",
+                "F.6",
+                expected_shifts as u64,
+                ext.pass_shifts.len() as u64,
+            ));
+        }
+        for &s in &ext.pass_shifts {
+            if s > 3 {
+                return Err(PlanError::out_of_range("pass shift", "F.6", i64::from(s)));
+            }
+        }
+    }
+    if ext.extra_planes.len() != ext.extra_channels.len() {
+        return Err(PlanError::shape(
+            "extra_planes count",
+            "G.1.3",
+            ext.extra_channels.len() as u64,
+            ext.extra_planes.len() as u64,
+        ));
+    }
+    let stored_area = u64::from(geometry.width()) * u64::from(geometry.height());
+    for (ec, plane) in ext.extra_channels.iter().zip(&ext.extra_planes) {
+        if ec.bits_per_sample == 0 || ec.bits_per_sample > crate::MAX_BITS_PER_SAMPLE {
+            return Err(PlanError::out_of_range(
+                "extra channel bits_per_sample",
+                "D.3.6",
+                i64::from(ec.bits_per_sample),
+            ));
+        }
+        if plane.len() as u64 != stored_area {
+            return Err(PlanError::shape(
+                "extra_plane sample count",
+                "G.1.3",
+                stored_area,
+                plane.len() as u64,
+            ));
+        }
+    }
+    for atlas in &ext.patch_references {
+        if atlas.slot > 3 || atlas.width == 0 || atlas.height == 0 {
+            return Err(PlanError::out_of_range(
+                "patch reference slot or dimensions",
+                "F.2",
+                i64::from(atlas.slot),
+            ));
+        }
+        let area = (atlas.width as usize).saturating_mul(atlas.height as usize);
+        if atlas.planes.iter().any(|p| p.len() != area) {
+            return Err(PlanError::shape(
+                "patch reference plane length",
+                "K.3",
+                area as u64,
+                0,
+            ));
+        }
+    }
+    for patch in &ext.patches {
+        let Some(atlas) = ext
+            .patch_references
+            .iter()
+            .find(|r| r.slot == patch.ref_slot)
+        else {
+            return Err(PlanError::out_of_range(
+                "patch reference slot",
+                "K.3.1",
+                i64::from(patch.ref_slot),
+            ));
+        };
+        if patch.width == 0
+            || patch.height == 0
+            || patch.positions.is_empty()
+            || patch.x0.saturating_add(patch.width) > atlas.width
+            || patch.y0.saturating_add(patch.height) > atlas.height
+        {
+            return Err(PlanError::out_of_range("patch source bounds", "K.3.1", 0));
+        }
+        for pos in &patch.positions {
+            if pos.x.saturating_add(patch.width) > img_w
+                || pos.y.saturating_add(patch.height) > img_h
+            {
+                return Err(PlanError::out_of_range(
+                    "patch destination bounds",
+                    "K.3.1",
+                    0,
+                ));
+            }
+        }
+    }
+    for spline in &ext.splines.splines {
+        if spline.control_points.is_empty() {
+            return Err(PlanError::out_of_range("spline control_points", "K.4.1", 0));
+        }
+        for pair in spline.control_points.windows(2) {
+            if pair.first() == pair.get(1) {
+                return Err(PlanError::out_of_range(
+                    "duplicate consecutive spline control points",
+                    "K.4.1",
+                    0,
+                ));
+            }
+        }
+    }
+    Ok(())
 }

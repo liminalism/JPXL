@@ -13,13 +13,16 @@
 
 use jpxl_encode::EncodeExecutor;
 use jpxl_encode::vardct::ValidatedPixelPlan;
+use jpxl_encode_policy::request::PerceptualMetric;
 use jpxl_encode_policy::{PerceptualEvaluator, PerceptualObservation, PolicyError};
 use jpxl_plan_render::PlanRenderer;
 
+use crate::hybrid::HybridPerceptual;
 use crate::reference::LOW_MEMORY_PIXELS;
+use crate::ringing::ReferenceMask;
 use crate::{
-    LinearRgbView, METRIC_VERSION, MetricError, PrecomputedReference, ReferenceRetention,
-    Ssimulacra2, cumulative_partial_errors,
+    HYBRID_METRIC_VERSION, LinearRgbView, METRIC_VERSION, MetricError, PrecomputedReference,
+    ReferenceRetention, Ssimulacra2, cumulative_partial_errors,
 };
 
 /// Why an evaluator could not be built.
@@ -57,11 +60,16 @@ impl From<jpxl_plan_render::RenderError> for EvaluatorError {
 /// Renders each candidate plan and scores it against a precomputed source.
 pub struct PlanRenderEvaluator<'e> {
     renderer: PlanRenderer,
+    metric_kind: PerceptualMetric,
     metric: Ssimulacra2,
+    hybrid: Option<(HybridPerceptual, ReferenceMask)>,
     reference: PrecomputedReference,
     /// The candidate's linear-RGB planes, reused across probes so each probe
     /// reuses one set of planes rather than allocating three.
     linear: [Vec<f32>; 3],
+    /// Optional normalized `[0, 1]` alpha plane and `premultiplied` flag for RGBA
+    /// checkerboard compositing before scoring.
+    alpha_linear: Option<(Vec<f32>, bool)>,
     bits_per_sample: u32,
     executor: &'e EncodeExecutor,
     evaluations: u32,
@@ -124,6 +132,103 @@ impl<'e> PlanRenderEvaluator<'e> {
         Self::from_linear_planes(width, height, planes, bits_per_sample, executor)
     }
 
+    /// Builds the evaluator from planar 32-bit linear-light sRGB samples
+    /// (`TransferFunction::Linear`, binary32 `BitDepth` — no integer sRGB
+    /// quantization step).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_srgb8`].
+    pub fn from_linear_f32(
+        width: u32,
+        height: u32,
+        planes: [Vec<f32>; 3],
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
+        Self::from_linear_planes(width, height, planes, 32, executor)
+    }
+
+    /// Builds the evaluator from interleaved 8-bit sRGBA samples, compositing
+    /// both the source reference and rendered candidates over a deterministic
+    /// neutral dual-tone checkerboard in linear light.
+    pub fn from_rgba8(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        premultiplied: bool,
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
+        let lut: [f32; 256] =
+            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        let pixels = rgba.len() / 4;
+        let mut planes: [Vec<f32>; 3] = [
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+        ];
+        let mut alpha = Vec::with_capacity(pixels);
+        for px in rgba.chunks_exact(4) {
+            let [cr, cg, cb, ca] = *px else {
+                continue;
+            };
+            planes[0].push(lut.get(usize::from(cr)).copied().unwrap_or(0.0));
+            planes[1].push(lut.get(usize::from(cg)).copied().unwrap_or(0.0));
+            planes[2].push(lut.get(usize::from(cb)).copied().unwrap_or(0.0));
+            alpha.push(f32::from(ca) / 255.0);
+        }
+        composite_over_checkerboard(width, &mut planes, &alpha, premultiplied);
+        let mut eval = Self::from_linear_planes(width, height, planes, 8, executor)?;
+        eval.alpha_linear = Some((alpha, premultiplied));
+        Ok(eval)
+    }
+
+    /// Builds the evaluator from interleaved `1..=16`-bit sRGBA samples.
+    pub fn from_rgba16(
+        width: u32,
+        height: u32,
+        rgba: &[u16],
+        bits_per_sample: u32,
+        premultiplied: bool,
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
+        let max = f32::from(u16::MAX).min(((1u32 << bits_per_sample.clamp(1, 16)) - 1) as f32);
+        let lut: Vec<f32> = (0..=u32::from(u16::MAX))
+            .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
+            .collect();
+        let pixels = rgba.len() / 4;
+        let mut planes: [Vec<f32>; 3] = [
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+        ];
+        let mut alpha = Vec::with_capacity(pixels);
+        for px in rgba.chunks_exact(4) {
+            let [cr, cg, cb, ca] = *px else {
+                continue;
+            };
+            planes[0].push(lut.get(usize::from(cr)).copied().unwrap_or(0.0));
+            planes[1].push(lut.get(usize::from(cg)).copied().unwrap_or(0.0));
+            planes[2].push(lut.get(usize::from(cb)).copied().unwrap_or(0.0));
+            alpha.push((f32::from(ca) / max).clamp(0.0, 1.0));
+        }
+        composite_over_checkerboard(width, &mut planes, &alpha, premultiplied);
+        let mut eval = Self::from_linear_planes(width, height, planes, bits_per_sample, executor)?;
+        eval.alpha_linear = Some((alpha, premultiplied));
+        Ok(eval)
+    }
+
+    /// Selects which perceptual metric (`Ssimulacra2` default or `Hybrid`)
+    /// evaluates candidate plans.
+    #[must_use]
+    pub fn with_metric(mut self, kind: PerceptualMetric) -> Self {
+        self.metric_kind = kind;
+        if kind == PerceptualMetric::Hybrid && self.hybrid.is_none() {
+            let mask = ReferenceMask::new(&self.reference, self.executor);
+            self.hybrid = Some((HybridPerceptual::new(), mask));
+        }
+        self
+    }
+
     fn from_linear_planes(
         width: u32,
         height: u32,
@@ -140,9 +245,12 @@ impl<'e> PlanRenderEvaluator<'e> {
         )?;
         Ok(Self {
             renderer: PlanRenderer::new()?,
+            metric_kind: PerceptualMetric::Ssimulacra2,
             metric: Ssimulacra2::new(),
+            hybrid: None,
             reference,
             linear: [Vec::new(), Vec::new(), Vec::new()],
+            alpha_linear: None,
             bits_per_sample,
             executor,
             evaluations: 0,
@@ -164,7 +272,7 @@ impl<'e> PlanRenderEvaluator<'e> {
         want: bool,
         candidate: &ValidatedPixelPlan,
     ) -> (Option<f64>, Option<u64>) {
-        if !want {
+        if !want || candidate.plan().extensions.is_some() || self.alpha_linear.is_some() {
             return (None, None);
         }
         let start = std::time::Instant::now();
@@ -219,9 +327,17 @@ impl<'e> PlanRenderEvaluator<'e> {
         });
         let [r, g, b] = &planes;
         let view = LinearRgbView::new(width, height, r, g, b)?;
-        let result = self.metric.score(&self.reference, view, self.executor)?;
+        let score = if let Some((hybrid_scorer, mask)) = &mut self.hybrid {
+            hybrid_scorer
+                .score(&self.reference, mask, view, self.executor)?
+                .score
+        } else {
+            self.metric
+                .score(&self.reference, view, self.executor)?
+                .score
+        };
         self.evaluations = self.evaluations.saturating_add(1);
-        Ok(result.score)
+        Ok(score)
     }
 
     /// How many candidates have been scored.
@@ -234,6 +350,7 @@ impl<'e> PlanRenderEvaluator<'e> {
     #[must_use]
     pub fn reference_bytes(&self) -> usize {
         self.reference.retained_bytes()
+            + self.hybrid.as_ref().map_or(0, |(_, m)| m.retained_bytes())
     }
 }
 
@@ -262,6 +379,9 @@ impl PlanRenderEvaluator<'_> {
                 what: "a candidate plan the renderer could not reconstruct",
             })?;
         self.linear = linear;
+        if let Some((ref alpha, premul)) = self.alpha_linear {
+            composite_over_checkerboard(width, &mut self.linear, alpha, premul);
+        }
         let render_millis = u64::try_from(render_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let [r, g, b] = &self.linear;
         let view =
@@ -269,19 +389,32 @@ impl PlanRenderEvaluator<'_> {
                 what: "a rendered frame whose planes do not match its dimensions",
             })?;
         let metric_start = std::time::Instant::now();
-        let result = self
-            .metric
-            .score(&self.reference, view, self.executor)
-            .map_err(|_| PolicyError::Unsupported {
-                what: "a candidate whose dimensions differ from the source",
-            })?;
+        let (score, partial_errors) = if let Some((hybrid_scorer, mask)) = &mut self.hybrid {
+            let res = hybrid_scorer
+                .score(&self.reference, mask, view, self.executor)
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a candidate whose dimensions differ from the source",
+                })?;
+            let partials = self
+                .rejection_shadow
+                .then(|| HybridPerceptual::cumulative_partial_errors(&res));
+            (res.score, partials)
+        } else {
+            let result = self
+                .metric
+                .score(&self.reference, view, self.executor)
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a candidate whose dimensions differ from the source",
+                })?;
+            let partials = self
+                .rejection_shadow
+                .then(|| cumulative_partial_errors(&result.scales));
+            (result.score, partials)
+        };
         let metric_millis = u64::try_from(metric_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.evaluations = self.evaluations.saturating_add(1);
-        let partial_errors = self
-            .rejection_shadow
-            .then(|| cumulative_partial_errors(&result.scales));
         Ok(PerceptualObservation {
-            score: result.score,
+            score,
             surrogate_score,
             surrogate_millis,
             render_millis: Some(render_millis),
@@ -320,12 +453,15 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
         // The decimated surrogate render runs first (see `evaluate_with`).
         let (surrogate_score, surrogate_millis) = self.surrogate_of(want_surrogate, &candidate);
         let render_start = std::time::Instant::now();
-        let (width, height, linear) = self
+        let (width, height, mut linear) = self
             .renderer
             .render_linear_at_depth_with(&candidate, self.bits_per_sample, self.executor)
             .map_err(|_| PolicyError::Unsupported {
                 what: "a candidate plan the renderer could not reconstruct",
             })?;
+        if let Some((ref alpha, premul)) = self.alpha_linear {
+            composite_over_checkerboard(width, &mut linear, alpha, premul);
+        }
         let render_millis = u64::try_from(render_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Once reconstruction is complete, the coefficient payload is not
         // needed for this score. Exact finalists are rebuilt deterministically
@@ -336,21 +472,41 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
         // renderer's scratch before the metric allocates its own.
         self.renderer.release_scratch();
         let metric_start = std::time::Instant::now();
-        let result = self
-            .metric
-            .score_owned(&self.reference, width, height, linear, self.executor)
-            .map_err(|_| PolicyError::Unsupported {
-                what: "a candidate whose dimensions differ from the source",
+        let (score, partial_errors) = if let Some((hybrid_scorer, mask)) = &mut self.hybrid {
+            let [r, g, b] = &linear;
+            let view = LinearRgbView::new(width, height, r, g, b).map_err(|_| {
+                PolicyError::Unsupported {
+                    what: "a rendered frame whose planes do not match its dimensions",
+                }
             })?;
+            let res = hybrid_scorer
+                .score(&self.reference, mask, view, self.executor)
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a candidate whose dimensions differ from the source",
+                })?;
+            hybrid_scorer.release_scratch();
+            let partials = self
+                .rejection_shadow
+                .then(|| HybridPerceptual::cumulative_partial_errors(&res));
+            (res.score, partials)
+        } else {
+            let result = self
+                .metric
+                .score_owned(&self.reference, width, height, linear, self.executor)
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a candidate whose dimensions differ from the source",
+                })?;
+            self.metric.release_scratch();
+            let partials = self
+                .rejection_shadow
+                .then(|| cumulative_partial_errors(&result.scales));
+            (result.score, partials)
+        };
         let metric_millis = u64::try_from(metric_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.metric.release_scratch();
         self.evaluations = self.evaluations.saturating_add(1);
-        let partial_errors = self
-            .rejection_shadow
-            .then(|| cumulative_partial_errors(&result.scales));
         Ok((
             PerceptualObservation {
-                score: result.score,
+                score,
                 surrogate_score,
                 surrogate_millis,
                 render_millis: Some(render_millis),
@@ -362,13 +518,17 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
     }
 
     fn supports_surrogate(&self) -> bool {
-        true
+        self.metric_kind == PerceptualMetric::Ssimulacra2 && self.alpha_linear.is_none()
     }
 
     fn evaluate_surrogate_owned(
         &mut self,
         candidate: ValidatedPixelPlan,
     ) -> jpxl_encode_policy::Result<Option<PerceptualObservation>> {
+        if candidate.plan().extensions.is_some() || self.alpha_linear.is_some() {
+            drop(candidate);
+            return Ok(None);
+        }
         // The previous probe's planes come back as render scratch, exactly as
         // on the canonical path; a surrogate probe never pays a
         // full-resolution restoration, colour pass or metric.
@@ -422,7 +582,45 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
     }
 
     fn metric_version(&self) -> &'static str {
-        METRIC_VERSION
+        match self.metric_kind {
+            PerceptualMetric::Ssimulacra2 => METRIC_VERSION,
+            PerceptualMetric::Hybrid => HYBRID_METRIC_VERSION,
+        }
+    }
+}
+
+/// Composites planar linear-light RGB over a deterministic 8x8 neutral
+/// checkerboard (`0.25` / `0.75`) using `alpha` (`[0, 1]`), so transparent pixels
+/// carry zero RGB distortion weight and semi-transparent edges are weighted by
+/// their rendered opacity.
+fn composite_over_checkerboard(
+    width: u32,
+    planes: &mut [Vec<f32>; 3],
+    alpha: &[f32],
+    premultiplied: bool,
+) {
+    let w = (width as usize).max(1);
+    for (idx, &a_raw) in alpha.iter().enumerate() {
+        let a = a_raw.clamp(0.0, 1.0);
+        if a >= 1.0 {
+            continue;
+        }
+        let x = idx % w;
+        let y = idx / w;
+        let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+            0.25f32
+        } else {
+            0.75f32
+        };
+        for plane in planes.iter_mut() {
+            if let Some(c) = plane.get_mut(idx) {
+                *c = if premultiplied {
+                    *c + (1.0 - a) * bg
+                } else {
+                    *c * a + (1.0 - a) * bg
+                };
+            }
+        }
     }
 }
 

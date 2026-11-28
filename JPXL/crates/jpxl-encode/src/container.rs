@@ -43,6 +43,98 @@ pub const EXTENDED_LEVEL: u8 = 10;
 /// The high bit of a `jxlp` index, marking the final fragment (18181-2 9.10).
 const JXLP_LAST_FLAG: u32 = 0x8000_0000;
 
+/// Inspects a naked codestream emitted by this crate to determine whether
+/// Annex M of 18181-1 requires Level 10 (`modular_16bit_buffers == false` or
+/// `bits_per_sample > MAX_16BIT_BUFFER_BPS`).
+#[must_use]
+pub fn codestream_needs_extended_level(codestream: &[u8], bits_per_sample: u32) -> bool {
+    use jpxl_bitstream::{BitReader, U32Dist, U32Spec, read_u32};
+
+    if bits_per_sample > crate::headers::MAX_16BIT_BUFFER_BPS {
+        return true;
+    }
+    const SIZE_DIM_SPEC: U32Spec = U32Spec::new([
+        U32Dist::BitsOffset { bits: 9, offset: 1 },
+        U32Dist::BitsOffset {
+            bits: 13,
+            offset: 1,
+        },
+        U32Dist::BitsOffset {
+            bits: 18,
+            offset: 1,
+        },
+        U32Dist::BitsOffset {
+            bits: 30,
+            offset: 1,
+        },
+    ]);
+    const INT_BPS_SPEC: U32Spec = U32Spec::new([
+        U32Dist::Val(8),
+        U32Dist::Val(10),
+        U32Dist::Val(12),
+        U32Dist::BitsOffset { bits: 6, offset: 1 },
+    ]);
+    const FLOAT_BPS_SPEC: U32Spec = U32Spec::new([
+        U32Dist::Val(32),
+        U32Dist::Val(16),
+        U32Dist::Val(24),
+        U32Dist::BitsOffset { bits: 6, offset: 1 },
+    ]);
+
+    let mut r = BitReader::new(codestream);
+    if r.read_bits(16).ok() != Some(0x0AFF) {
+        return false;
+    }
+    let Some(div8) = r.read_bool().ok() else {
+        return false;
+    };
+    if div8 {
+        if r.read_bits(5).is_err() {
+            return false;
+        }
+    } else if read_u32(&mut r, &SIZE_DIM_SPEC).is_err() {
+        return false;
+    }
+    let Some(ratio) = r.read_bits(3).ok() else {
+        return false;
+    };
+    if ratio == 0 {
+        if div8 {
+            if r.read_bits(5).is_err() {
+                return false;
+            }
+        } else if read_u32(&mut r, &SIZE_DIM_SPEC).is_err() {
+            return false;
+        }
+    }
+    let Some(all_default) = r.read_bool().ok() else {
+        return false;
+    };
+    if all_default {
+        return false; // Table D.3 default has modular_16bit_buffers == true
+    }
+    let Some(extra_fields) = r.read_bool().ok() else {
+        return false;
+    };
+    if extra_fields {
+        return false;
+    }
+    let Some(float_sample) = r.read_bool().ok() else {
+        return false;
+    };
+    if float_sample {
+        if read_u32(&mut r, &FLOAT_BPS_SPEC).is_err() || r.read_bits(4).is_err() {
+            return false;
+        }
+    } else if read_u32(&mut r, &INT_BPS_SPEC).is_err() {
+        return false;
+    }
+    let Some(modular_16bit_buffers) = r.read_bool().ok() else {
+        return false;
+    };
+    !modular_16bit_buffers
+}
+
 /// Wraps `codestream` in a container, declaring `level` when it is not the
 /// default.
 ///

@@ -13,11 +13,16 @@ use crate::{PolicyError, Result};
 
 const COST_FRAC_BITS: u32 = 8;
 const COST_ONE: u32 = 1 << COST_FRAC_BITS;
+/// ANS minimum floor (`LOG_TAB_SIZE = 12` -> `p = 1/4096` -> `12` bits) plus a
+/// 2-bit unseen-alphabet header margin when pricing a zero-count bin.
+const UNSEEN_FLOOR_Q8: u32 = 12 * COST_ONE;
+const UNSEEN_PENALTY_Q8: u32 = 2 * COST_ONE;
 
 #[derive(Debug, Clone)]
 struct ClusterCost {
     total_log2_q8: u32,
-    count_log2_q8: Box<[u32]>,
+    /// `Some(log2_q8(count))` when `count > 0`, `None` for zero-count bins.
+    count_log2_q8: Box<[Option<u32>]>,
     hybrid: jpxl_entropy::HybridUintConfig,
 }
 
@@ -64,7 +69,7 @@ impl EntropyCostView {
                 count_log2_q8: histogram
                     .counts()
                     .iter()
-                    .map(|&count| log2_q8(u64::from(count.max(1))))
+                    .map(|&count| (count > 0).then(|| log2_q8(u64::from(count))))
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 hybrid,
@@ -110,11 +115,14 @@ impl EntropyCostView {
                 what: "an HF event value outside its hybrid-uint configuration",
             })?;
         let token = usize::try_from(split.token).unwrap_or(usize::MAX);
-        let count_log2 = cluster.count_log2_q8.get(token).copied().unwrap_or(0);
-        Ok(cluster
-            .total_log2_q8
-            .saturating_sub(count_log2)
-            .saturating_add(split.extra_bits.saturating_mul(COST_ONE)))
+        let token_bits_q8 = match cluster.count_log2_q8.get(token).copied().flatten() {
+            Some(count_log2) => cluster.total_log2_q8.saturating_sub(count_log2),
+            None => cluster
+                .total_log2_q8
+                .max(UNSEEN_FLOOR_Q8)
+                .saturating_add(UNSEEN_PENALTY_Q8),
+        };
+        Ok(token_bits_q8.saturating_add(split.extra_bits.saturating_mul(COST_ONE)))
     }
 }
 
@@ -213,5 +221,26 @@ mod tests {
         let mut broken = model(vec![1]);
         broken.hybrid_uint = Box::new([]);
         assert!(EntropyCostView::from_model(&broken).is_err());
+    }
+
+    #[test]
+    fn zero_count_and_out_of_range_bins_cost_ans_floor_rather_than_count_one() {
+        let mut m = model(vec![64, 0, 1]);
+        m.hybrid_uint = vec![HybridUintPlan {
+            split_exponent: 4,
+            msb_in_token: 0,
+            lsb_in_token: 0,
+        }]
+        .into_boxed_slice();
+        let view = EntropyCostView::from_model(&m).expect("view");
+        let ctx = PreContextId::new(0);
+        let seen_one = view.cost_q8(ctx, 2).expect("count=1");
+        let unseen_zero = view.cost_q8(ctx, 1).expect("count=0");
+        let unseen_oob = view.cost_q8(ctx, 5).expect("out-of-range");
+        assert!(
+            unseen_zero > seen_one,
+            "zero-count bin ({unseen_zero}) must cost strictly more than count=1 ({seen_one})"
+        );
+        assert_eq!(unseen_zero, unseen_oob);
     }
 }

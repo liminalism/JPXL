@@ -595,18 +595,17 @@ pub fn predict_cases(
             }
         }
     }
-    let large_frame_only_ood =
+    let mut large_frame_only_ood =
         ood_flags.as_slice() == ["log2_pixels"] && above_range.as_slice() == ["log2_pixels"];
     let mut fallback_reason = (!ood_flags.is_empty()).then_some("ood_feature");
     // Neighbours that disagree by more than the table's spread bound do not
-    // know this frame: the table's median is no safer than its candidate, so
-    // the frame keeps the legacy start like any other out-of-distribution
-    // one. Adopted after the 2026-09-02 holdout trial's second round, where
-    // the 256x256 saturated block (inside the table's range, nearest to two
-    // solid-colour cases, spread 0.42) again ended Fast under target.
-    if !large_frame_only_ood && ln_high - ln_low > QPV2_CASES_SPREAD_FALLBACK {
+    // know this frame, including on large out-of-domain frames: clear
+    // `large_frame_only_ood` so `predict` falls back instead of trusting
+    // disagreeing neighbours.
+    if ln_high - ln_low > QPV2_CASES_SPREAD_FALLBACK {
         ood_flags.push("case_spread");
         fallback_reason = Some("wide_interval");
+        large_frame_only_ood = false;
     }
     Some(QualityPredictionV2 {
         median_rung: rung_floor(ln_median.exp()),

@@ -94,33 +94,47 @@ const fn upper_rungs() -> u32 {
     total
 }
 
-/// Above the ceiling, the LF quantiser is coupled to the segment: `quant_lf`
-/// is multiplied by `k` while that keeps it at or below this bound, so as
-/// `global_scale` halves across the first segments the LF step is unchanged
-/// and the LF/HF balance the ladder holds below the ceiling carries through
-/// it. The bound exists because jxl-oxide narrows `LfQuant` samples to signed
-/// 16 bits (Phase 5F): the LF sample magnitude grows with
-/// `global_scale * quant_lf`, and `MAX_GLOBAL_SCALE * 16` is the product the
-/// fixed-quantizer defaults (`quant_lf` 16 at the ceiling) have always been
-/// allowed to reach; a synthetic high-contrast oracle fixture wraps at twice
-/// that. Beyond the bound `quant_lf` stays put and the LF step sawtooths by
-/// at most `1 / (k + 1)` across a segment join, which for the target policy's
-/// `quant_lf` 4 starts only above four octaves past the ceiling.
-const LF_COUPLING_MAX_QUANT_LF: u32 = 16;
-
-/// The coupled `quant_lf` for segment `k`: the largest `base * j`, `j <= k`,
-/// that stays within [`LF_COUPLING_MAX_QUANT_LF`] — or `base` itself when
-/// even `k = 1` would not (a request already finer than the bound is left
-/// exactly as asked).
-fn coupled_quant_lf(base: QuantLf, k: u32) -> QuantLf {
-    let mut best = base;
-    for j in 2..=k {
-        match QuantLf::new(base.get().saturating_mul(j)) {
-            Ok(candidate) if candidate.get() <= LF_COUPLING_MAX_QUANT_LF => best = candidate,
-            _ => break,
+/// Above the ceiling, the LF quantizer is coupled strictly monotonically to
+/// `HfMul` by factoring `base * k = quant_lf * (1 << extra_precision)` across
+/// I.2.1's `quant_lf` (`1..=65536`) and G.2.2's `extra_precision` (`0..=3`).
+///
+/// Factoring powers of two up to `8` into `extra_precision` keeps `quant_lf`
+/// compact (leaving full `FINE_BASELINE` headroom for `AqSetup` and using two
+/// `extra_precision` bits already present in every `LfGroup`), while ensuring
+/// `lf_effective_scale = global_scale * quant_lf * (1 << extra_precision)`
+/// equals `effective_scale(rung) * base` without any backward sawtooth at
+/// segment joins.
+fn coupled_lf(base: QuantLf, k: u32) -> (QuantLf, u8) {
+    if k <= 1 {
+        return (base, 0);
+    }
+    let total = u64::from(base.get()).saturating_mul(u64::from(k));
+    let k_tz = k.trailing_zeros();
+    let preferred_ep = if k_tz > 0 {
+        k_tz.min(3)
+    } else {
+        total.trailing_zeros().min(3)
+    };
+    for ep in [preferred_ep, total.trailing_zeros().min(3), 3, 2, 1, 0] {
+        let shift = 1u64 << ep;
+        if total % shift == 0 {
+            let candidate = total / shift;
+            if let Ok(candidate_u32) = u32::try_from(candidate)
+                && let Ok(qlf) = QuantLf::new(candidate_u32)
+            {
+                #[allow(clippy::cast_possible_truncation, reason = "ep is bounded to 0..=3")]
+                return (qlf, ep as u8);
+            }
         }
     }
-    best
+    // Wire ceiling when `base * k` exceeds `QuantLf::MAX * 8`.
+    let clamped = (total >> 3).clamp(1, u64::from(QuantLf::MAX));
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "clamped into 1..=QuantLf::MAX"
+    )]
+    let qlf = QuantLf::new(clamped as u32).unwrap_or(base);
+    (qlf, 3)
 }
 
 /// One past the last ladder index.
@@ -179,7 +193,7 @@ impl Rung {
     }
 }
 
-/// A representable quantizer: the three wire fields, already range-checked.
+/// A representable quantizer: the wire quantizer fields, already range-checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuantizerChoice {
     /// Where on the ladder this sits.
@@ -190,6 +204,8 @@ pub struct QuantizerChoice {
     pub hf_mul: HfMul,
     /// I.2.1's `quant_lf`.
     pub quant_lf: QuantLf,
+    /// G.2.2's `extra_precision` (`0..=3`).
+    pub extra_precision: u8,
 }
 
 impl QuantizerChoice {
@@ -201,11 +217,13 @@ impl QuantizerChoice {
     /// own ranges disagree, which the `every_rung_is_representable` test pins.
     pub fn at(rung: Rung, quant_lf: QuantLf) -> Result<Self> {
         let (scale, mul) = rung_fields(rung);
+        let (coupled_qlf, extra_precision) = coupled_lf(quant_lf, mul);
         Ok(Self {
             rung,
             global_scale: GlobalScale::new(scale)?,
             hf_mul: HfMul::new(mul)?,
-            quant_lf: coupled_quant_lf(quant_lf, mul),
+            quant_lf: coupled_qlf,
+            extra_precision,
         })
     }
 
@@ -221,8 +239,18 @@ impl QuantizerChoice {
             global_scale: request.global_scale,
             hf_mul: request.hf_mul,
             quant_lf: request.quant_lf,
+            extra_precision: 0,
         }
     }
+}
+
+/// The effective LF quantizer fineness of `quantizer`:
+/// `global_scale * quant_lf * (1 << extra_precision)` (18181-1 I.2.1, I.5.2).
+#[must_use]
+pub fn lf_effective_scale(quantizer: QuantizerChoice) -> u64 {
+    u64::from(quantizer.global_scale.get())
+        * u64::from(quantizer.quant_lf.get())
+        * (1u64 << quantizer.extra_precision)
 }
 
 /// The effective quantizer fineness at a rung: `global_scale * HfMul`.
@@ -309,36 +337,28 @@ mod tests {
     }
 
     #[test]
-    fn lf_coupling_follows_the_segment_up_to_the_bound_and_never_below_the_request() {
+    fn lf_coupling_factors_powers_of_two_into_extra_precision_and_eliminates_sawtooths() {
         let four = QuantLf::new(4).expect("legal");
-        assert_eq!(coupled_quant_lf(four, 1).get(), 4);
-        assert_eq!(coupled_quant_lf(four, 2).get(), 8);
-        assert_eq!(coupled_quant_lf(four, 4).get(), 16);
-        assert_eq!(coupled_quant_lf(four, 5).get(), 16, "the bound holds");
-        assert_eq!(coupled_quant_lf(four, 65).get(), 16);
+        assert_eq!(coupled_lf(four, 1), (four, 0));
+        assert_eq!(coupled_lf(four, 2), (four, 1));
+        assert_eq!(coupled_lf(four, 4), (four, 2));
+        assert_eq!(coupled_lf(four, 8), (four, 3));
+        for k in 1..=MAX_LADDER_MUL {
+            let (qlf, ep) = coupled_lf(four, k);
+            assert!(ep <= 3);
+            assert_eq!(u64::from(qlf.get()) * (1u64 << ep), 4 * u64::from(k));
+        }
         let sixteen = QuantLf::new(16).expect("legal");
-        assert_eq!(
-            coupled_quant_lf(sixteen, 3).get(),
-            16,
-            "already at the bound"
-        );
-        let coarse_lf = QuantLf::new(3).expect("legal");
-        assert_eq!(
-            coupled_quant_lf(coarse_lf, 6).get(),
-            15,
-            "largest multiple within the bound"
-        );
-        let finer_than_bound = QuantLf::new(64).expect("legal");
-        assert_eq!(
-            coupled_quant_lf(finer_than_bound, 4).get(),
-            64,
-            "left as asked"
-        );
+        for k in 1..=MAX_LADDER_MUL {
+            let (qlf, ep) = coupled_lf(sixteen, k);
+            assert!(ep <= 3);
+            assert_eq!(u64::from(qlf.get()) * (1u64 << ep), 16 * u64::from(k));
+        }
     }
 
-    /// Phase Q3: above the ceiling every rung is a distinct, strictly finer
-    /// effective scale, the inverse map is exact, the segments join without a
-    /// gap, and `quant_lf` follows the segment up to the coupling cap.
+    /// Phase Q3 + Wave 6: above the ceiling every rung is a distinct, strictly
+    /// finer HF and LF effective scale, the inverse map is exact, and segments
+    /// join without any LF sawtooth.
     #[test]
     fn the_upper_ladder_is_dense_invertible_and_lf_coupled() {
         let lf = quant_lf();
@@ -364,9 +384,8 @@ mod tests {
             }
             let q = QuantizerChoice::at(rung, lf).expect("representable");
             assert_eq!(q.hf_mul.get(), mul);
-            assert_eq!(q.quant_lf, coupled_quant_lf(lf, mul));
-            assert!(q.quant_lf.get() >= lf.get());
-            assert!(q.quant_lf.get() <= LF_COUPLING_MAX_QUANT_LF.max(lf.get()));
+            assert_eq!((q.quant_lf, q.extra_precision), coupled_lf(lf, mul));
+            assert!(q.extra_precision <= 3);
             previous = scale;
         }
         // The top is unchanged from the whole-multiple ladder: 65 x MAX.
@@ -376,28 +395,34 @@ mod tests {
         );
         assert_eq!(rung_fields(Rung::TOP), (MAX_GLOBAL_SCALE, MAX_LADDER_MUL));
         // Below the ceiling nothing moved: rung == global_scale - 1, HfMul 1,
-        // the request's own quant_lf.
+        // extra_precision 0, and the request's own quant_lf.
         for index in [0u32, 4_096, MAX_GLOBAL_SCALE - 1] {
             let q = QuantizerChoice::at(Rung::new(index), lf).expect("representable");
             assert_eq!(q.global_scale.get(), index + 1);
             assert_eq!(q.hf_mul.get(), 1);
             assert_eq!(q.quant_lf, lf);
+            assert_eq!(q.extra_precision, 0);
         }
-        // For the target policy's `quant_lf` 4 the LF step
-        // (1 / (global_scale * quant_lf)) is continuous across the ceiling
-        // and the first coupled segments: the product at the first rung above
-        // the ceiling is at least the ceiling's own, and it keeps rising
-        // through the segments the bound admits.
-        let four = QuantLf::new(4).expect("legal");
-        let lf_product =
-            |q: QuantizerChoice| u64::from(q.global_scale.get()) * u64::from(q.quant_lf.get());
-        let ceiling = QuantizerChoice::at(Rung::new(MAX_GLOBAL_SCALE - 1), four).expect("ok");
-        let above = QuantizerChoice::at(Rung::new(MAX_GLOBAL_SCALE), four).expect("ok");
-        assert!(lf_product(above) >= lf_product(ceiling));
-        assert_eq!(above.quant_lf.get(), 8);
-        // A request already at the bound is left alone above the ceiling.
-        let sixteen = QuantizerChoice::at(Rung::new(MAX_GLOBAL_SCALE), lf).expect("ok");
-        assert_eq!(sixteen.quant_lf, lf);
+        // Exhaustive monotonicity across ALL 0..LADDER_LEN for both HF and LF!
+        for base_val in [1u32, 4, 16, 64] {
+            let base = QuantLf::new(base_val).expect("legal");
+            let first = QuantizerChoice::at(Rung::FLOOR, base).expect("ok");
+            let mut prev_hf = effective_scale(Rung::FLOOR);
+            let mut prev_lf = lf_effective_scale(first);
+            for index in 1..LADDER_LEN {
+                let rung = Rung::new(index);
+                let q = QuantizerChoice::at(rung, base).expect("ok");
+                let hf = effective_scale(rung);
+                let lf_s = lf_effective_scale(q);
+                assert!(hf > prev_hf, "HF non-monotone at rung {index}");
+                assert!(
+                    lf_s > prev_lf,
+                    "LF non-monotone at rung {index} (base {base_val}): {lf_s} <= {prev_lf}"
+                );
+                prev_hf = hf;
+                prev_lf = lf_s;
+            }
+        }
     }
 
     #[test]

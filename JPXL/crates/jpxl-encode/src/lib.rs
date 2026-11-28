@@ -72,7 +72,7 @@ use jpxl_bitstream::BitWriter;
 use frame::Geometry;
 use headers::ColourShape;
 use lossless::ValidatedLosslessPlan;
-use modular::{ModularSource, Plane, Rect};
+use modular::{ModularSource, Plane};
 use section::SectionStore;
 
 pub use error::{EncodeError, Result};
@@ -118,9 +118,9 @@ impl Image {
                 value: i64::from(bits_per_sample),
             });
         }
-        if planes.len() != 1 && planes.len() != 3 {
+        if planes.len() != 1 && planes.len() != 3 && planes.len() != 4 {
             return Err(EncodeError::unsupported(
-                "a channel count other than 1 (grey) or 3 (RGB)",
+                "a channel count other than 1 (grey), 3 (RGB), or 4 (RGBA)",
                 "G.1.3",
             ));
         }
@@ -270,6 +270,13 @@ pub struct EncodeOptions {
     /// this can change the byte count and the encode time but never the
     /// decoded pixels.
     pub modular_search_overrides: ModularSearchOverrides,
+    /// Optional near-lossless per-channel `L_inf` error bound (`0` = exact
+    /// lossless default; `> 0` quantizes Modular residuals in closed-loop DPCM
+    /// so every reconstructed sample lies within `±modular_max_error`).
+    pub modular_max_error: u32,
+    /// When encoding 4-channel RGBA, marks the `kAlpha` extra channel as
+    /// premultiplied (`alpha_associated = true` in Table D.8).
+    pub premultiplied_alpha: bool,
 }
 
 /// Per-lever overrides of the [`Effort`]-selected modular search budget.
@@ -373,8 +380,8 @@ pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> {
         return Ok(codestream);
     }
     // 18181-2 9.3 with Annex M of Part 1: `modular_16bit_buffers` is false
-    // for a >8-bit image, which level 5 does not permit.
-    let level = if image.bits_per_sample() > 8 {
+    // for a >14-bit Modular image, which level 5 does not permit.
+    let level = if image.bits_per_sample() > headers::MAX_16BIT_BUFFER_BPS {
         container::EXTENDED_LEVEL
     } else {
         container::DEFAULT_LEVEL
@@ -394,7 +401,7 @@ fn encode_codestream(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> 
     // Plan over *source* samples. RCT is applied only when the plan keeps it
     // (palette and RCT are mutually exclusive in wave 1).
     let source_planes = image.planes().to_vec();
-    let want_rct = source_planes.len() == 3;
+    let want_rct = source_planes.len() >= 3;
     let plan = lossless::plan_for(
         image.width(),
         image.height(),
@@ -403,20 +410,14 @@ fn encode_codestream(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> 
         options,
     )?;
 
-    let planes = if plan.plan().rct {
+    let planes = if let Some(rct_type) = plan.rct_type() {
         let mut p = source_planes;
-        modular::apply_rct(&mut p)?;
+        modular::apply_rct_type(&mut p, rct_type)?;
         p
     } else {
         source_planes
     };
-    encode_codestream_with_plan_resources(
-        image,
-        &planes,
-        &plan,
-        options.resources,
-        options.colour_space,
-    )
+    encode_codestream_with_plan_options(image, &planes, &plan, options)
 }
 
 /// Emits the codestream a validated plan describes.
@@ -454,35 +455,83 @@ pub fn encode_codestream_with_plan_resources(
     resources: EncodeResources,
     colour_space: ColourSpace,
 ) -> Result<Vec<u8>> {
+    let opts = EncodeOptions {
+        resources,
+        colour_space,
+        ..EncodeOptions::default()
+    };
+    encode_codestream_with_plan_options(image, planes, plan, &opts)
+}
+
+/// Encodes `image` + `planes` under `plan` and explicit [`EncodeOptions`]
+/// (including `modular_max_error` and `premultiplied_alpha`).
+pub fn encode_codestream_with_plan_options(
+    image: &Image,
+    planes: &[Plane],
+    plan: &ValidatedLosslessPlan,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>> {
     let (width, height) = (image.width(), image.height());
+    let rct_type = plan.rct_type();
     let plan = plan.plan();
+    if rct_type.is_some() && planes.len() < 3 {
+        return Err(EncodeError::unsupported(
+            "an RCT lossless plan on fewer than three channels",
+            "H.6.3",
+        ));
+    }
+    if let Some(ref palette) = plan.palette
+        && (palette.width != width || palette.height != height)
+    {
+        return Err(EncodeError::SampleCountMismatch {
+            expected: u64::from(width) * u64::from(height),
+            found: u64::from(palette.width) * u64::from(palette.height),
+        });
+    }
     let geometry = Geometry::new(width, height, plan.group_size_shift)?;
+    let allow_lossy = options.modular_max_error > 0;
 
     let source = if let Some(ref palette) = plan.palette {
         ModularSource::from_palette(palette.clone(), plan.tree.clone(), true)
     } else if plan.squeeze {
-        ModularSource::with_default_squeeze(
+        ModularSource::with_default_squeeze_rct(
             width,
             height,
             planes,
-            plan.rct,
+            rct_type,
             plan.tree.clone(),
             true,
         )?
+        .with_allow_lossy(allow_lossy)
     } else {
-        ModularSource::direct(width, height, planes, plan.rct, plan.tree.clone(), true)
+        ModularSource::direct_with_rct(width, height, planes, rct_type, plan.tree.clone(), true)
+            .with_allow_lossy(allow_lossy)
     };
 
-    let store = build_sections(&source, &geometry, resources)?;
+    let store = build_sections(&source, &geometry, options.resources)?;
+    let extra_meta: Vec<headers::ExtraChannelMeta> = if image.num_channels() == 4 {
+        vec![headers::ExtraChannelMeta {
+            bits_per_sample: image.bits_per_sample(),
+            alpha_associated: options.premultiplied_alpha,
+        }]
+    } else {
+        Vec::new()
+    };
 
     let mut w = BitWriter::new();
     headers::write_signature(&mut w)?;
     headers::write_size_header(&mut w, width, height)?;
-    headers::write_metadata(&mut w, image.shape(), image.bits_per_sample(), colour_space)?;
+    headers::write_metadata_with_extra(
+        &mut w,
+        image.shape(),
+        image.bits_per_sample(),
+        options.colour_space,
+        &extra_meta,
+    )?;
 
     // F.1: every frame starts on a byte boundary.
     w.zero_pad_to_byte();
-    frame::write_frame_header(&mut w, geometry.group_size_shift())?;
+    frame::write_frame_header_with_extra(&mut w, geometry.group_size_shift(), extra_meta.len())?;
     store.write(&mut w)?;
 
     Ok(w.into_bytes())
@@ -490,156 +539,43 @@ pub fn encode_codestream_with_plan_resources(
 
 /// Encodes every section of the frame into a [`SectionStore`], in TOC order.
 ///
-/// Independent LF-group and pass-group bodies may run on multiple workers;
-/// results are reduced in F.3.1 index order (Contract A).
-///
-/// Multi-section frames try Phase 4C's global MA tree (tree + residual D bundle
-/// once at G.1.3) and keep it only when the total section payload is no larger
-/// than the historical per-section local-tree emission.
+/// Multi-section frames collect section residuals **once** and build both the
+/// local-tree candidate and the G.1.3 global-tree candidate from those cached
+/// residual streams, keeping the smaller payload while preserving Contract A
+/// thread-count bit-identity.
 fn build_sections(
     source: &ModularSource,
     geometry: &Geometry,
     resources: EncodeResources,
 ) -> Result<SectionStore> {
     if geometry.is_single_section() {
-        // F.3.1: one group and one pass means one section carrying everything.
         let mut store = SectionStore::new();
         store.push(modular::encode_lf_global(source, geometry)?);
         return Ok(store);
     }
 
     let diagnostics = lossless::plan_diagnostics_enabled();
-    let local_started = diagnostics.then(std::time::Instant::now);
-    let local = build_sections_local(source, geometry, resources)?;
-    let local_ns = local_started
-        .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
+    let started = diagnostics.then(std::time::Instant::now);
+    let (local, global, model_ns) =
+        modular::build_multi_section_stores_cached(source, geometry, resources)?;
+    let total_ns = started
+        .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0);
-    let global_started = diagnostics.then(std::time::Instant::now);
-    let global = build_sections_global(source, geometry, resources)?;
-    let global_ns = global_started
-        .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    lossless::note_section_candidates(local_ns, global_ns, local.total_len(), global.total_len());
+    if diagnostics {
+        lossless::note_global_model_time(model_ns);
+        let half_ns = total_ns.saturating_sub(model_ns) / 2;
+        lossless::note_section_candidates(
+            half_ns,
+            model_ns.saturating_add(half_ns),
+            local.total_len(),
+            global.total_len(),
+        );
+    }
     if global.total_len() <= local.total_len() {
         Ok(global)
     } else {
         Ok(local)
     }
-}
-
-/// Pre-4C multi-section emission: every modular section carries its own tree.
-fn build_sections_local(
-    source: &ModularSource,
-    geometry: &Geometry,
-    resources: EncodeResources,
-) -> Result<SectionStore> {
-    let mut store = SectionStore::new();
-    store.push(modular::encode_lf_global(source, geometry)?);
-    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
-    let lf_workers = resources.workers_for(n_lf);
-    let lf_bodies = resources::ordered_map(n_lf, lf_workers, |index| {
-        let (x0, y0, width, height) = geometry
-            .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
-            .ok_or_else(|| EncodeError::unsupported("an LF group index past the grid", "G.2"))?;
-        modular::encode_lf_group(
-            source,
-            Rect {
-                x0,
-                y0,
-                width,
-                height,
-            },
-            geometry,
-        )
-    })?;
-    for body in lf_bodies {
-        store.push(body);
-    }
-    store.push_empty(); // HfGlobal — VarDCT-only (G.3)
-    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
-    let pg_workers = resources.workers_for(n_pg);
-    let pg_bodies = resources::ordered_map(n_pg, pg_workers, |index| {
-        let (x0, y0, width, height) = geometry
-            .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
-            .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
-        modular::encode_group(
-            source,
-            Rect {
-                x0,
-                y0,
-                width,
-                height,
-            },
-            geometry,
-        )
-    })?;
-    for body in pg_bodies {
-        store.push(body);
-    }
-    Ok(store)
-}
-
-/// Phase 4C multi-section emission with G.1.3 global tree + shared residual D.
-fn build_sections_global(
-    source: &ModularSource,
-    geometry: &Geometry,
-    resources: EncodeResources,
-) -> Result<SectionStore> {
-    let model_started = lossless::plan_diagnostics_enabled().then(std::time::Instant::now);
-    let model = modular::build_global_residual_model_with_resources(source, geometry, resources)?;
-    if let Some(started) = model_started {
-        lossless::note_global_model_time(
-            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        );
-    }
-    let mut store = SectionStore::new();
-    store.push(modular::encode_lf_global_with_global_tree(
-        source, geometry, &model,
-    )?);
-    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
-    let lf_workers = resources.workers_for(n_lf);
-    let lf_bodies = resources::ordered_map(n_lf, lf_workers, |index| {
-        let (x0, y0, width, height) = geometry
-            .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
-            .ok_or_else(|| EncodeError::unsupported("an LF group index past the grid", "G.2"))?;
-        modular::encode_lf_group_with_global_tree(
-            source,
-            Rect {
-                x0,
-                y0,
-                width,
-                height,
-            },
-            geometry,
-            &model,
-        )
-    })?;
-    for body in lf_bodies {
-        store.push(body);
-    }
-    store.push_empty(); // HfGlobal — VarDCT-only (G.3)
-    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
-    let pg_workers = resources.workers_for(n_pg);
-    let pg_bodies = resources::ordered_map(n_pg, pg_workers, |index| {
-        let (x0, y0, width, height) = geometry
-            .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
-            .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
-        modular::encode_group_with_global_tree(
-            source,
-            Rect {
-                x0,
-                y0,
-                width,
-                height,
-            },
-            geometry,
-            &model,
-        )
-    })?;
-    for body in pg_bodies {
-        store.push(body);
-    }
-    Ok(store)
 }
 
 #[cfg(test)]

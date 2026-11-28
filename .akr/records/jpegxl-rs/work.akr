@@ -6003,6 +6003,57 @@ record jpegxl-rs.work.assert-perceptual-default-is-codec-free-2026-09-08/1 : wor
         """
 }
 
+record jpegxl-rs.work.benchmark-post-remediation-ab/1 : work {
+    title "Benchmark post-remediation encoder (Waves 1-8) against pre-remediation baseline (6dce0a3) on quality-vs-size and speed"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Measure the rate-distortion (BD-rate and matched-size canonical SSIMULACRA2, Hybrid ringing, and PSNR), quality-controller floor accuracy and probe count, lossless Modular compression density, and quiet-host ABBA encode speed and RSS of the post-remediation encoder against the pre-remediation commit 6dce0a327d1f7eee050f68bd2388e355b056a8b6 across photographic, UI/screenshot, diagram, and 16-bit corpora.
+        """
+    note """
+        Both arms must be decoded to pixels and scored by the same post-repair `ssimulacra2-jpxl-2` reference evaluator rather than comparing self-reported internal quality numbers across the `ssimulacra2-jpxl-1` -> `ssimulacra2-jpxl-2` metric bugfix boundary.
+        """
+    acceptance {
+        check matched-rate-vardct-rd-curve {
+            statement """
+                Matched-bpp VarDCT curves (`0.25..3.0 bpp`) report BD-rate and matched-size canonical SSIMULACRA2, Hybrid ringing, and PSNR deltas across photographic and mixed sharp-edge/flat fixtures.
+                """
+            method observation
+        }
+        check modular-lossless-ab {
+            statement """
+                Modular lossless sweeps (`--effort 1, 2, 5, 7, 9`) report byte ratios and timings across photos, UI/screenshots, palette/delta-palette graphics, and 16-bit fixtures.
+                """
+            method observation
+        }
+        check quality-controller-ab {
+            statement """
+                Interleaved `--quality` sweeps (`fast` and `balanced` across targets `50..95`) verify achieved `ssimulacra2-jpxl-2` floor compliance, probe/price counts, and matched-achieved-score byte ratios.
+                """
+            method observation
+        }
+        check quiet-host-abba-speed-and-rss {
+            statement """
+                Separate Modular and VarDCT ABBA interleaved timing runs (`jpxl bench` and `quiet_ab.py`) on ~4 MP and >=12 MP anchors record binary hashes, stream hashes, decoded-pixel verification, median/CI wall ratios, and peak RSS per performance-baseline-rules.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.work.clean-room-encoder-methods-remediation-waves1-8 ]
+    derived_from [
+        @jpegxl-rs.decision.ssimulacra2-canonical-repair-and-hybrid-guard-2026-11-28/1,
+        @jpegxl-rs.policy.jpxl-bench-entry-points/1,
+        @jpegxl-rs.policy.performance-baseline-rules/1
+    ]
+    part_of [ @jpegxl-rs.track.vardct-encoder ]
+    author "dk"
+}
+
 record jpegxl-rs.work.certified-rejection-shadow-2026-09-01/1 : work {
     title "Measure certified early rejection without changing navigation"
     state completed
@@ -6051,6 +6102,68 @@ record jpegxl-rs.work.certified-rejection-shadow-2026-09-01/1 : work {
     }
     derived_from [ @jpegxl-rs.work.probe-simplification-next-stage-2026-09-01/1 ]
     part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+}
+
+record jpegxl-rs.work.clean-room-encoder-methods-remediation-waves1-8/1 : work {
+    title "Eight-wave clean-room encoder methods remediation and Annex F/G/H/I/K codec completion"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-bitstream/**",
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-core/**",
+        path "JPXL/crates/jpxl-decode/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/crates/jpxl-entropy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/crates/jpxl-plan-render/**",
+        path "JPXL/crates/jpxl/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Remediate all mathematical, conformance, psychovisual, R-D, controller, entropy, Modular, and normative codec gaps identified in the clean-room encoder methods audit across eight ordered waves without Butteraugli pinning or libjxl source inspection.
+        """
+    note """
+        Covers Wave 1 (exact Table I.3 LF smoothing parity, Gaborish border clamp, DCT32 quantization bias, Container BoxSize=0 rejection, TOC u32 check, quantized CfL rounding), Wave 2 (repaired SSIMULACRA2 `ssimulacra2-jpxl-2` + clean-room `Hybrid` ringing metric + multi-channel CSF/AQ/EPF), Wave 3 (full 27-transform VarDCT RDO, joint LLF/AC merge, continuous Lagrange lambda, 2D CfL, soft deadzone + RDO EOB truncation), Wave 4 (adaptive secant/Illinois rate & quality controllers + online ridge residual correction), Wave 5 (multi-preset HF orders, non-destructive ANS histogram rounding, optimal LZ77 DP + per-cluster HybridUintConfig, 255-cluster JS merge), Wave 6 (all 14 Modular predictors, 16 static + cross-channel MA properties, binned O(N) tree learner, custom WPHeader, 42 RCTs, GCD multipliers, 70911 sorted palette), Wave 7 (near-lossless Modular, Lossy Squeeze, universal DeltaPalette), and Wave 8 (Patches, Splines, Photon Noise, 2x/4x/8x Upsampling, 2-pass Progressive VarDCT, and lossless/lossy RGBA8+RGBA16).
+        """
+    trace [
+        "Repaired positive-XYB offset and five negative weights in SSIMULACRA2 (ssimulacra2-jpxl-2) and added clean-room Hybrid ringing guard without Butteraugli.",
+        "Replaced heuristic VarDCT/Modular/entropy shortcuts with 27-transform joint RDO, Illinois solvers, optimal LZ77 DP, 255-cluster ANS, and O(N) binned MA learning.",
+        "Set DeltaPalette nb_deltas=0 with negative kDeltaPalette indices (-1..-143) to avoid the 18181-1 2022 vs 2024 meta.width edition mismatch."
+    ]
+    acceptance {
+        check wave8-normative-extensions-multi-oracle {
+            statement """
+                Wave 8 multi-group Patches, Splines, Photon Noise, Upsampling, 2-pass Progressive VarDCT, Near-Lossless Modular, DeltaPalette, Lossy Squeeze, and lossless/lossy RGBA8 and RGBA16 pass `jpxl-decode`, `djxl`, `jxl-oxide`, and `jpxl-plan-render` parity suites.
+                """
+            method command
+            verified_by [
+                @jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1
+            ]
+        }
+        check waves1-to-7-remediation-and-oracles {
+            statement """
+                Waves 1 through 7 mathematical, perceptual, VarDCT RDO, controller, entropy, and Modular upgrades pass unit, self-roundtrip, and external `djxl` and `jxl-oxide` parity tests.
+                """
+            method command
+            verified_by [
+                @jpegxl-rs.evidence.encoder-remediation-waves1-7-oracles-2026-11-28/1
+            ]
+        }
+        check workspace-release-and-lint-gates {
+            statement """
+                `cargo build --workspace`, `cargo test --workspace --release`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all --check` all pass cleanly.
+                """
+            method command
+            verified_by [ @jpegxl-rs.evidence.encoder-remediation-workspace-gates-2026-11-28/1 ]
+        }
+    }
+    derived_from [
+        @jpegxl-rs.decision.ssimulacra2-is-the-primary-promotion-metric/1,
+        @jpegxl-rs.policy.clean-room-boundary/1
+    ]
+    part_of [ @jpegxl-rs.track.vardct-encoder ]
+    author "dk"
 }
 
 record jpegxl-rs.work.cli-netpbm-subtype-contract/1 : work {
@@ -7248,6 +7361,9 @@ record jpegxl-rs.work.jpeg-bitstream-recompression/1 : work {
     note """
         Phase A landed at commit c1cdbf5 (crate jpxl-jpeg): coefficient-level 10918-1 codec, bit-exact re-emission over the full 5,218-file Pol Art archive (5,217 identical; the one exception is a provably truncated file, typed-refused), typed refusal of arithmetic/hierarchical/lossless/12-bit, 34 crate tests. The load-bearing discovery for later phases: libjpeg's progressive AC EOB-run SPLITS are not derivable from coefficients and must be recorded and replayed (ScanSegment.eob_runs) - the jbrd carriage in Phases B/C must preserve this per-scan run-length record, exactly as 18181-2 s9.11's HuffmanCode/padding metadata anticipates. Phase B next: coefficient carriage into a YCbCr VarDCT frame; the encoder still lacks do_YCbCr/jpeg_upsampling/RAW-quant signalling (verified earlier), which is Phase B's first work item.
         """
+    trace [
+        "2026-11-24: raw-autotune now waits on this for whole-library JPEG conversion; downstream entry point tracked as jpegxl-rs.work.jpeg-recompression-facade-api."
+    ]
     acceptance {
         check phase-a-jpeg-codec-roundtrip {
             statement """
@@ -7285,6 +7401,21 @@ record jpegxl-rs.work.jpeg-bitstream-recompression/1 : work {
             The implementation plan this record tracks: architecture (new jpxl-jpeg crate, container work in jpxl-bitstream, no policy involvement), phase gates, and open questions.
             """
     }
+}
+
+record jpegxl-rs.work.jpeg-recompression-facade-api/1 : work {
+    title "Expose lossless JPEG recompression and reconstruction through the jpxl facade for downstream converters"
+    state proposed
+    scope [ path "JPXL/crates/jpxl/**" ]
+    intent """
+        raw-autotune converts whole photo libraries to JPEG XL and today decodes and re-encodes every JPEG, losing a generation on files that JPEG XL could hold losslessly and about 20% smaller. It reaches the encoder only through the jpxl facade, so the recompression work needs a facade-level entry point: take a JPEG's bytes, return a .jxl that reconstructs the exact original, reconstruct that original on request, and refuse unsupported JPEGs (arithmetic, hierarchical, lossless, 12-bit) with a typed error a caller can catch and fall back from by re-encoding.
+        """
+    note """
+        Requested by the owner on 2026-11-24 while scoping the OpenArc merge into raw-autotune (raw-autotune.decision.lossless-jpeg-recompression-belongs-in-jpxl in that ledger). It can only land once Phase C of the recompression work is in, when reconstruction is byte-exact. The caller-facing contract: EXIF, ICC and XMP stay inside the reconstruction data, so a downstream caller need not carry metadata separately.
+        """
+    after [ @jpegxl-rs.work.jpeg-bitstream-recompression ]
+    part_of [ @jpegxl-rs.track.vardct-encoder ]
+    author "dk"
 }
 
 record jpegxl-rs.work.ladder-navigator-unification/1 : work {

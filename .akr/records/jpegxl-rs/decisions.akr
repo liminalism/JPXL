@@ -58,6 +58,23 @@ record jpegxl-rs.decision.cover-rate-model-calibrated-for-target-rate/1 : decisi
     implements [ @jpegxl-rs.decision.optimization-determinism-contract/1 ]
 }
 
+record jpegxl-rs.decision.delta-palette-nb-deltas-zero-interoperability-2026-11-28/1 : decision {
+    title "Modular DeltaPalette emits nb_deltas = 0 with negative kDeltaPalette indices (-1..-143) and static fallback meta entries for universal 2022/2024 decoder interoperability"
+    state active
+    scope [ path "JPXL/crates/jpxl-encode/src/modular/**" ]
+    decision """
+        `try_delta_palette` emits `PaletteParams` with `nb_deltas = 0`, `d_pred = Gradient` (`5`), negative causal delta indices (`-1` for zero-delta causal prediction across 1..=4 channels and `-2..=-143` for the 142 signed 3-channel `kDeltaPalette` transitions), and non-negative indices `0..nb_colours` for static fallback colours in `meta`, plus the corrected `DELTA_PALETTE_72[4] = [0, -12, 0]` entry.
+        """
+    context """
+        Black-box multi-oracle testing revealed that `nb_deltas > 0` triggers an edition discrepancy between `djxl v0.13.0` (which allocates `meta.width = nb_colours + nb_deltas` from 18181-1:2022) and `jxl-oxide v0.12.6` / `jpxl-decode` (which allocate `meta.width = nb_colours` per 18181-1:2024 H.6.4). Under H.6.4 (`is_delta = (index < nb_deltas)`), negative indices satisfy `index < 0 <= nb_deltas` even when `nb_deltas == 0`, which is also the exact wire shape used by the official conformance stream `delta_palette/input.jxl`.
+        """
+    consequences """
+        Every `DeltaPalette` stream JPXL emits has `meta.width == nb_colours` under both 18181-1 editions and decodes bit-identically across `jpxl-decode`, `djxl`, and `jxl-oxide` while still encoding flat/ramp interiors as single-symbol `-1` zero-delta copies, transition edges via `kDeltaPalette`, and arbitrary UI accents via sorted static `meta` entries.
+        """
+    implements [ @jpegxl-rs.policy.clean-room-boundary/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.decision.encoder-architecture-phases/1 : decision {
     title "Reorient encoder work to architecture phases 0-6 (outside-advice)"
     state superseded
@@ -758,6 +775,30 @@ record jpegxl-rs.decision.s3-coefficient-domain-decimated-surrogate/1 : decision
         """
     depends_on [ @jpegxl-rs.work.multifidelity-quality-search ]
     derived_from [ @jpegxl-rs.assessment.surrogate-navigation-does-not-pay-for-wall ]
+}
+
+record jpegxl-rs.decision.ssimulacra2-canonical-repair-and-hybrid-guard-2026-11-28/1 : decision {
+    title "Repair canonical SSIMULACRA2 (ssimulacra2-jpxl-2) as the primary quality contract with zero Butteraugli pinning, plus optional clean-room Hybrid ringing guard"
+    state active
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/crates/jpxl/**"
+    ]
+    decision """
+        Keep SSIMULACRA2 as JPXL's primary user-facing quality contract without implementing or pinning to Butteraugli, bumped to metric version `ssimulacra2-jpxl-2` after repairing the positive-XYB offset (`c - cbrt(bias)`, `Y += cbrt(bias)`), canonical 108-weight non-negative multiscale table, and exact `d <= 0.1` score mapping. Expose an optional clean-room `PerceptualMetric::Hybrid` (`jpxl-hybrid-perceptual-1`) that augments `ssimulacra2-jpxl-2` with an asymmetric flat-side edge-ringing and chroma-bleed penalty derived from first-principles spatial contrast masking rather than Butteraugli.
+        """
+    context """
+        The clean-room encoder methods audit found three bugs in `jpxl-perceptual`'s SSIMULACRA2 implementation (double-added cube-root bias in `linear_rgb_to_positive_xyb`, five negative scale weights violating certified early-rejection monotonicity, and a shifted score power curve), alongside flat-side ringing on mixed sharp-edge/flat varblocks. Because ISO/IEC 18181 leaves encoder perceptual policy completely open, repairing SSIMULACRA2 and adding a clean-room flat-side ringing penalty addresses the underlying visual artifact directly while preserving JPXL's pure-Rust clean-room boundary.
+        """
+    consequences """
+        All 108 SSIMULACRA2 component weights are now non-negative so partial-scale certified early rejection in `PlanRenderEvaluator` is mathematically sound. `PerceptualMetric::Ssimulacra2` (`ssimulacra2-jpxl-2`) remains default across `jpxl`, `jpxl-encode-policy`, and `jpxl-cli`; `PerceptualMetric::Hybrid` (`jpxl-hybrid-perceptual-1`) is selectable via `Encoder::with_perceptual_metric` and `--perceptual-metric hybrid`.
+        """
+    implements [
+        @jpegxl-rs.decision.ssimulacra2-is-the-primary-promotion-metric/1,
+        @jpegxl-rs.policy.clean-room-boundary/1
+    ]
+    author "dk"
 }
 
 record jpegxl-rs.decision.ssimulacra2-is-the-primary-promotion-metric/1 : decision {

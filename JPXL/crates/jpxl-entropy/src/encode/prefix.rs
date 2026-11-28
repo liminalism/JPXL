@@ -202,7 +202,8 @@ impl PrefixEncoder {
         Ok(())
     }
 
-    /// RFC 7932 section 3.5, with `HSKIP = 0` and no run-length codes.
+    /// RFC 7932 section 3.5, with `HSKIP = 0`, choosing the shorter of literal
+    /// code lengths and RLE (`REPEAT_PREVIOUS = 16`, `REPEAT_ZERO = 17`).
     fn write_complex(&self, w: &mut BitWriter) -> Result<()> {
         let last = self
             .lengths
@@ -214,95 +215,217 @@ impl PrefixEncoder {
             .get(..=last)
             .ok_or_else(|| encode_error!("RFC 7932 3.5: length index out of range"))?;
 
-        // Frequencies of the code-length symbols that will be transmitted.
-        let mut clc_counts = [0u64; CODE_LENGTH_ALPHABET];
-        for &length in transmitted {
-            let slot = clc_counts
-                .get_mut(usize::from(length))
-                .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {length} out of range"))?;
-            *slot += 1;
-        }
-        let distinct = clc_counts.iter().filter(|&&c| c != 0).count();
+        let mut literal_w = BitWriter::new();
+        write_complex_commands(&mut literal_w, &literal_clc_commands(transmitted))?;
 
-        let clc_lengths: Vec<u8> = if distinct == 1 {
-            // One length value for the whole transmitted range. RFC 7932 3.5
-            // turns a code-length code with a single nonzero length into a
-            // zero-bit code, so every alphabet length then costs nothing.
-            let only = clc_counts
-                .iter()
-                .position(|&c| c != 0)
-                .ok_or_else(|| encode_error!("RFC 7932 3.5: no code length is used"))?;
-            let mut lengths = vec![0u8; CODE_LENGTH_ALPHABET];
-            let slot = lengths
-                .get_mut(only)
-                .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {only} out of range"))?;
-            *slot = 1;
-            lengths
+        let rle_cmds = rle_clc_commands(transmitted);
+        let mut rle_w = BitWriter::new();
+        if write_complex_commands(&mut rle_w, &rle_cmds).is_ok()
+            && rle_w.bit_len() < literal_w.bit_len()
+        {
+            w.append_writer(&rle_w)?;
         } else {
-            huffman_lengths(&clc_counts, MAX_CODE_LENGTH_CODE_LENGTH)?
-        };
-
-        // The 2-bit selector doubles as HSKIP; 1 would mean a simple code, so 0
-        // both selects the complex form and skips nothing.
-        w.write_bits(2, 0)?;
-
-        // Step 1: the lengths of the code-length code, in the RFC's order and
-        // through its fixed code. The decoder stops as soon as that code is
-        // complete, so this must stop at the same place.
-        let fixed = canonical_codes(&CODE_LENGTH_CODE_LENGTHS)?;
-        let mut space = 32i32;
-        for &symbol in &CODE_LENGTH_ORDER {
-            let length = clc_lengths
-                .get(symbol)
-                .copied()
-                .ok_or_else(|| encode_error!("RFC 7932 3.5: symbol {symbol} out of range"))?;
-            let code = fixed
-                .get(usize::from(length))
-                .copied()
-                .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {length} out of range"))?;
-            let code_length = CODE_LENGTH_CODE_LENGTHS
-                .get(usize::from(length))
-                .copied()
-                .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {length} out of range"))?;
-            write_code_word(w, code, u32::from(code_length));
-            if length != 0 {
-                space -= 32 >> length;
-                if space <= 0 {
-                    break;
-                }
-            }
-        }
-
-        // Step 2: one code-length symbol per alphabet symbol, again stopping
-        // where the decoder does.
-        let clc = canonical_codes(&clc_lengths)?;
-        let mut space = 32_768i64;
-        for &length in transmitted {
-            if distinct > 1 {
-                let code = clc
-                    .get(usize::from(length))
-                    .copied()
-                    .ok_or_else(|| encode_error!("RFC 7932 3.5: length {length} out of range"))?;
-                let code_length = clc_lengths
-                    .get(usize::from(length))
-                    .copied()
-                    .ok_or_else(|| encode_error!("RFC 7932 3.5: length {length} out of range"))?;
-                write_code_word(w, code, u32::from(code_length));
-            }
-            if length != 0 {
-                space -= 32_768i64 >> length;
-                if space <= 0 {
-                    break;
-                }
-            }
-        }
-        if space != 0 {
-            return Err(encode_error!(
-                "RFC 7932 3.5: the emitted code is not complete (residual space {space})"
-            ));
+            w.append_writer(&literal_w)?;
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClcCommand {
+    Literal(u8),
+    RepeatPrev { extra: u32, count: u32, length: u8 },
+    RepeatZero { extra: u32 },
+}
+
+impl ClcCommand {
+    const fn symbol(self) -> usize {
+        match self {
+            Self::Literal(len) => len as usize,
+            Self::RepeatPrev { .. } => 16,
+            Self::RepeatZero { .. } => 17,
+        }
+    }
+}
+
+fn literal_clc_commands(transmitted: &[u8]) -> Vec<ClcCommand> {
+    transmitted
+        .iter()
+        .map(|&l| ClcCommand::Literal(l))
+        .collect()
+}
+
+/// Encodes a repeat run `run >= 3` into chained RFC 7932 §3.5 repeat commands
+/// (`extra_bits = 2` for symbol 16, `extra_bits = 3` for symbol 17).
+fn push_chained_repeat(out: &mut Vec<ClcCommand>, run: u32, zero: bool, length: u8) {
+    let extra_bits = if zero { 3u32 } else { 2u32 };
+    let base = 1u32 << extra_bits;
+    let mut stack: Vec<u32> = Vec::new();
+    let mut r = run;
+    while r >= 3 + base {
+        let q = (r - 3) / base;
+        let rem = (r - 3) % base;
+        stack.push(rem);
+        r = q + 2;
+    }
+    stack.push(r - 3);
+    let mut prev_repeat = 0u32;
+    for &extra in stack.iter().rev() {
+        let next_repeat = if prev_repeat == 0 {
+            3 + extra
+        } else {
+            ((prev_repeat - 2) << extra_bits) + 3 + extra
+        };
+        let delta = next_repeat - prev_repeat;
+        if zero {
+            out.push(ClcCommand::RepeatZero { extra });
+        } else {
+            out.push(ClcCommand::RepeatPrev {
+                extra,
+                count: delta,
+                length,
+            });
+        }
+        prev_repeat = next_repeat;
+    }
+}
+
+fn rle_clc_commands(transmitted: &[u8]) -> Vec<ClcCommand> {
+    let mut out = Vec::with_capacity(transmitted.len());
+    let mut prev_nonzero = 8u8;
+    let mut i = 0usize;
+    while i < transmitted.len() {
+        let val = transmitted.get(i).copied().unwrap_or(0);
+        let mut run = 1usize;
+        while i + run < transmitted.len() && transmitted.get(i + run).copied() == Some(val) {
+            run += 1;
+        }
+        if val == 0 {
+            if run >= 3 {
+                push_chained_repeat(&mut out, u32::try_from(run).unwrap_or(u32::MAX), true, 0);
+            } else {
+                for _ in 0..run {
+                    out.push(ClcCommand::Literal(0));
+                }
+            }
+        } else if val == prev_nonzero && run >= 3 {
+            push_chained_repeat(&mut out, u32::try_from(run).unwrap_or(u32::MAX), false, val);
+        } else if run >= 4 {
+            out.push(ClcCommand::Literal(val));
+            prev_nonzero = val;
+            push_chained_repeat(
+                &mut out,
+                u32::try_from(run - 1).unwrap_or(u32::MAX),
+                false,
+                val,
+            );
+        } else {
+            for _ in 0..run {
+                out.push(ClcCommand::Literal(val));
+            }
+            prev_nonzero = val;
+        }
+        i += run;
+    }
+    out
+}
+
+fn write_complex_commands(w: &mut BitWriter, commands: &[ClcCommand]) -> Result<()> {
+    let mut clc_counts = [0u64; CODE_LENGTH_ALPHABET];
+    for &cmd in commands {
+        let sym = cmd.symbol();
+        let slot = clc_counts
+            .get_mut(sym)
+            .ok_or_else(|| encode_error!("RFC 7932 3.5: code length symbol {sym} out of range"))?;
+        *slot += 1;
+    }
+    let distinct = clc_counts.iter().filter(|&&c| c != 0).count();
+
+    let clc_lengths: Vec<u8> = if distinct == 1 {
+        let only = clc_counts
+            .iter()
+            .position(|&c| c != 0)
+            .ok_or_else(|| encode_error!("RFC 7932 3.5: no code length is used"))?;
+        let mut lengths = vec![0u8; CODE_LENGTH_ALPHABET];
+        let slot = lengths
+            .get_mut(only)
+            .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {only} out of range"))?;
+        *slot = 1;
+        lengths
+    } else {
+        huffman_lengths(&clc_counts, MAX_CODE_LENGTH_CODE_LENGTH)?
+    };
+
+    // HSKIP = 0 (selects complex form and skips nothing).
+    w.write_bits(2, 0)?;
+
+    let fixed = canonical_codes(&CODE_LENGTH_CODE_LENGTHS)?;
+    let mut space = 32i32;
+    for &symbol in &CODE_LENGTH_ORDER {
+        let length = clc_lengths
+            .get(symbol)
+            .copied()
+            .ok_or_else(|| encode_error!("RFC 7932 3.5: symbol {symbol} out of range"))?;
+        let code = fixed
+            .get(usize::from(length))
+            .copied()
+            .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {length} out of range"))?;
+        let code_length = CODE_LENGTH_CODE_LENGTHS
+            .get(usize::from(length))
+            .copied()
+            .ok_or_else(|| encode_error!("RFC 7932 3.5: code length {length} out of range"))?;
+        write_code_word(w, code, u32::from(code_length));
+        if length != 0 {
+            space -= 32 >> length;
+            if space <= 0 {
+                break;
+            }
+        }
+    }
+
+    let clc = canonical_codes(&clc_lengths)?;
+    let mut space = 32_768i64;
+    for &cmd in commands {
+        let sym = cmd.symbol();
+        if distinct > 1 {
+            let code = clc
+                .get(sym)
+                .copied()
+                .ok_or_else(|| encode_error!("RFC 7932 3.5: symbol {sym} out of range"))?;
+            let code_length = clc_lengths
+                .get(sym)
+                .copied()
+                .ok_or_else(|| encode_error!("RFC 7932 3.5: symbol {sym} out of range"))?;
+            write_code_word(w, code, u32::from(code_length));
+        }
+        match cmd {
+            ClcCommand::Literal(length) => {
+                if length != 0 {
+                    space -= 32_768i64 >> length;
+                }
+            }
+            ClcCommand::RepeatPrev {
+                extra,
+                count,
+                length,
+            } => {
+                w.write_bits(2, extra)?;
+                space -= i64::from(count) * (32_768i64 >> length);
+            }
+            ClcCommand::RepeatZero { extra } => {
+                w.write_bits(3, extra)?;
+            }
+        }
+        if space <= 0 {
+            break;
+        }
+    }
+    if space != 0 {
+        return Err(encode_error!(
+            "RFC 7932 3.5: the emitted code is not complete (residual space {space})"
+        ));
+    }
+    Ok(())
 }
 
 /// [`MAX_CODE_LENGTH`] as the `u8` the length arrays use.

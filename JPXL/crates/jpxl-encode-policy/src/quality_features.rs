@@ -181,7 +181,7 @@ pub fn source_features(
     let mut luma: Vec<f32> = atoms.iter().map(|a| a.variance_xyb[1]).collect();
     let mut chroma: Vec<f32> = atoms
         .iter()
-        .map(|a| a.variance_xyb[0] + a.variance_xyb[2])
+        .map(|a| a.variance_xyb[0] + a.variance_b_minus_y)
         .collect();
     let flat = luma.iter().filter(|&&v| v < FLAT_VARIANCE).count();
     let flat_fraction = if luma.is_empty() {

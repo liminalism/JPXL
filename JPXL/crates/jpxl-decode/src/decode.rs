@@ -1631,10 +1631,7 @@ const fn shifted_ceil(value: u32, shift: u32) -> u32 {
 ///
 /// Split from the per-encoding checks so that a construct is rejected in
 /// exactly one place: everything here is orthogonal to `encoding`.
-fn check_supported_common(header: &FrameHeader) -> Result<()> {
-    if header.flags.splines() {
-        return Err(unsupported("splines", "18181-1 K.4"));
-    }
+fn check_supported_common(_header: &FrameHeader) -> Result<()> {
     Ok(())
 }
 
@@ -1645,6 +1642,12 @@ fn check_supported_modular(
     purpose: FramePurpose,
 ) -> Result<()> {
     check_supported_common(header)?;
+    if header.flags.splines() && (purpose != FramePurpose::Displayed || !metadata.xyb_encoded) {
+        return Err(unsupported(
+            "splines in a non-XYB or non-displayed kModular frame",
+            "18181-1 K.4",
+        ));
+    }
     if header.do_ycbcr {
         // L.3 is wired only into the kVarDCT tail (`ycbcr_to_rgb` in
         // `vardct::render`); nothing available emits a do_YCbCr kModular
@@ -1788,7 +1791,7 @@ fn decode_frame(
             guard,
         );
     }
-    let (image, lf_dequant, patches) = decode_modular_frame(
+    let (image, lf_dequant, patches, splines) = decode_modular_frame(
         codestream,
         base,
         toc,
@@ -1799,7 +1802,7 @@ fn decode_frame(
         limits,
         guard,
     )?;
-    if !header.flags.patches() && !headers.metadata.xyb_encoded {
+    if !header.flags.patches() && !header.flags.splines() && !headers.metadata.xyb_encoded {
         // The ordinary lossless-modular path: no float stage needed, no
         // rounding introduced. Unchanged from before this wave.
         return Ok(image);
@@ -1808,6 +1811,7 @@ fn decode_frame(
         image,
         &lf_dequant,
         &patches,
+        &splines,
         header,
         &headers.metadata,
         references,
@@ -1843,6 +1847,7 @@ fn modular_displayed_pipeline(
     image: DecodedImage,
     lf_dequant: &crate::vardct::quantizer::LfChannelDequantization,
     patches: &crate::frame::patches::PatchDictionary,
+    splines: &jpxl_core::splines::SplinesBundle,
     header: &FrameHeader,
     metadata: &ImageMetadata,
     references: &ReferenceSlots,
@@ -1886,6 +1891,13 @@ fn modular_displayed_pipeline(
 
     if header.flags.patches() {
         render::apply_patches(&mut planes, &mut extra, patches, references)?;
+    }
+    if header.flags.splines() {
+        render::apply_splines(
+            &mut planes,
+            splines,
+            &crate::vardct::quantizer::LfChannelCorrelation::default(),
+        )?;
     }
 
     if metadata.xyb_encoded {
@@ -1947,7 +1959,7 @@ fn decode_lf_frame(
     if header.encoding == Encoding::VarDct {
         return Err(unsupported("a kVarDCT LF frame", "18181-1 F.2"));
     }
-    let (image, lf_dequant, _patches) = decode_modular_frame(
+    let (image, lf_dequant, _patches, _splines) = decode_modular_frame(
         codestream,
         base,
         toc,
@@ -2082,7 +2094,7 @@ fn decode_reference_frame(
 ) -> Result<ReferenceFrame> {
     if header.encoding != Encoding::VarDct {
         // The common case: a small kModular rectangle holding the patch atlas.
-        let (image, lf_dequant, _patches) = decode_modular_frame(
+        let (image, lf_dequant, _patches, _splines) = decode_modular_frame(
             codestream,
             base,
             toc,
@@ -2179,6 +2191,7 @@ fn decode_modular_frame(
     DecodedImage,
     crate::vardct::quantizer::LfChannelDequantization,
     crate::frame::patches::PatchDictionary,
+    jpxl_core::splines::SplinesBundle,
 )> {
     let metadata = &headers.metadata;
     check_supported_modular(header, metadata, purpose)?;
@@ -2199,7 +2212,7 @@ fn decode_modular_frame(
     let mut single_reader = BitReader::new(whole);
 
     // ---- LfGlobal (G.1) --------------------------------------------------
-    let (patches, lf_dequant, global_tree, mut partial) = {
+    let (patches, splines, lf_dequant, global_tree, mut partial) = {
         let mut owned;
         let reader: &mut BitReader<'_> = if single {
             &mut single_reader
@@ -2227,6 +2240,16 @@ fn decode_modular_frame(
         } else {
             crate::frame::patches::PatchDictionary::default()
         };
+        let splines = if header.flags.splines() {
+            crate::frame::splines::read_splines(
+                reader,
+                geometry.upsampled_width(),
+                geometry.upsampled_height(),
+                guard,
+            )?
+        } else {
+            jpxl_core::splines::SplinesBundle::default()
+        };
 
         // G.1.2 LfChannelDequantization is present for every encoding. Modular
         // mode never uses the weights, but the bits are still there, and the
@@ -2249,7 +2272,7 @@ fn decode_modular_frame(
             ChannelStop::GlobalModular { group_dim },
             guard,
         )?;
-        (patches, lf_dequant, global_tree, partial)
+        (patches, splines, lf_dequant, global_tree, partial)
     };
 
     let first_undecoded = partial.first_undecoded();
@@ -2370,7 +2393,7 @@ fn decode_modular_frame(
         num_colour,
         limits,
     )?;
-    Ok((assembled, lf_dequant, patches))
+    Ok((assembled, lf_dequant, patches, splines))
 }
 
 /// Decodes one LF-group or pass-group modular sub-bitstream and copies the
@@ -3034,6 +3057,7 @@ fn render_group_varblocks(
 struct LfStageOutput {
     lf_groups: Vec<LfGroupState>,
     patches: crate::frame::patches::PatchDictionary,
+    splines: jpxl_core::splines::SplinesBundle,
     noise_params: Option<crate::frame::noise::NoiseParams>,
     vardct: crate::vardct::quantizer::LfGlobalVarDct,
     global_tree: Option<crate::modular::GlobalTree>,
@@ -3071,7 +3095,7 @@ fn decode_lf_stage<'a>(
     let group_dim = geometry.group_dim();
 
     // ---- LfGlobal (G.1) --------------------------------------------------
-    let (patches, noise_params, lf_dequant, vardct, global_tree, mut ec_partial) = {
+    let (patches, splines, noise_params, lf_dequant, vardct, global_tree, mut ec_partial) = {
         let mut owned;
         let reader: &mut BitReader<'_> = if single {
             &mut *single_reader
@@ -3099,8 +3123,18 @@ fn decode_lf_stage<'a>(
         } else {
             crate::frame::patches::PatchDictionary::default()
         };
-        // K.5.1 is the third row of Table G.1, after patches and (always
-        // refused here) splines — see `check_supported_common`.
+        // K.4.1 is the second row of Table G.1, between patches and noise.
+        let splines = if header.flags.splines() {
+            crate::frame::splines::read_splines(
+                reader,
+                geometry.upsampled_width(),
+                geometry.upsampled_height(),
+                guard,
+            )?
+        } else {
+            jpxl_core::splines::SplinesBundle::default()
+        };
+        // K.5.1 is the third row of Table G.1, after patches and splines.
         let noise_params = if header.flags.noise() {
             Some(crate::frame::noise::read_noise_params(reader)?)
         } else {
@@ -3128,6 +3162,7 @@ fn decode_lf_stage<'a>(
         )?;
         (
             patches,
+            splines,
             noise_params,
             lf_dequant,
             vardct,
@@ -3265,6 +3300,7 @@ fn decode_lf_stage<'a>(
     Ok(LfStageOutput {
         lf_groups,
         patches,
+        splines,
         noise_params,
         vardct,
         global_tree,
@@ -3337,6 +3373,7 @@ fn decode_vardct_frame(
     let LfStageOutput {
         lf_groups,
         patches,
+        splines,
         noise_params,
         vardct,
         global_tree,
@@ -3679,9 +3716,9 @@ fn decode_vardct_frame(
     render::apply_restoration(&mut planes, filter, &sigma)?;
     upsample_colour(&mut planes, geometry, &weights, guard)?;
     render::apply_patches(&mut planes, &mut extra, &patches, references)?;
-    // K.1: noise is the last image feature (after patches, splines — the
-    // latter always refused above), still before Annex L's colour
-    // transforms, and still on the XYB planes.
+    render::apply_splines(&mut planes, &splines, &vardct.lf_chan_corr)?;
+    // K.1: noise is the last image feature (after patches and splines), still
+    // before Annex L's colour transforms, and still on the XYB planes.
     if let Some(noise_params) = &noise_params {
         render::apply_noise(
             &mut planes,

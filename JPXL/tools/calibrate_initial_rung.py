@@ -37,7 +37,7 @@ DEFAULT_SCALES = [400, 600, 900, 1300, 1900, 2800, 4000, 5500, 7500, 10000, 1400
                   28000, 40000, 56000, 73728]
 
 # SSIMULACRA2 targets the predictor is built for.
-TARGETS = [30.0, 50.0, 70.0, 80.0, 85.0, 90.0, 95.0]
+TARGETS = [30.0, 50.0, 70.0, 80.0, 85.0, 90.0, 95.0, 97.0, 98.5]
 
 # global_scale range for the encoder's fixed-quantizer path: MAX_GLOBAL_SCALE =
 # 8193 + 65535 (crates/jpxl-encode/src/vardct/ids.rs). The quality controller's
@@ -357,7 +357,8 @@ def _sweep_image(binary, im, path, width, height, scales, workdir):
         if rc != 0:
             raise SweepImageError(f"compare @ {scale} failed: {cmp_err.strip()}")
         metrics = parse_compare(cmp_out.strip())
-        ssim = float(metrics.get("ssimulacra2", "nan"))
+        raw_ssim = metrics.get("ssimulacra2_jpxl") or metrics.get("ssimulacra2") or "nan"
+        ssim = math.nan if raw_ssim == "n/a" else float(raw_ssim)
         psnr = _parse_psnr(metrics.get("psnr_db", "nan"))
         bpp = nbytes * 8.0 / (width * height)
         records.append({
@@ -707,8 +708,21 @@ def write_report(path, provenance, images, rows, edges, coef, table):
 # --------------------------------------------------------------------------
 
 def _f32(value):
-    """Format a finite float as a Rust f32 literal."""
-    return repr(float(value))
+    """Format a finite float as the shortest round-tripping Rust f32 literal."""
+    import struct
+
+    target = struct.pack("<f", float(value))
+    f32_val = struct.unpack("<f", target)[0]
+    for digits in range(1, 10):
+        s = f"{f32_val:.{digits}g}"
+        if struct.pack("<f", float(s)) == target:
+            if "." not in s and "e" not in s and "E" not in s:
+                s += ".0"
+            return s
+    s = f"{f32_val:.9g}"
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
 
 
 def write_rust(path, edges, coef, table):

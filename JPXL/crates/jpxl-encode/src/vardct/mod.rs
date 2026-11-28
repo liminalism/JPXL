@@ -25,6 +25,7 @@ pub mod diagnostics;
 pub mod dump;
 pub mod emit;
 pub mod error;
+pub mod features;
 pub mod gaborish;
 pub mod geometry;
 pub mod headers;
@@ -41,11 +42,11 @@ pub use dump::dump;
 pub use error::{PlanError, PlanResult};
 pub use geometry::{BlockGrid, Rect, SectionKind, VardctGeometry};
 pub use plan::{
-    CflGrid, EmissionPlan, EntropyModelPlan, EntropyPlan, FrameDecision, HfBlockContextPlan,
-    HfPassEntropyPlan, HistogramPlan, HybridUintPlan, LfDecision, LfGroupPlan, LfQuantPlanes,
-    OrderSet, PixelPlan, QuantizedFrameIr, QuantizedLfGroup, QuantizerDecision,
-    RestorationDecision, SectionLayout, SharpnessGrid, SpatialPlan, VarblockCoefficients,
-    VarblockDecision,
+    CflGrid, EmissionPlan, EntropyModelPlan, EntropyPlan, ExtraChannelDecision, FrameDecision,
+    FrameExtensions, HfBlockContextPlan, HfPassEntropyPlan, HistogramPlan, HybridUintPlan,
+    LfDecision, LfGroupPlan, LfQuantPlanes, OrderSet, PixelPlan, QuantizedFrameIr,
+    QuantizedLfGroup, QuantizerDecision, RestorationDecision, SectionLayout, SharpnessGrid,
+    SpatialPlan, VarblockCoefficients, VarblockDecision,
 };
 pub use sink::{CensusSink, HfEventSink};
 pub use size::{CodestreamSizing, Emission, SectionSize};
@@ -53,9 +54,13 @@ pub use validate::{
     ValidatedEmissionPlan, ValidatedPixelPlan, attach_and_validate_entropy, validate,
     validate_pixels,
 };
-pub use walk::{OrderTables, PassGroupWalk, WalkVarblock, pre_context_count, walk_pass_group};
+pub use walk::{
+    OrderTables, PassGroupWalk, PassSlice, WalkVarblock, pre_context_count, walk_pass_group,
+    walk_pass_group_sliced,
+};
 pub use write::{
-    census_frame, census_frame_with_executor, check_supported, emit_codestream,
-    emit_codestream_with, emit_codestream_with_executor, plan_pre_contexts, price_codestream,
-    price_codestream_with, walk_frame, write_codestream, write_codestream_with,
+    census_frame, census_frame_with_executor, census_pass_with_executor, check_supported,
+    emit_codestream, emit_codestream_with, emit_codestream_with_executor, pass_slice_for,
+    plan_pre_contexts, price_codestream, price_codestream_with, walk_frame, walk_pass,
+    write_codestream, write_codestream_with,
 };

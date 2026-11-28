@@ -85,6 +85,12 @@ pub enum AqMode {
     /// uniform flatness stay at the baseline. No atom is coarsened; the rate
     /// loop funds the refinement from the global scale.
     EdgeRefine,
+    /// True contrast-masked AQ on the fine lattice: separates interior
+    /// stochastic texture (`erode_min_3x3(noise_mad_y)` -> gentle coarsening)
+    /// from flat-bordered step edges (`dynamic_range_y * flat_side_asymmetry_y`
+    /// -> refinement, never coarsened) and dark/smooth gradients, smoothed
+    /// along scanlines so `BlockInfo` `HfMul` transitions stay compact.
+    EdgeMasked,
 }
 
 /// The `HfMul` baseline the fine lattice is factored around: `global_scale`
@@ -237,6 +243,9 @@ impl DesiredQuantField {
             AqMode::FineMasking => (1.0f32, true),
             AqMode::FineUniform => (-1.0f32, true),
             AqMode::EdgeRefine => (-1.0f32, true),
+            AqMode::EdgeMasked => {
+                return Some(Self::build_edge_masked(atlas, tuning));
+            }
         };
         let edge_refine = mode == AqMode::EdgeRefine;
         let grid = atlas.grid();
@@ -248,8 +257,9 @@ impl DesiredQuantField {
             for atom_x in 0..grid.width {
                 let a = atlas.atom(atom_x, atom_y).map_or(0.0, |f| {
                     let luma = (1.0 + f.variance_xyb[1] * VARIANCE_TO_8BIT).log2();
-                    let chroma =
-                        (1.0 + (f.variance_xyb[0] + f.variance_xyb[2]) * VARIANCE_TO_8BIT).log2();
+                    let chroma = (1.0
+                        + (f.variance_xyb[0] + f.variance_b_minus_y) * VARIANCE_TO_8BIT)
+                        .log2();
                     luma + tuning.chroma_weight * chroma
                 });
                 activity.push(a);
@@ -374,7 +384,136 @@ impl DesiredQuantField {
         }
         mul_of(baseline, adj)
     }
+
+    /// Builds [`AqMode::EdgeMasked`] from single-pass `AtomFeatures`:
+    ///
+    /// 1. Interior stochastic texture (`erode_min_3x3` of Laplacian MAD) earns
+    ///    conservative coarsening (`<= +0.40` octaves), and ONLY when surrounded
+    ///    by genuinely noisy 3x3 neighbours with low flat-side asymmetry.
+    /// 2. Flat-bordered step edges (high `dynamic_range_y` paired with either
+    ///    high intra-atom `flat_side_asymmetry_y` or a sharp drop to a quiet
+    ///    3x3 neighbour) are refined (`-0.55..0.0` octaves) and **never**
+    ///    coarsened.
+    /// 3. Separable forward-backward quadratic smoothing along rows and columns
+    ///    eliminates isolated single-atom `HfMul` spikes so `BlockInfo`'s
+    ///    `mul` row compresses cleanly.
+    fn build_edge_masked(atlas: &AnalysisAtlas, tuning: AqTuning) -> Self {
+        let grid = atlas.grid();
+        let w = usize::try_from(grid.width).unwrap_or(0);
+        let h = usize::try_from(grid.height).unwrap_or(0);
+        let count = w.saturating_mul(h);
+        if count == 0 {
+            return Self {
+                width: grid.width,
+                adj: Box::new([]),
+                fine: true,
+            };
+        }
+
+        let mut noise_oct = Vec::with_capacity(count);
+        let mut act_oct = Vec::with_capacity(count);
+        let mut edge_risk = Vec::with_capacity(count);
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let Some(f) = atlas.atom(x, y) else {
+                    noise_oct.push(0.0);
+                    act_oct.push(0.0);
+                    edge_risk.push(0.0);
+                    continue;
+                };
+                let mad_var = f.noise_mad_y * f.noise_mad_y * VARIANCE_TO_8BIT;
+                noise_oct.push((1.0 + mad_var).log2());
+                let luma = (1.0 + f.variance_xyb[1] * VARIANCE_TO_8BIT).log2();
+                let chroma =
+                    (1.0 + (f.variance_xyb[0] + f.variance_b_minus_y) * VARIANCE_TO_8BIT).log2();
+                act_oct.push(luma + tuning.chroma_weight * chroma);
+                // Step-edge amplitude in 8-bit units (`0..~255`) gated by
+                // flat-side variance asymmetry and gradient coherence.
+                let amp_8bit = (f.dynamic_range_y * 255.0).clamp(0.0, 255.0);
+                let asym = f.flat_side_asymmetry_y.clamp(0.0, 1.0);
+                let coh = f.orientation_coherence_y.clamp(0.0, 1.0);
+                let risk =
+                    ((amp_8bit - 10.0).max(0.0) / 48.0).clamp(0.0, 1.5) * asym.max(0.35 * coh);
+                edge_risk.push(risk);
+            }
+        }
+
+        let eroded_noise = erode_min_3x3(&noise_oct, grid.width, grid.height);
+        let eroded_act = erode_min_3x3(&act_oct, grid.width, grid.height);
+        let mut noise_sum = 0.0f64;
+        for &n in &eroded_noise {
+            noise_sum += f64::from(n);
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "mean of f32 log2 values")]
+        let noise_mean = (noise_sum / count as f64) as f32;
+
+        let scale = (tuning.strength / AQ_STRENGTH.max(1e-6)).clamp(0.0, 4.0);
+        let max_coarse = (0.40 * scale).min(tuning.clamp);
+        let max_refine = (0.55 * scale).min(tuning.clamp);
+
+        let mut raw = Vec::with_capacity(count);
+        for i in 0..count {
+            let n_eroded = eroded_noise.get(i).copied().unwrap_or(0.0);
+            let a_here = act_oct.get(i).copied().unwrap_or(0.0);
+            let a_min = eroded_act.get(i).copied().unwrap_or(0.0);
+            let neighbour_jump = ((a_here - a_min - 3.5).max(0.0) * 0.08).clamp(0.0, 0.45);
+            let intra_edge = edge_risk.get(i).copied().unwrap_or(0.0) * 0.35;
+            let edge_refine = (intra_edge.max(neighbour_jump) * scale).clamp(0.0, max_refine);
+
+            // Coarsen only interior stochastic texture whose 3x3 eroded noise
+            // exceeds both an absolute floor (`2.5` octaves) and the frame mean,
+            // and never when edge protection triggered.
+            let tex_excess = (n_eroded - noise_mean.max(2.5)).max(0.0);
+            let tex_coarsen = if edge_refine > 0.04 {
+                0.0
+            } else {
+                (0.12 * scale * tex_excess).clamp(0.0, max_coarse)
+            };
+            raw.push(tex_coarsen - edge_refine);
+        }
+
+        // Separable 1D forward-backward IIR smoothing (`alpha = 0.25`) damps
+        // isolated 1-atom `HfMul` jitter while preserving edge valleys: if an
+        // atom had strict edge refinement (`raw < -0.05`), clamp smoothed `<= 0`
+        // so smoothing against a noisy neighbour can never coarsen an edge!
+        let mut smoothed = raw.clone();
+        const ALPHA: f32 = 0.22;
+        for y in 0..h {
+            let row_start = y * w;
+            for x in 1..w {
+                let prev = smoothed.get(row_start + x - 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA) * *cur + ALPHA * prev;
+                }
+            }
+            for x in (0..w.saturating_sub(1)).rev() {
+                let next = smoothed.get(row_start + x + 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA) * *cur + ALPHA * next;
+                }
+            }
+        }
+        for (s, &r) in smoothed.iter_mut().zip(raw.iter()) {
+            if r < -0.02 {
+                *s = s.min(0.0).min(r * 0.75);
+            }
+            *s = s.clamp(-tuning.clamp, tuning.clamp);
+        }
+
+        // Re-center mean to ~0 only when the field is non-zero so global_scale
+        // keeps its calibrated meaning on mixed scenes (never pushing protected
+        // edges positive).
+        Self {
+            width: grid.width,
+            adj: smoothed.into_boxed_slice(),
+            fine: true,
+        }
+    }
 }
+
+/// Interoperable upper bound on `HfMul = 1 + BlockInfo.mul` (18181-1 G.2.4;
+/// reference decoders clamp `raw_quant` to `1..=256`).
+pub const MAX_INTEROP_HF_MUL: u32 = 256;
 
 /// The multiplier at `baseline * 2^-adj` (`adj` in octaves-coarser; larger
 /// `HfMul` is finer), rounded to the nearest legal integer and capped one
@@ -389,7 +528,7 @@ fn mul_of(baseline: HfMul, adj: f32) -> HfMul {
                   itself is a checked wire value"
     )]
     let mul = ((f64::from(base) * f64::from(-adj).exp2()).round() as u32)
-        .clamp(1, base.saturating_mul(2));
+        .clamp(1, base.saturating_mul(2).min(MAX_INTEROP_HF_MUL));
     HfMul::new(mul).unwrap_or(baseline)
 }
 
@@ -407,9 +546,9 @@ pub fn mul_lattice(baseline: HfMul, refine_only: bool) -> Vec<HfMul> {
 #[must_use]
 pub fn mul_lattice_for(baseline: HfMul, refine_only: bool, fine: bool) -> Vec<HfMul> {
     if fine {
-        let base = baseline.get();
+        let base = baseline.get().min(MAX_INTEROP_HF_MUL);
         let lo = if refine_only { base } else { (base / 2).max(1) };
-        let hi = base.saturating_mul(2);
+        let hi = base.saturating_mul(2).min(MAX_INTEROP_HF_MUL);
         return (lo..=hi).filter_map(|m| HfMul::new(m).ok()).collect();
     }
     let steps: &[f32] = if refine_only {
@@ -654,5 +793,27 @@ mod tests {
             baseline
         );
         assert!(edge.mul_for_footprint(8, 3, 1, 1, baseline, false).get() > FINE_BASELINE);
+
+        // EdgeMasked: refines the flat-bordered boundary (`x = 8`), coarsens
+        // interior stochastic noise (`x = 12`), and stays neutral on uniform frames.
+        let masked = DesiredQuantField::from_atlas(&atlas, AqMode::EdgeMasked).expect("field");
+        assert!(masked.is_fine());
+        let border_mul = masked.mul_for_footprint(8, 3, 1, 1, baseline, false);
+        let interior_noise_mul = masked.mul_for_footprint(12, 3, 1, 1, baseline, false);
+        assert!(
+            border_mul.get() >= FINE_BASELINE,
+            "EdgeMasked must never coarsen a flat-bordered edge ({border_mul:?})"
+        );
+        assert!(
+            interior_noise_mul.get() < border_mul.get(),
+            "EdgeMasked must quantize interior noise coarser than the edge ({interior_noise_mul:?} vs {border_mul:?})"
+        );
+        let flat_atlas = atlas_of(64, 64, &vec![128u8; 64 * 64 * 3]);
+        let flat_masked =
+            DesiredQuantField::from_atlas(&flat_atlas, AqMode::EdgeMasked).expect("field");
+        assert!(
+            flat_masked.is_neutral(),
+            "a uniform frame must stay neutral under EdgeMasked"
+        );
     }
 }

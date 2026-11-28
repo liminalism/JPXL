@@ -24,14 +24,12 @@
 use jpxl_encode::vardct::ids::{QmScale, QuantLf};
 
 use crate::quality_features::SourceFeatures;
-use crate::request::{ChromaHfPolicy, EncodeRequest, EpfSharpnessMode, RateSearchPreset};
+use crate::request::{
+    ChromaHfPolicy, DequantMatrixMode, EncodeRequest, EpfSharpnessMode, RateSearchPreset,
+};
 
 /// One coherent encoder configuration the quality controller can solve to a
 /// score and price exactly.
-///
-/// The seven fields are the perceptual axes PR 5 compares. `cfl` is applied at
-/// the navigator (it selects fresh-CfL planning), not on the request; every
-/// other field is written onto an [`EncodeRequest`] by [`Self::apply`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PerceptualPolicy {
     /// F.2/I.5.3's X-channel quantization-matrix exponent.
@@ -40,6 +38,8 @@ pub struct PerceptualPolicy {
     pub b_qm_scale: QmScale,
     /// I.2's `quant_lf` (the LF/HF split).
     pub quant_lf: QuantLf,
+    /// J.1 Gaborish toggle.
+    pub gaborish: bool,
     /// J.1 EPF iteration count (`0..=3`).
     pub epf_iters: u8,
     /// Encoder policy for G.2.4's EPF sharpness plane.
@@ -48,6 +48,8 @@ pub struct PerceptualPolicy {
     pub cfl: bool,
     /// Multiplier on the cover/quantizer Lagrange weight (trailing truncation).
     pub lambda_scale: f32,
+    /// Custom I.2.4 dequantization-matrix preset.
+    pub dequant_matrices: DequantMatrixMode,
 }
 
 /// Which axis an alternative moves, used to rank it and to decide whether it
@@ -60,10 +62,14 @@ enum PolicyAxis {
     QuantLf,
     /// EPF iterations / sharpness.
     Restoration,
+    /// J.3 Gaborish on/off.
+    Gaborish,
     /// Chroma-from-luma on/off.
     Cfl,
     /// Truncation `lambda_scale`.
     Lambda,
+    /// Custom I.2.4 dequantization matrices.
+    DequantMatrices,
 }
 
 impl PolicyAxis {
@@ -71,21 +77,20 @@ impl PolicyAxis {
     /// the base priority before feature-driven boosts.
     const fn base_priority(self) -> i32 {
         match self {
-            Self::Chroma => 50,
-            Self::QuantLf => 40,
-            Self::Restoration => 30,
+            Self::Chroma => 60,
+            Self::QuantLf => 50,
+            Self::Restoration => 40,
+            Self::Gaborish => 30,
             Self::Cfl => 20,
-            Self::Lambda => 10,
+            Self::Lambda => 15,
+            Self::DequantMatrices => 10,
         }
     }
 }
 
 impl PerceptualPolicy {
     /// Writes this policy's quantizer-and-restoration knobs onto a copy of
-    /// `request`. `cfl` is not a request field, so it is carried on the policy
-    /// and read by the navigator; everything else the planner reads from the
-    /// request is set here. Chroma is pinned [`ChromaHfPolicy::Manual`] so no
-    /// automatic (rate-path) branch is reachable.
+    /// `request`.
     #[must_use]
     pub fn apply(&self, request: &EncodeRequest) -> EncodeRequest {
         let mut out = *request;
@@ -93,9 +98,11 @@ impl PerceptualPolicy {
         out.x_qm_scale = self.x_qm_scale;
         out.b_qm_scale = self.b_qm_scale;
         out.quant_lf = self.quant_lf;
+        out.restoration.gaborish = self.gaborish;
         out.restoration.epf_iters = self.epf_iters;
         out.epf_sharpness = self.epf_sharpness;
         out.lambda_scale = self.lambda_scale;
+        out.dequant_matrices = self.dequant_matrices;
         out
     }
 
@@ -110,6 +117,7 @@ impl PerceptualPolicy {
             x_qm_scale: req.x_qm_scale,
             b_qm_scale: req.b_qm_scale,
             quant_lf: req.quant_lf,
+            gaborish: req.restoration.gaborish,
             epf_iters: req.restoration.epf_iters,
             epf_sharpness: req.epf_sharpness,
             cfl: matches!(
@@ -117,20 +125,31 @@ impl PerceptualPolicy {
                 RateSearchPreset::Balanced | RateSearchPreset::Quality
             ),
             lambda_scale: req.lambda_scale,
+            dequant_matrices: req.dequant_matrices,
         }
     }
 
-    /// Whether this policy can reuse `baseline`'s captured cover and CfL.
-    ///
-    /// A policy that moves only quantizer-side knobs (QM scales, `quant_lf`,
-    /// `lambda_scale`) keeps the same cover and CfL as the baseline anchor, so
-    /// the trial reuses [`crate::AnchorReuse::CoverAndCfl`]. A policy that
-    /// moves CfL or restoration needs a fresh plan (a structural build).
+    /// Whether this policy can reuse `baseline`'s captured cover (zero cover
+    /// builds, reading the warm forward-DCT cache).
     #[must_use]
     pub fn reuses_structure_of(&self, baseline: &Self) -> bool {
         self.cfl == baseline.cfl
+            && self.gaborish == baseline.gaborish
             && self.epf_iters == baseline.epf_iters
             && self.epf_sharpness == baseline.epf_sharpness
+    }
+
+    /// Whether a cover-reusing alternative can also reuse `baseline`'s CfL
+    /// grid verbatim (`true` when `quant_lf`, chroma QM scales, and dequant
+    /// matrices are unchanged; `false` selects `AnchorReuse::CoverOnly` so
+    /// RDO CfL re-estimates against the new quantizer weights in <0.5 ms).
+    #[must_use]
+    pub fn reuses_cfl_of(&self, baseline: &Self) -> bool {
+        self.reuses_structure_of(baseline)
+            && self.quant_lf == baseline.quant_lf
+            && self.x_qm_scale == baseline.x_qm_scale
+            && self.b_qm_scale == baseline.b_qm_scale
+            && self.dequant_matrices == baseline.dequant_matrices
     }
 }
 
@@ -185,9 +204,13 @@ fn alternatives(baseline: &PerceptualPolicy) -> Vec<(PolicyAxis, PerceptualPolic
         }
     }
 
-    // 3. Restoration: EPF 0, then EPF 1 with the neutral (Zero) sharpness
-    //    plane. The baseline (EPF 1 Uniform7) is not re-listed.
-    for (iters, sharp) in [(0u8, EpfSharpnessMode::Zero), (1u8, EpfSharpnessMode::Zero)] {
+    // 3. Restoration: EPF 0, EPF 1 Uniform7, EPF 1 Zero, and EPF 2 EdgeAndBorderAdaptive.
+    for (iters, sharp) in [
+        (0u8, EpfSharpnessMode::Zero),
+        (1u8, EpfSharpnessMode::Uniform7),
+        (1u8, EpfSharpnessMode::Zero),
+        (2u8, EpfSharpnessMode::EdgeAndBorderAdaptive),
+    ] {
         if iters != baseline.epf_iters || sharp != baseline.epf_sharpness {
             out.push((
                 PolicyAxis::Restoration,
@@ -200,7 +223,16 @@ fn alternatives(baseline: &PerceptualPolicy) -> Vec<(PolicyAxis, PerceptualPolic
         }
     }
 
-    // 4. CfL flipped.
+    // 4. Gaborish flipped.
+    out.push((
+        PolicyAxis::Gaborish,
+        PerceptualPolicy {
+            gaborish: !baseline.gaborish,
+            ..*baseline
+        },
+    ));
+
+    // 5. CfL flipped.
     out.push((
         PolicyAxis::Cfl,
         PerceptualPolicy {
@@ -209,13 +241,30 @@ fn alternatives(baseline: &PerceptualPolicy) -> Vec<(PolicyAxis, PerceptualPolic
         },
     ));
 
-    // 5. lambda_scale.
+    // 6. lambda_scale.
     for lambda in [2.0f32, 8.0] {
         if (lambda - baseline.lambda_scale).abs() > f32::EPSILON {
             out.push((
                 PolicyAxis::Lambda,
                 PerceptualPolicy {
                     lambda_scale: lambda,
+                    ..*baseline
+                },
+            ));
+        }
+    }
+
+    // 7. Custom I.2.4 dequantization matrices.
+    for dm in [
+        DequantMatrixMode::Default,
+        DequantMatrixMode::HighFidelity,
+        DequantMatrixMode::SteepLowRate,
+    ] {
+        if dm != baseline.dequant_matrices {
+            out.push((
+                PolicyAxis::DequantMatrices,
+                PerceptualPolicy {
+                    dequant_matrices: dm,
                     ..*baseline
                 },
             ));
@@ -246,13 +295,25 @@ pub fn rank_alternatives(
     preset: RateSearchPreset,
 ) -> Vec<PerceptualPolicy> {
     let baseline = PerceptualPolicy::baseline(preset);
-    let mut alts = alternatives(&baseline);
+    rank_alternatives_from(features, &baseline)
+}
+
+/// Orders single-axis neighbors around `center` by relevance to `features`,
+/// allowing multi-pass coordinate descent to compose winning axes (`Pass 2`
+/// searches neighbors of `Pass 1`'s winner rather than re-generating neighbors
+/// of the original baseline).
+#[must_use]
+pub fn rank_alternatives_from(
+    features: &SourceFeatures,
+    center: &PerceptualPolicy,
+) -> Vec<PerceptualPolicy> {
+    let mut alts = alternatives(center);
     if features.grayscale {
         alts.retain(|(axis, _)| *axis != PolicyAxis::Chroma);
     }
 
     let high_flat = features.flat_fraction > 0.5;
-    let high_edge = features.edge_proxy > features.luma_variance_q50;
+    let high_edge = features.edge_proxy > 4.0 * (features.luma_variance_q50 + 1e-5);
 
     let mut ranked: Vec<(i32, usize, PerceptualPolicy)> = alts
         .into_iter()
@@ -314,18 +375,23 @@ mod tests {
             let moved = usize::from(
                 alt.x_qm_scale != baseline.x_qm_scale || alt.b_qm_scale != baseline.b_qm_scale,
             ) + usize::from(alt.quant_lf != baseline.quant_lf)
+                + usize::from(alt.gaborish != baseline.gaborish)
                 + usize::from(
                     alt.epf_iters != baseline.epf_iters
                         || alt.epf_sharpness != baseline.epf_sharpness,
                 )
                 + usize::from(alt.cfl != baseline.cfl)
-                + usize::from((alt.lambda_scale - baseline.lambda_scale).abs() > f32::EPSILON);
+                + usize::from((alt.lambda_scale - baseline.lambda_scale).abs() > f32::EPSILON)
+                + usize::from(alt.dequant_matrices != baseline.dequant_matrices);
             assert_eq!(moved, 1, "axis {axis:?} moved {moved} groups");
             // Structure reuse is exactly the quantizer-side axes.
             let reuse = alt.reuses_structure_of(&baseline);
             let quantizer_side = matches!(
                 axis,
-                PolicyAxis::Chroma | PolicyAxis::QuantLf | PolicyAxis::Lambda
+                PolicyAxis::Chroma
+                    | PolicyAxis::QuantLf
+                    | PolicyAxis::Lambda
+                    | PolicyAxis::DequantMatrices
             );
             assert_eq!(reuse, quantizer_side, "axis {axis:?} reuse={reuse}");
         }
@@ -383,5 +449,33 @@ mod tests {
         let a = rank_alternatives(&f, RateSearchPreset::Balanced);
         let b = rank_alternatives(&f, RateSearchPreset::Balanced);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn pass_two_composes_two_axes_around_pass_one_winner() {
+        let f = features(false, 0.7, 1e-2, 1e-4);
+        let baseline = PerceptualPolicy::baseline(RateSearchPreset::Quality);
+        let pass1 = rank_alternatives_from(&f, &baseline);
+        let winner1 = *pass1.first().expect("pass 1 candidate");
+        assert_ne!(winner1, baseline);
+        let pass2 = rank_alternatives_from(&f, &winner1);
+        let has_two_axis_combo = pass2.iter().any(|alt| {
+            let moved_from_baseline = usize::from(
+                alt.x_qm_scale != baseline.x_qm_scale || alt.b_qm_scale != baseline.b_qm_scale,
+            ) + usize::from(alt.quant_lf != baseline.quant_lf)
+                + usize::from(alt.gaborish != baseline.gaborish)
+                + usize::from(
+                    alt.epf_iters != baseline.epf_iters
+                        || alt.epf_sharpness != baseline.epf_sharpness,
+                )
+                + usize::from(alt.cfl != baseline.cfl)
+                + usize::from((alt.lambda_scale - baseline.lambda_scale).abs() > f32::EPSILON)
+                + usize::from(alt.dequant_matrices != baseline.dequant_matrices);
+            moved_from_baseline == 2
+        });
+        assert!(
+            has_two_axis_combo,
+            "Pass 2 around Pass 1 winner must produce 2-axis combinations"
+        );
     }
 }

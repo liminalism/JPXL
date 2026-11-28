@@ -5,8 +5,12 @@
 //! transform, the blur, the pooling, a weight — bumps this string, and a bump
 //! is an encoder-behaviour change that needs its own Contract B screen.
 
-/// The production metric implemented by this crate.
-pub const METRIC_VERSION: &str = "ssimulacra2-jpxl-1";
+/// The primary production SSIMULACRA2 metric implemented by this crate.
+pub const METRIC_VERSION: &str = "ssimulacra2-jpxl-2";
+
+/// Clean-room hybrid perceptual metric (SSIMULACRA2 + locally-masked $L_8$
+/// scale-0 edge-ringing penalty).
+pub const HYBRID_METRIC_VERSION: &str = "jpxl-hybrid-perceptual-1";
 
 /// The Gaussian standard deviation the blur is derived for.
 pub const BLUR_SIGMA: f64 = 1.5;

@@ -40,9 +40,11 @@ mod cpu;
 #[cfg(feature = "evaluator")]
 pub mod evaluator;
 pub mod executor;
+pub mod hybrid;
 pub mod pool;
 pub mod pyramid;
 pub mod reference;
+pub mod ringing;
 pub mod ssimulacra2;
 mod streamed;
 pub mod version;
@@ -50,10 +52,15 @@ pub mod version;
 #[cfg(feature = "evaluator")]
 pub use evaluator::{EvaluatorError, PlanRenderEvaluator};
 pub use executor::{BandExecutor, ScopedThreadExecutor, SerialExecutor};
+pub use hybrid::{HYBRID_RINGING_WEIGHT, HybridPerceptual, HybridResult, score_pair_hybrid};
 pub use pool::ChannelTerms;
 pub use reference::{PrecomputedReference, ReferenceRetention};
-pub use ssimulacra2::{ScaleTerms, Ssimulacra2, Ssimulacra2Result, cumulative_partial_errors};
-pub use version::{METRIC_VERSION, SCALES};
+pub use ringing::{ReferenceMask, RingingResult, score_ringing_xyb};
+pub use ssimulacra2::{
+    ScaleTerms, Ssimulacra2, Ssimulacra2Result, cumulative_partial_errors,
+    cumulative_partial_errors_from, weighted_error, weighted_error_from,
+};
+pub use version::{HYBRID_METRIC_VERSION, METRIC_VERSION, SCALES};
 
 /// Smallest width and height the metric is defined for.
 pub const MIN_DIMENSION: u32 = 8;

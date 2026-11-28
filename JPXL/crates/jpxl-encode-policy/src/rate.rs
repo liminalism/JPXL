@@ -1583,6 +1583,52 @@ fn search_frame_fresh_rescue(
         }
     }
 
+    if selected.is_none()
+        && !trace.iter().any(|step| step.quantizer.rung == Rung::FLOOR)
+        && let Some(fresh_anchor) = fresh_anchor.as_ref()
+    {
+        // Never return TargetUnreachable without pricing Rung::FLOOR: if the
+        // correction rung overshot a low-bpp target (`0.03 bpp`), Rung::FLOOR
+        // either supplies a legal feasible stream or measures the true floor.
+        if trace.len() >= MAX_BOUNDED_EXACT_PRICES
+            && let Some(idx) = trace
+                .iter()
+                .rposition(|step| step.phase == RatePhase::Rescue)
+        {
+            trace.remove(idx);
+        }
+        let floor_quantizer = QuantizerChoice::at(Rung::FLOOR, request.quant_lf)?;
+        let floor_plan = prepared.plan_anchor(
+            floor_quantizer,
+            false,
+            entropy_search,
+            AnchorReuse::CoverAndCfl(fresh_anchor),
+            None,
+        )?;
+        let floor_emission =
+            diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Full, || {
+                emit_codestream_with_executor(&floor_plan, prepared.executor)
+            })?;
+        let floor_bytes = floor_emission.sizing.total;
+        if trace.len() < MAX_BOUNDED_EXACT_PRICES {
+            prepared.stats.full_prices = prepared.stats.full_prices.saturating_add(1);
+            trace.push(RateStep {
+                phase: RatePhase::Rescue,
+                quantizer: floor_quantizer,
+                bytes: floor_bytes,
+                feasible: floor_bytes <= target,
+            });
+        }
+        if floor_bytes <= target {
+            selected = Some((floor_quantizer, floor_plan, floor_emission));
+        } else {
+            return Err(PolicyError::TargetUnreachable {
+                target,
+                floor: floor_bytes,
+            });
+        }
+    }
+
     let Some((chosen, plan, emission)) = selected else {
         let floor = trace.iter().map(|step| step.bytes).min().unwrap_or(0);
         return Err(PolicyError::TargetUnreachable { target, floor });
@@ -2179,7 +2225,15 @@ fn search_frame_exhaustive(
     // writer Count but avoids every nested entropy alternative.
     let remaining = max_prices.saturating_sub(used).min(full_reserve).max(1);
     let exact_slots = remaining.min(6);
-    let navigation_budget = remaining.saturating_sub(exact_slots);
+    let fast_adjacent = search
+        .trace
+        .iter()
+        .any(|step| !step.feasible && step.quantizer.rung.get() == rung.get().saturating_add(1));
+    let navigation_budget = if fast_adjacent {
+        remaining.saturating_sub(exact_slots).min(2)
+    } else {
+        remaining.saturating_sub(exact_slots)
+    };
     let navigation = if navigation_budget > 0 {
         let mut navigation_budget_request = request.budget.rate;
         navigation_budget_request.max_prices = navigation_budget;
@@ -2234,9 +2288,31 @@ fn search_frame_exhaustive(
         feasible: finalist_bytes <= target_bytes,
     });
     if finalist_bytes > target_bytes {
-        return Err(PolicyError::TargetUnreachable {
+        let floor_q = QuantizerChoice::at(Rung::FLOOR, quant_lf)?;
+        let (floor_plan, floor_emission) = emit_exact_full_candidate(&mut prepared, floor_q)?;
+        let floor_bytes = floor_emission.sizing.total;
+        search.trace.push(RateStep {
+            phase: RatePhase::Final,
+            quantizer: floor_q,
+            bytes: floor_bytes,
+            feasible: floor_bytes <= target_bytes,
+        });
+        if floor_bytes > target_bytes {
+            return Err(PolicyError::TargetUnreachable {
+                target: target_bytes,
+                floor: floor_bytes,
+            });
+        }
+        return Ok(RateOutcome {
+            codestream: floor_emission.bytes,
+            plan: floor_plan,
+            sizing: floor_emission.sizing,
+            chosen: floor_q,
             target: target_bytes,
-            floor: finalist_bytes,
+            trace: search.trace,
+            saturated: false,
+            status: RateStatus::ExhaustiveReference,
+            stats: prepared.stats,
         });
     }
 
@@ -2282,10 +2358,9 @@ fn search_frame_exhaustive(
                 topoff_prices -= 1;
             }
             if correction_rung <= lower_rung
-                || search
-                    .trace
-                    .iter()
-                    .any(|step| step.quantizer.rung == correction_rung)
+                || search.trace.iter().any(|step| {
+                    step.phase == RatePhase::Final && step.quantizer.rung == correction_rung
+                })
             {
                 break;
             }

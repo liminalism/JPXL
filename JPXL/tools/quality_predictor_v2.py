@@ -48,7 +48,7 @@ EMIT_IDENTITY = {
 }
 REPORT_SCHEMA = "jpxl.qpv2-report/1"
 EPS = 1e-9
-TARGET_KNOTS = [30.0, 50.0, 70.0, 80.0, 85.0, 90.0, 95.0]
+TARGET_KNOTS = [30.0, 50.0, 70.0, 80.0, 85.0, 90.0, 95.0, 97.0, 98.5]
 QUANTILES = {"lower": 0.10, "median": 0.50, "candidate": 0.90, "upper": 0.95}
 RIDGE = 1e-3
 GD_ITERS = 1500
@@ -1048,7 +1048,8 @@ def build_cases(
         by_image.setdefault(r["image_id"], {"rows": {}, "row": r})["rows"][r["target"]] = r
     images = [
         v for v in by_image.values()
-        if all(t in v["rows"] and v["rows"][t]["state"] != "censored" for t in TARGET_KNOTS)
+        if all(t in v["rows"] and v["rows"][t]["state"] != "censored" for t in TARGET_KNOTS if t <= 95.0)
+        and all(t in v["rows"] for t in TARGET_KNOTS)
     ]
     raw = [feature_vector(v["row"]["source_features"], feature_set, v["row"]["transform_features"]) for v in images]
     if standardizer is None:
@@ -1062,13 +1063,27 @@ def build_cases(
         betas = [v["rows"][t].get("beta") for t in TARGET_KNOTS]
         known = [math.log(b) for b in betas if b]
         fill = sum(known) / len(known) if known else math.log(CASES_PRIOR_BETA)
+        fill_beta = math.exp(fill)
+        ln_cross = []
+        for idx_t, t in enumerate(TARGET_KNOTS):
+            r_t = v["rows"][t]
+            if r_t["state"] != "censored" and r_t.get("crossing_scale"):
+                val = math.log(r_t["crossing_scale"])
+            else:
+                prev_t = TARGET_KNOTS[max(idx_t - 1, 0)]
+                prev_ln = ln_cross[-1] if ln_cross else math.log(max(r_t.get("top_effective_scale") or 73728, 1))
+                d_loss = math.log(max(100.0 - prev_t, 1e-3)) - math.log(max(100.0 - t, 1e-3))
+                val = clamp_ln_scale(prev_ln + d_loss / max(fill_beta, 0.2))
+            if ln_cross:
+                val = max(val, ln_cross[-1])
+            ln_cross.append(val)
         cases.append({
             "id": v["row"]["image_id"],
             "family_id": v["row"]["family_id"],
             "split": v["row"]["split"],
             "class": v["row"]["class"],
             "z": standardize(feats, centers, scales),
-            "ln_crossing": [math.log(v["rows"][t]["crossing_scale"]) for t in TARGET_KNOTS],
+            "ln_crossing": ln_cross,
             "ln_beta": [math.log(b) if b else fill for b in betas],
         })
     z_range = [
@@ -1259,7 +1274,10 @@ def cmd_train_cases(args: argparse.Namespace) -> int:
         unknown = sorted(set(table_w) - set(names))
         if unknown:
             raise SystemExit(f"--weights names not in {args.feature_set}: {unknown}")
-        weights = [float(table_w.get(n, 0.0)) for n in names]
+        weights = [
+            min(float(table_w.get(n, 0.0)), 1.0) if n == "log2_pixels" else float(table_w.get(n, 0.0))
+            for n in names
+        ]
     provenance = {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "labels_sha256": hashlib.sha256("".join(sha256_file(p) for p in args.labels).encode()).hexdigest(),

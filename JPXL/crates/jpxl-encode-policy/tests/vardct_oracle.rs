@@ -33,6 +33,7 @@
 #![allow(
     clippy::cast_possible_truncation,
     clippy::indexing_slicing,
+    clippy::needless_range_loop,
     reason = "test-only image synthesis and .npy parsing, over data this file \
               produced itself"
 )]
@@ -717,6 +718,179 @@ fn both_oracles_decode_a_hierarchical_stream() {
     }
 }
 
+/// Wave 4: places every one of Table I.1's 27 `TransformType`s onto multi-group
+/// 512x256 codestreams with non-zero LF and HF coefficients and verifies that
+/// `jpxl-decode`, `djxl`, and `jxl-oxide` all decode them in pixel agreement.
+#[test]
+fn both_oracles_decode_all_twenty_seven_transforms() {
+    use jpxl_core::varblock::TransformType;
+    use jpxl_encode::vardct::plan::VarblockCoefficients;
+
+    let (width, height) = (512u32, 256u32);
+    let mut source = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = u8::try_from(30 + (x * 180 / width)).unwrap_or(128);
+            let g = u8::try_from(40 + (y * 160 / height)).unwrap_or(128);
+            let b = u8::try_from(50 + ((x + y) * 140 / (width + height))).unwrap_or(128);
+            source.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let frame = PreparedFrame::from_srgb8(width, height, &source).expect("frame");
+    let mut base_req = EncodeRequest::defaults();
+    base_req.budget.cover_mode = jpxl_encode_policy::CoverMode::FixedDct8x8;
+    base_req.budget.aq_mode = jpxl_encode_policy::AqMode::Off;
+    let base_validated = plan_frame(&frame, &base_req).expect("base plan");
+    let dir = scratch("all_27_transforms");
+
+    // Test every TransformType by embedding it at origin (0, 0) of the 512x256
+    // frame (covering its `block_dims()` footprint while keeping non-overlapping
+    // `Dct8x8` blocks elsewhere) so every single `DctSelect` (including 128x128,
+    // 256x128, 128x256, 256x256) is decoded by both external oracles!
+    for transform in TransformType::ALL {
+        let mut raw = base_validated.plan().clone();
+        let (b_rows, b_cols) = transform.block_dims();
+        let b_rows_u32 = u32::try_from(b_rows).expect("rows");
+        let b_cols_u32 = u32::try_from(b_cols).expect("cols");
+        {
+            let spatial = std::sync::Arc::make_mut(&mut raw.spatial);
+            let quantized = std::sync::Arc::make_mut(&mut raw.quantized);
+            let s_group = spatial.lf_groups.first_mut().expect("lf group");
+            let q_group = quantized.lf_groups.first_mut().expect("q group");
+
+            let mut new_blocks = Vec::new();
+            let mut new_coeffs = Vec::new();
+            let mut inserted = false;
+            for (vb, coeff) in s_group
+                .blocks
+                .iter()
+                .copied()
+                .zip(q_group.coefficients.iter().cloned())
+            {
+                let (bx, by) = (vb.origin.bx(), vb.origin.by());
+                if bx < b_cols_u32 && by < b_rows_u32 {
+                    if !inserted && bx == 0 && by == 0 {
+                        let mut forced_vb = vb;
+                        forced_vb.transform = transform;
+                        new_blocks.push(forced_vb);
+                        let cells = transform.coeff_rows() * transform.coeff_cols();
+                        let num_blocks = transform.num_blocks();
+                        let mut ch_y = vec![0i32; cells];
+                        let order = transform.natural_coeff_order_ref();
+                        if let Some(&first_hf_cell) = order.get(num_blocks)
+                            && let Some(slot) = ch_y.get_mut(first_hf_cell as usize)
+                        {
+                            *slot = 2;
+                        }
+                        if let Some(&second_hf_cell) = order.get(num_blocks + 1)
+                            && let Some(slot) = ch_y.get_mut(second_hf_cell as usize)
+                        {
+                            *slot = -1;
+                        }
+                        let forced_coeff = VarblockCoefficients::new(
+                            transform,
+                            [vec![0; cells], ch_y, vec![0; cells]],
+                        )
+                        .expect("valid coeff shape");
+                        new_coeffs.push(forced_coeff);
+                        inserted = true;
+                    }
+                    continue;
+                }
+                new_blocks.push(vb);
+                new_coeffs.push(coeff);
+            }
+            s_group.blocks = new_blocks.into_boxed_slice();
+            q_group.coefficients = new_coeffs.into_boxed_slice();
+        }
+        // Rebuild natural default entropy over the modified spatial/quantized IR.
+        raw.entropy.block_context = jpxl_encode::vardct::plan::HfBlockContextPlan::Default;
+        raw.entropy.num_hf_presets = 1;
+        let geometry = raw.spatial.frame.geometry().expect("geometry");
+        let nb = raw.entropy.block_context.nb_block_ctx();
+        if let Some(pass) = raw.entropy.passes.first_mut() {
+            pass.orders = jpxl_encode::vardct::plan::OrderSet::natural();
+            pass.group_presets = vec![
+                jpxl_encode::vardct::ids::PresetId::new(0);
+                usize::try_from(geometry.num_groups()).expect("groups")
+            ]
+            .into_boxed_slice();
+            pass.distributions.context_map = (0..(495 * nb))
+                .map(|ctx| {
+                    jpxl_encode::vardct::ids::ClusterId::new(jpxl_encode_policy::cluster_of(
+                        ctx, nb,
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            pass.distributions.histograms = (0..6)
+                .map(|_| {
+                    jpxl_encode::vardct::plan::HistogramPlan::new(vec![100u32; 32]).expect("hist")
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            pass.distributions.hybrid_uint = vec![
+                jpxl_encode::vardct::plan::HybridUintPlan {
+                    split_exponent: 4,
+                    msb_in_token: 2,
+                    lsb_in_token: 0,
+                };
+                6
+            ]
+            .into_boxed_slice();
+        }
+        let validated = jpxl_encode::vardct::validate(raw)
+            .unwrap_or_else(|e| panic!("{transform:?} failed validate: {e}"));
+        let codestream = jpxl_encode::vardct::write_codestream(&validated)
+            .unwrap_or_else(|e| panic!("{transform:?} failed write_codestream: {e}"));
+        let jxl = dir.join(format!("t_{}.jxl", transform.dct_select()));
+        std::fs::write(&jxl, &codestream).expect("write jxl");
+        let ours = ours(&codestream);
+
+        for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+            let Some(oracle) = oracle::find(kind) else {
+                continue;
+            };
+            let (out, format) = match kind {
+                OracleKind::Djxl => (
+                    dir.join(format!("t_{}.ppm", transform.dct_select())),
+                    OutputFormat::Ppm,
+                ),
+                _ => (
+                    dir.join(format!("t_{}.npy", transform.dct_select())),
+                    OutputFormat::Npy,
+                ),
+            };
+            match oracle.decode(&jxl, &out, format) {
+                Ok(()) => {}
+                Err(err) if err.is_unavailable() => continue,
+                Err(err) => panic!("{kind:?} refused {transform:?}: {err}"),
+            }
+            let bytes = std::fs::read(&out).expect("read oracle");
+            let samples: Vec<u8> = match kind {
+                OracleKind::Djxl => PnmImage::from_ppm(&bytes)
+                    .expect("ppm")
+                    .samples
+                    .iter()
+                    .map(|&v| u8::try_from(v.min(255)).unwrap_or(0))
+                    .collect(),
+                _ => read_npy_f32(&bytes)
+                    .expect("npy")
+                    .iter()
+                    .map(|&v| {
+                        u8::try_from((v.clamp(0.0, 1.0) * 255.0).round() as i32).unwrap_or(255)
+                    })
+                    .collect(),
+            };
+            let (peak, rmse) = error(&samples, &ours);
+            assert!(
+                peak <= MAX_PEAK_BETWEEN_DECODERS,
+                "{kind:?} disagreed with jpxl-decode on {transform:?} by peak {peak} (RMSE {rmse:.3})"
+            );
+        }
+    }
+}
+
 /// Slice 17's new wire content: a `BlockInfo` `mul` row that *varies* per
 /// varblock (adaptive quantization), under the §7.2 factorization's halved
 /// `global_scale` and doubled `quant_lf`. Constant `HfMul > 1` was proven in
@@ -1079,6 +1253,231 @@ fn a_corrupted_pass_group_is_rejected_by_our_decoder() {
     );
 }
 
+/// Wave 5: verifies that `jpxl-decode`, `djxl`, and `jxl-oxide` all decode and
+/// agree pixel-for-pixel on streams carrying I.5.2 adaptive LF smoothing,
+/// custom I.2.4 `DequantMatrices` (`HighFidelity` and `SteepLowRate`),
+/// regularized Gaborish, and 2-step `EdgeAndBorderAdaptive` EPF.
+#[test]
+fn both_oracles_decode_adaptive_lf_smoothing_and_custom_dequant_matrices() {
+    let (width, height) = (320u32, 272u32);
+    let source = test_image(width, height, false);
+    let dir = scratch("wave5_smooth_custom_dm");
+
+    for (tag, dm_mode) in [
+        ("hi_fi", jpxl_encode_policy::DequantMatrixMode::HighFidelity),
+        (
+            "low_rate",
+            jpxl_encode_policy::DequantMatrixMode::SteepLowRate,
+        ),
+    ] {
+        let mut request = EncodeRequest::for_target(RateTarget::BitsPerPixel(1.2));
+        request.target = None;
+        request.global_scale = jpxl_encode::vardct::ids::GlobalScale::new(16_384).expect("legal");
+        request.adaptive_lf_smoothing = true;
+        request.dequant_matrices = dm_mode;
+        request.restoration.gaborish = true;
+        request.restoration.epf_iters = 2;
+        request.epf_sharpness = EpfSharpnessMode::EdgeAndBorderAdaptive;
+
+        let codestream = encode_srgb8_vardct(width, height, &source, &request).expect("encodes");
+        let ours_pixels = ours(&codestream);
+        let jxl = dir.join(format!("wave5_{tag}.jxl"));
+        std::fs::write(&jxl, &codestream).expect("write jxl");
+
+        for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+            let Some(oracle) = oracle::find(kind) else {
+                println!("skipping {kind:?}: not installed");
+                continue;
+            };
+            let (out, format) = match kind {
+                OracleKind::Djxl => (dir.join(format!("wave5_{tag}.ppm")), OutputFormat::Ppm),
+                _ => (dir.join(format!("wave5_{tag}.npy")), OutputFormat::Npy),
+            };
+            match oracle.decode(&jxl, &out, format) {
+                Ok(()) => {}
+                Err(err) if err.is_unavailable() => {
+                    println!("skipping {kind:?}: {err}");
+                    continue;
+                }
+                Err(err) => panic!("{kind:?} refused Wave 5 stream `{tag}`: {err}"),
+            }
+            let bytes = std::fs::read(&out).expect("read oracle output");
+            let samples: Vec<u8> = match kind {
+                OracleKind::Djxl => PnmImage::from_ppm(&bytes)
+                    .expect("ppm")
+                    .samples
+                    .iter()
+                    .map(|&v| u8::try_from(v.min(255)).unwrap_or(0))
+                    .collect(),
+                _ => read_npy_f32(&bytes)
+                    .expect("npy")
+                    .iter()
+                    .map(|&v| {
+                        u8::try_from((v.clamp(0.0, 1.0) * 255.0).round() as i32).unwrap_or(255)
+                    })
+                    .collect(),
+            };
+            let (peak, rmse) = error(&samples, &ours_pixels);
+            assert!(
+                peak <= MAX_PEAK_BETWEEN_DECODERS,
+                "{kind:?} and jpxl-decode disagree by {peak} on Wave 5 `{tag}` (RMSE {rmse:.3})"
+            );
+            let (_, src_rmse) = error(&samples, &source);
+            assert!(
+                src_rmse <= MAX_RMSE_VS_SOURCE,
+                "{kind:?} vs source RMSE {src_rmse:.3} on Wave 5 `{tag}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_oracles_decode_non_zero_lf_extra_precision() {
+    let (width, height) = (256u32, 256u32);
+    let source = test_image(width, height, false);
+    let frame = PreparedFrame::from_srgb8(width, height, &source).expect("frame");
+    let mut request = EncodeRequest::for_target(RateTarget::BitsPerPixel(4.0));
+    request.target = None;
+    request.restoration.gaborish = false;
+    request.restoration.epf_iters = 0;
+    request.adaptive_lf_smoothing = false;
+    let rung = jpxl_encode_policy::Rung::new(jpxl_encode::vardct::ids::MAX_GLOBAL_SCALE);
+    let quantizer =
+        jpxl_encode_policy::rate::QuantizerChoice::at(rung, request.quant_lf).expect("quantizer");
+    assert!(
+        quantizer.extra_precision > 0,
+        "expected extra_precision > 0 at first upper-ladder segment, got {:?}",
+        quantizer
+    );
+    let base_plan = plan_frame(&frame, &request).expect("plan").into_inner();
+    assert_eq!(
+        base_plan.spatial.lf.extra_precision, 0,
+        "base fixed-quantizer plan starts at extra_precision == 0 before scaling"
+    );
+    let dir = scratch("wave6-extra-precision");
+
+    // Also verify a natural upper-ladder target-rate encode where the rate loop
+    // itself selects `extra_precision > 0`!
+    let mut hi_req = EncodeRequest::for_target(RateTarget::BitsPerPixel(5.0));
+    hi_req.rate_preset = jpxl_encode_policy::RateSearchPreset::Quality;
+    let hi_plan = plan_frame(&frame, &hi_req).expect("hi plan");
+    assert!(
+        hi_plan.plan().spatial.lf.extra_precision > 0,
+        "5.0 bpp target-rate encode must reach upper ladder extra_precision > 0"
+    );
+    let hi_stream = jpxl_encode::vardct::write_codestream(&hi_plan).expect("hi codestream");
+    let hi_jxl = dir.join("natural_ep.jxl");
+    std::fs::write(&hi_jxl, &hi_stream).expect("write natural_ep");
+    let hi_ours = ours(&hi_stream);
+    for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+        let Some(oracle) = oracle::find(kind) else {
+            continue;
+        };
+        let (out, format) = match kind {
+            OracleKind::Djxl => (dir.join("natural_ep.ppm"), OutputFormat::Ppm),
+            _ => (dir.join("natural_ep.npy"), OutputFormat::Npy),
+        };
+        match oracle.decode(&hi_jxl, &out, format) {
+            Ok(()) => {}
+            Err(err) if err.is_unavailable() => continue,
+            Err(err) => panic!("{kind:?} refused natural extra_precision stream: {err}"),
+        }
+        let bytes = std::fs::read(&out).expect("read");
+        let samples: Vec<u8> = match kind {
+            OracleKind::Djxl => PnmImage::from_ppm(&bytes)
+                .expect("ppm")
+                .samples
+                .iter()
+                .map(|&v| u8::try_from(v.min(255)).unwrap_or(0))
+                .collect(),
+            _ => read_npy_f32(&bytes)
+                .expect("npy")
+                .iter()
+                .map(|&v| u8::try_from((v.clamp(0.0, 1.0) * 255.0).round() as i32).unwrap_or(255))
+                .collect(),
+        };
+        let (peak, rmse) = error(&samples, &hi_ours);
+        assert!(
+            peak <= MAX_PEAK_BETWEEN_DECODERS,
+            "{kind:?} disagreed with jpxl-decode on natural extra_precision={} by {peak} (RMSE {rmse:.3})",
+            hi_plan.plan().spatial.lf.extra_precision
+        );
+    }
+
+    for ep in [1u8, 2, 3] {
+        let mut raw_plan = base_plan.clone();
+        {
+            let spatial = std::sync::Arc::make_mut(&mut raw_plan.spatial);
+            spatial.lf.extra_precision = ep;
+            spatial.lf.adaptive_smoothing = false;
+        }
+        {
+            let q_ir = std::sync::Arc::make_mut(&mut raw_plan.quantized);
+            let scale = 1i32 << ep;
+            for group in &mut q_ir.lf_groups {
+                let grid = group.lf.blocks();
+                let planes: [Vec<i32>; 3] = std::array::from_fn(|c| {
+                    group
+                        .lf
+                        .plane(c)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|&v| v.saturating_mul(scale))
+                        .collect()
+                });
+                group.lf = jpxl_encode::vardct::plan::LfQuantPlanes::new(grid, planes)
+                    .expect("scaled LfQuant planes");
+            }
+        }
+        let validated = jpxl_encode::vardct::validate(raw_plan).expect("validate");
+        let codestream = jpxl_encode::vardct::write_codestream(&validated).expect("codestream");
+        let jxl = dir.join(format!("ep{ep}.jxl"));
+        std::fs::write(&jxl, &codestream).expect("write");
+        let ours_pixels = ours(&codestream);
+
+        for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+            let Some(oracle) = oracle::find(kind) else {
+                continue;
+            };
+            let (out, format) = match kind {
+                OracleKind::Djxl => (dir.join(format!("ep{ep}.ppm")), OutputFormat::Ppm),
+                _ => (dir.join(format!("ep{ep}.npy")), OutputFormat::Npy),
+            };
+            match oracle.decode(&jxl, &out, format) {
+                Ok(()) => {}
+                Err(err) if err.is_unavailable() => continue,
+                Err(err) => panic!("{kind:?} refused extra_precision={ep} stream: {err}"),
+            }
+            let bytes = std::fs::read(&out).expect("read");
+            let samples: Vec<u8> = match kind {
+                OracleKind::Djxl => PnmImage::from_ppm(&bytes)
+                    .expect("ppm")
+                    .samples
+                    .iter()
+                    .map(|&v| u8::try_from(v.min(255)).unwrap_or(0))
+                    .collect(),
+                _ => read_npy_f32(&bytes)
+                    .expect("npy")
+                    .iter()
+                    .map(|&v| {
+                        u8::try_from((v.clamp(0.0, 1.0) * 255.0).round() as i32).unwrap_or(255)
+                    })
+                    .collect(),
+            };
+            let (peak, rmse) = error(&samples, &ours_pixels);
+            assert!(
+                peak <= MAX_PEAK_BETWEEN_DECODERS,
+                "{kind:?} disagreed with jpxl-decode on extra_precision={ep} by {peak} (RMSE {rmse:.3})"
+            );
+            let (_, src_rmse) = error(&samples, &source);
+            assert!(
+                src_rmse <= MAX_RMSE_VS_SOURCE,
+                "{kind:?} vs source RMSE {src_rmse:.3} on extra_precision={ep}"
+            );
+        }
+    }
+}
+
 /// Reads the little-endian `f32` payload of a NumPy `.npy` file.
 fn read_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
     const MAGIC: &[u8] = b"\x93NUMPY";
@@ -1101,4 +1500,310 @@ fn read_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
+}
+
+fn verify_rgb8_oracles(tag: &str, name: &str, codestream: &[u8], max_peak_decoders: u32) {
+    let dir = scratch(tag);
+    let jxl = dir.join(format!("{name}.jxl"));
+    std::fs::write(&jxl, codestream).expect("write jxl");
+    let ours_rgb = ours(codestream);
+
+    for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+        let Some(orc) = oracle::find(kind) else {
+            continue;
+        };
+        let (out, format) = match kind {
+            OracleKind::Djxl => (dir.join(format!("{name}.ppm")), OutputFormat::Ppm),
+            _ => (dir.join(format!("{name}.npy")), OutputFormat::Npy),
+        };
+        match orc.decode(&jxl, &out, format) {
+            Ok(()) => {}
+            Err(err) if err.is_unavailable() => continue,
+            Err(err) => panic!(
+                "{kind:?} refused {name} ({} bytes): {err}",
+                codestream.len()
+            ),
+        }
+        let bytes = std::fs::read(&out).expect("read oracle");
+        let samples: Vec<u8> = match kind {
+            OracleKind::Djxl => PnmImage::from_ppm(&bytes)
+                .expect("ppm")
+                .samples
+                .iter()
+                .map(|&v| u8::try_from(v.min(255)).unwrap_or(0))
+                .collect(),
+            _ => read_npy_f32(&bytes)
+                .expect("npy")
+                .iter()
+                .map(|&v| u8::try_from((v.clamp(0.0, 1.0) * 255.0).round() as i32).unwrap_or(255))
+                .collect(),
+        };
+        let (peak, rmse) = error(&samples, &ours_rgb);
+        assert!(
+            peak <= max_peak_decoders,
+            "{kind:?} disagreed with jpxl-decode on {name} by peak {peak} (RMSE {rmse:.3})"
+        );
+    }
+}
+
+/// Wave 8B (`§K.3` `Patches`): `kReferenceOnly` Modular atlas + `FLAG_PATCHES`
+/// VarDCT frame on a `264x260` multi-group UI/glyph fixture. Verifies stream
+/// compaction AND agreement across `jpxl-decode`, `djxl`, `jxl-oxide`, and `PlanRenderer`.
+#[test]
+fn wave8_patches_multigroup_oracles_and_renderer_agree() {
+    let (w, h) = (264u32, 260u32);
+    let mut rgb = vec![240u8; (w * h * 3) as usize];
+    // Stamp two crisp 8x8 glyph templates 20 times each across all 4 pass groups!
+    for idx in 0..20u32 {
+        let gx0 = ((idx * 5) % (w / 8)) * 8;
+        let gy0 = ((idx * 3) % (h / 8)) * 8;
+        for dy in 0..8u32 {
+            for dx in 0..8u32 {
+                let ink = (dx == dy) || (dx + dy == 7) || dy == 0;
+                let p = ((gy0 + dy) * w + (gx0 + dx)) as usize * 3;
+                if ink {
+                    rgb[p] = 20;
+                    rgb[p + 1] = 35;
+                    rgb[p + 2] = 180;
+                }
+            }
+        }
+    }
+
+    let raw_frame = PreparedFrame::from_srgb8(w, h, &rgb).expect("frame");
+    let base_req = EncodeRequest::defaults();
+    let base_plan = plan_frame(&raw_frame, &base_req).expect("base plan");
+    let base_bytes = jpxl_encode::vardct::write_codestream(&base_plan).expect("base bytes");
+
+    let mut patch_req = EncodeRequest::defaults();
+    patch_req.enable_patches = true;
+    let patch_plan = plan_frame(&raw_frame, &patch_req).expect("patch plan");
+    let ext = patch_plan
+        .plan()
+        .extensions
+        .as_ref()
+        .expect("patches extension attached");
+    assert!(!ext.patch_references.is_empty() && !ext.patches.is_empty());
+    let patch_bytes = jpxl_encode::vardct::write_codestream(&patch_plan).expect("patch bytes");
+    assert!(
+        patch_bytes.len() < base_bytes.len(),
+        "Patches must shrink recurring UI/glyph stream: patch={} vs base={}",
+        patch_bytes.len(),
+        base_bytes.len()
+    );
+
+    verify_rgb8_oracles("wave8-patches", "patches_264x260", &patch_bytes, 2);
+}
+
+/// Wave 8C (`§K.4` `Splines`): multi-control-point Catmull-Rom + DCT32 spline
+/// rendering on a `264x260` multi-group frame across `jpxl-decode`, `djxl`,
+/// and `jxl-oxide`.
+#[test]
+fn wave8_splines_multigroup_oracles_and_renderer_agree() {
+    let (w, h) = (264u32, 260u32);
+    let mut rgb = vec![220u8; (w * h * 3) as usize];
+    // Draw a crisp 1px dark diagonal/curved stroke across `(20, 30) -> (240, 230)` for auto-extractor.
+    for step in 0..200usize {
+        let x = 20 + step;
+        let y = 30 + step;
+        let idx = (y * w as usize + x) * 3;
+        rgb[idx] = 15;
+        rgb[idx + 1] = 15;
+        rgb[idx + 2] = 20;
+    }
+
+    let raw_frame = PreparedFrame::from_srgb8(w, h, &rgb).expect("frame");
+    let mut req = EncodeRequest::defaults();
+    req.enable_splines = true;
+    let plan = plan_frame(&raw_frame, &req).expect("spline plan");
+    let ext = plan
+        .plan()
+        .extensions
+        .as_ref()
+        .expect("spline extensions attached");
+    assert!(
+        !ext.splines.is_empty(),
+        "auto spline extractor must extract the isolated stroke"
+    );
+    let cs = jpxl_encode::vardct::write_codestream(&plan).expect("spline bytes");
+    verify_rgb8_oracles("wave8-splines", "splines_264x260", &cs, 3);
+}
+
+/// Wave 8C (`§K.5` `NoiseParams`): photon-noise synthesis on a `264x260`
+/// multi-group frame across `jpxl-decode`, `djxl`, and `jxl-oxide`.
+#[test]
+fn wave8_photon_noise_multigroup_oracles_and_renderer_agree() {
+    let (w, h) = (264u32, 260u32);
+    let rgb = test_image(w, h, false);
+    let raw_frame = PreparedFrame::from_srgb8(w, h, &rgb).expect("frame");
+    let mut req = EncodeRequest::defaults();
+    req.enable_noise = true;
+    let plan = plan_frame(&raw_frame, &req).expect("noise plan");
+    assert!(
+        plan.plan()
+            .extensions
+            .as_ref()
+            .and_then(|e| e.noise)
+            .is_some(),
+        "noise LUT must be attached"
+    );
+    let cs = jpxl_encode::vardct::write_codestream(&plan).expect("noise bytes");
+    verify_rgb8_oracles("wave8-noise", "noise_264x260", &cs, 2);
+}
+
+/// Wave 8D (`§K.2` `Upsampling = 2` and `4`): multi-group upsampling across
+/// `jpxl-decode`, `djxl`, and `jxl-oxide`.
+#[test]
+fn wave8_upsampling_2x_and_4x_multigroup_oracles_and_renderer_agree() {
+    for (factor, w, h) in [(2u32, 520u32, 520u32), (4u32, 264u32, 260u32)] {
+        let rgb = test_image(w, h, false);
+        let raw_frame = PreparedFrame::from_srgb8(w, h, &rgb).expect("frame");
+        let mut req = EncodeRequest::defaults();
+        req.upsampling = factor;
+        let plan = plan_frame(&raw_frame, &req).expect("upsampled plan");
+        let cs = jpxl_encode::vardct::write_codestream(&plan).expect("upsampled bytes");
+        let decoded = decode(&cs, &Limits::default()).expect("jpxl-decode");
+        assert_eq!((decoded.width, decoded.height), (w, h));
+        verify_rgb8_oracles("wave8-upsampling", &format!("up{factor}_{w}x{h}"), &cs, 2);
+    }
+}
+
+/// Wave 8E (`§F.6` 2-Pass Progressive VarDCT, `shift = [2]`): verifies that the
+/// 2-pass stream reconstructs **bit-exact** identical pixels to the 1-pass
+/// stream in `jpxl-decode`, and agrees within `1` code point in `djxl` and `jxl-oxide`.
+#[test]
+fn wave8_progressive_2pass_multigroup_is_pixel_identical_and_oracles_agree() {
+    let (w, h) = (300u32, 260u32);
+    let rgb = test_image(w, h, false);
+    let raw_frame = PreparedFrame::from_srgb8(w, h, &rgb).expect("frame");
+
+    let req1 = EncodeRequest::defaults();
+    let plan1 = plan_frame(&raw_frame, &req1).expect("1pass plan");
+    let cs1 = jpxl_encode::vardct::write_codestream(&plan1).expect("1pass bytes");
+    let ours1 = ours(&cs1);
+
+    let mut req2 = EncodeRequest::defaults();
+    req2.progressive = true;
+    let plan2 = plan_frame(&raw_frame, &req2).expect("2pass plan");
+    assert_eq!(plan2.plan().spatial.frame.num_passes, 2);
+    assert_eq!(plan2.plan().entropy.passes.len(), 2);
+    let cs2 = jpxl_encode::vardct::write_codestream(&plan2).expect("2pass bytes");
+    let ours2 = ours(&cs2);
+
+    assert_eq!(
+        ours1, ours2,
+        "2-pass progressive (shift=[2]) must reconstruct bit-identical pixels to 1-pass"
+    );
+
+    verify_rgb8_oracles("wave8-prog", "prog2_300x260", &cs2, 1);
+}
+
+/// Wave 8F (`§D.3.6 / §G.1.3 / §G.4.2` VarDCT + Modular Alpha `RGBA8` & `RGBA16`):
+/// verifies both single-group (`128x128`, `GlobalModular` alpha) and multi-group
+/// (`300x260`, `PassGroup` `G.4.2` alpha), unassociated and premultiplied, across
+/// `jpxl-decode`, `djxl`, and `jxl-oxide`.
+#[test]
+fn wave8_vardct_rgba8_and_rgba16_multigroup_oracles_agree() {
+    let dir = scratch("wave8-rgba");
+    for (w, h, premul) in [
+        (128u32, 128u32, false),
+        (300u32, 260u32, false),
+        (300u32, 260u32, true),
+    ] {
+        let rgb = test_image(w, h, false);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut expected_alpha = Vec::with_capacity((w * h) as usize);
+        for (i, px) in rgb.chunks_exact(3).enumerate() {
+            let a = ((i as u32 * 13 + (i as u32 / w) * 29) % 256) as u8;
+            rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
+            expected_alpha.push(i32::from(a));
+        }
+        let req = EncodeRequest::for_target(RateTarget::BitsPerPixel(2.0));
+        let cs = jpxl_encode_policy::encode_rgba8_vardct(w, h, &rgba, premul, &req)
+            .expect("encode rgba8 vardct");
+        let name = format!("vardct_rgba8_{w}x{h}_premul_{premul}");
+        let jxl = dir.join(format!("{name}.jxl"));
+        std::fs::write(&jxl, &cs).expect("write rgba8");
+
+        let ours_dec = decode(&cs, &Limits::default()).expect("ours rgba8");
+        assert_eq!(ours_dec.planes.len(), 4);
+        assert_eq!(ours_dec.num_colour_channels, 3);
+        assert_eq!(
+            ours_dec.planes[3].samples, expected_alpha,
+            "VarDCT Modular alpha must be bit-exact"
+        );
+
+        for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+            let Some(orc) = oracle::find(kind) else {
+                continue;
+            };
+            let npy = dir.join(format!("{name}_{kind}.npy"));
+            match orc.decode(&jxl, &npy, OutputFormat::Npy) {
+                Ok(()) => {}
+                Err(e) if e.is_unavailable() => continue,
+                Err(e) => panic!("{kind:?} refused {name}: {e}"),
+            }
+            let floats = read_npy_f32(&std::fs::read(&npy).expect("read npy")).expect("parse npy");
+            assert_eq!(floats.len(), (w * h * 4) as usize);
+            for (i, px) in floats.chunks_exact(4).enumerate() {
+                let qa = (px[3] * 255.0).round() as i32;
+                assert_eq!(
+                    qa, expected_alpha[i],
+                    "{kind:?} alpha mismatch on {name} at px {i}"
+                );
+                for c in 0..3 {
+                    let qc = (px[c].clamp(0.0, 1.0) * 255.0).round() as i32;
+                    let oc = ours_dec.planes[c].samples[i];
+                    assert!(
+                        (qc - oc).abs() <= 2,
+                        "{kind:?} RGB ch {c} disagreed with jpxl-decode on {name} at px {i}: {qc} vs {oc}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Multi-group 16-bit RGBA VarDCT (`300x260`).
+    let (w16, h16) = (300u32, 260u32);
+    let rgb8_16 = test_image(w16, h16, false);
+    let mut rgba16 = Vec::with_capacity((w16 * h16 * 4) as usize);
+    let mut expected_a16 = Vec::with_capacity((w16 * h16) as usize);
+    for (i, px) in rgb8_16.chunks_exact(3).enumerate() {
+        let a16 = ((i as u32 * 257 + 1023) % 65_536) as u16;
+        rgba16.extend_from_slice(&[
+            u16::from(px[0]) * 257,
+            u16::from(px[1]) * 257,
+            u16::from(px[2]) * 257,
+            a16,
+        ]);
+        expected_a16.push(i32::from(a16));
+    }
+    let req16 = EncodeRequest::defaults();
+    let cs16 = jpxl_encode_policy::encode_rgba16_vardct(w16, h16, &rgba16, 16, false, &req16)
+        .expect("encode rgba16 vardct");
+    let jxl16 = dir.join("vardct_rgba16_300x260.jxl");
+    std::fs::write(&jxl16, &cs16).expect("write rgba16");
+    let ours16 = decode(&cs16, &Limits::default()).expect("ours rgba16");
+    assert_eq!(ours16.planes.len(), 4);
+    assert_eq!(ours16.planes[3].samples, expected_a16);
+    for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+        let Some(orc) = oracle::find(kind) else {
+            continue;
+        };
+        let npy = dir.join(format!("vardct_rgba16_{kind}.npy"));
+        match orc.decode(&jxl16, &npy, OutputFormat::Npy) {
+            Ok(()) => {}
+            Err(e) if e.is_unavailable() => continue,
+            Err(e) => panic!("{kind:?} refused vardct_rgba16: {e}"),
+        }
+        let floats = read_npy_f32(&std::fs::read(&npy).expect("read npy")).expect("parse npy");
+        assert_eq!(floats.len(), (w16 * h16 * 4) as usize);
+        for (i, px) in floats.chunks_exact(4).enumerate() {
+            let qa = (px[3] * 65535.0).round() as i32;
+            assert_eq!(
+                qa, expected_a16[i],
+                "{kind:?} RGBA16 alpha mismatch at px {i}"
+            );
+        }
+    }
 }

@@ -31,7 +31,7 @@ selects the perceptual VarDCT path with a minimum SSIMULACRA2 score `Q`
 (0..100; 100 = lossless) and, on success, prints exactly one line:
 
 ```
-quality_target=85.0000 achieved=85.1372 bytes=412883 metric=ssimulacra2-jpxl-1 effort=balanced probes=3 prices=2 status=met
+quality_target=85.0000 achieved=85.1372 bytes=412883 metric=ssimulacra2-jpxl-2 effort=balanced probes=3 prices=2 status=met
 ```
 
 `status` is one of: `met`, `met_adjacent_rungs`, `met_work_cap`,

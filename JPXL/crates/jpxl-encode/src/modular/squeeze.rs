@@ -186,6 +186,123 @@ fn apply_one_step(channels: &mut Vec<CodedChannel>, step: SqueezeParams) -> Resu
     Ok(())
 }
 
+/// Builds a multi-context MA tree tailored to H.6.2 Squeeze channels:
+///
+/// * Low-pass base channels (`stream_index <= 17` and `local_channel < num_base`)
+///   predict smoothly with `low_pass_pred` (typically [`super::Predictor::Gradient`]).
+/// * High-frequency wavelet detail bands (`PassGroup` streams or later channels
+///   in single-section `GlobalModular`) are already `tendency`-compensated
+///   differences centered at zero, so they split on neighbour magnitudes
+///   (`|W|`, `|N|`) with [`super::Predictor::Zero`]!
+#[must_use]
+pub fn default_squeeze_tree(
+    num_base_channels: usize,
+    low_pass_pred: super::Predictor,
+) -> super::MaTree {
+    use super::{MaNode, MaTree, Predictor};
+    let hf_branch = || -> Box<MaNode> {
+        Box::new(MaNode::Decision {
+            property: 5, // |W|
+            value: 4,
+            left: Box::new(MaNode::Decision {
+                property: 4, // |N|
+                value: 8,
+                left: Box::new(MaNode::Leaf {
+                    predictor: Predictor::Zero,
+                    offset: 0,
+                    multiplier: 1,
+                    ctx_id: 0,
+                }),
+                right: Box::new(MaNode::Leaf {
+                    predictor: Predictor::Zero,
+                    offset: 0,
+                    multiplier: 1,
+                    ctx_id: 0,
+                }),
+            }),
+            right: Box::new(MaNode::Leaf {
+                predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: 1,
+                ctx_id: 0,
+            }),
+        })
+    };
+    let last_base = i32::try_from(num_base_channels.saturating_sub(1)).unwrap_or(0);
+    let root = MaNode::Decision {
+        property: 1, // stream_index: > 17 means PassGroup HF detail stream
+        value: 17,
+        left: hf_branch(),
+        right: Box::new(MaNode::Decision {
+            property: 0, // local channel index in GlobalModular / ModularLfGroup
+            value: last_base,
+            left: hf_branch(),
+            right: Box::new(MaNode::Leaf {
+                predictor: low_pass_pred,
+                offset: 0,
+                multiplier: 1,
+                ctx_id: 0,
+            }),
+        }),
+    };
+    MaTree::from_root(root)
+}
+
+/// Builds a multi-context MA tree for lossy Squeeze (`hf_multiplier >= 1`):
+/// * DC low-pass channels (`stream_index <= 17`, `channel < num_base_channels`)
+///   keep `multiplier = 1` with `low_pass_pred`;
+/// * Coarse `LfGlobal`/`LfGroup` octave bands (`stream_index <= 17`,
+///   `channel >= num_base_channels`, spatial support `>= 8x8`) scale step size
+///   down to `(hf_multiplier / 2).max(1)` in proportion to Haar synthesis gain;
+/// * Fine `PassGroup` detail bands (`stream_index > 17`, `98%+` of samples)
+///   quantize with `multiplier = hf_multiplier` under closed-loop DPCM.
+#[must_use]
+pub fn default_lossy_squeeze_tree(
+    num_base_channels: usize,
+    low_pass_pred: super::Predictor,
+    hf_multiplier: u32,
+) -> super::MaTree {
+    use super::{MaNode, MaTree, Predictor};
+    let m_fine = hf_multiplier.max(1);
+    let m_coarse = (m_fine / 2).max(1);
+    let hf_branch = |m: u32| -> Box<MaNode> {
+        Box::new(MaNode::Decision {
+            property: 5, // |W|
+            value: 4,
+            left: Box::new(MaNode::Leaf {
+                predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: m,
+                ctx_id: 0,
+            }),
+            right: Box::new(MaNode::Leaf {
+                predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: m,
+                ctx_id: 0,
+            }),
+        })
+    };
+    let last_base = i32::try_from(num_base_channels.saturating_sub(1)).unwrap_or(0);
+    let root = MaNode::Decision {
+        property: 1, // stream_index > 17 => PassGroup fine HF detail stream
+        value: 17,
+        left: hf_branch(m_fine),
+        right: Box::new(MaNode::Decision {
+            property: 0,
+            value: last_base,
+            left: hf_branch(m_coarse),
+            right: Box::new(MaNode::Leaf {
+                predictor: low_pass_pred,
+                offset: 0,
+                multiplier: 1,
+                ctx_id: 0,
+            }),
+        }),
+    };
+    MaTree::from_root(root)
+}
+
 /// Builds frame-sized channels, applies default squeeze, returns post-transform list.
 ///
 /// # Errors

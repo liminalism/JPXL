@@ -659,6 +659,45 @@ record jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/1 : evidenc
         """
 }
 
+record jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 : evidence {
+    title "Wave 8 multi-group Patches, Splines, Noise, Upsampling, 2-pass Progressive, Near-Lossless, DeltaPalette, Lossy Squeeze, and RGBA8/16 pass all three decoders"
+    state verified
+    result pass
+    method command
+    observed_at git:6dce0a327d1f7eee050f68bd2388e355b056a8b6
+    command "cd JPXL && cargo test --profile fast-debug -p jpxl-encode-policy --test vardct_oracle wave8_ && cargo test --profile fast-debug -p jpxl-encode --test oracle wave8_ && cargo test --profile fast-debug -p jpxl facade_rgba_and_wave8_builder_modes_roundtrip"
+    summary """
+        All six Wave 8 VarDCT multi-group oracle tests (kReferenceOnly Modular atlas + FLAG_PATCHES, thin-stroke FLAG_SPLINES, XorShift128Plus FLAG_NOISE, 2x/4x K.2 upsampling, bit-identical 2-pass progressive AC, GlobalModular + PassGroup RGBA8/RGBA16), all four Wave 8 Modular multi-group oracle subtests (near-lossless max_error 1 and 3, nb_deltas=0 negative-index DeltaPalette, Haar-scaled Lossy Squeeze, straight/premultiplied RGBA8 and RGBA16), and high-level jpxl::Encoder builder + PlanRenderEvaluator parity tests passed across jpxl-decode, djxl v0.13.0, and jxl-oxide 0.12.6.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.encoder-remediation-waves1-7-oracles-2026-11-28/1 : evidence {
+    title "Waves 1-7 mathematical, perceptual, RDO, controller, entropy, and Modular suites pass jpxl-decode, djxl, and jxl-oxide"
+    state verified
+    result pass
+    method command
+    observed_at git:6dce0a327d1f7eee050f68bd2388e355b056a8b6
+    command "cd JPXL && cargo test --profile fast-debug -p jpxl-perceptual --test parity && cargo test --profile fast-debug -p jpxl-plan-render --test parity && cargo test --profile fast-debug -p jpxl-encode --test oracle wave7_"
+    summary """
+        Verified Table I.3 LF smoothing parity across decoder and plan-render, repaired SSIMULACRA2 non-negative weight monotonicity and Hybrid ringing sensitivity, full 27-transform VarDCT RDO, adaptive Illinois rate/quality controllers, optimal LZ77 DP + 255-cluster ANS, and all 14 Modular predictors + 42 RCTs + custom WPHeader + extended sorted palettes against jpxl-decode, djxl v0.13.0, and jxl-oxide 0.12.6.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.encoder-remediation-workspace-gates-2026-11-28/1 : evidence {
+    title "Full workspace build, release test suite with external oracles, clippy -D warnings, and rustfmt gates pass across all twelve crates"
+    state verified
+    result pass
+    method command
+    observed_at git:6dce0a327d1f7eee050f68bd2388e355b056a8b6
+    command "cd JPXL && cargo build --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check && cargo test --workspace --release"
+    summary """
+        All four mandatory AGENTS.md section 5 workspace gates passed with zero errors and zero warnings across all workspace crates and integration targets with JPXL_ORACLE_BIN pointing to djxl v0.13.0 and jxl-oxide 0.12.6.
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.epf-bounds-check-removal-negative-2026-08-31/1 : evidence {
     title "Removing EPF's per-access bounds checks does not pay — the 35% scalar int/control share is not bounds checking"
     state verified

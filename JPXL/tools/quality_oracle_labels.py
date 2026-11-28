@@ -49,7 +49,7 @@ import time
 TOOL_VERSION = "1.0.0"
 RAW_SCHEMA = "jpxl.quality-oracle-raw/1"
 LABELS_SCHEMA = "jpxl.quality-oracle-labels/1"
-DEFAULT_TARGETS = [30.0, 50.0, 70.0, 80.0, 85.0, 90.0, 95.0]
+DEFAULT_TARGETS = [30.0, 50.0, 70.0, 80.0, 85.0, 90.0, 95.0, 97.0, 98.5]
 LOSS_EPSILON = 1e-3
 # A sentinel far above any representable effective scale; the encoder clamps
 # it to the ladder's top rung and reports the real value back.

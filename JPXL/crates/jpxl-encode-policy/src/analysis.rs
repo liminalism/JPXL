@@ -51,6 +51,19 @@ pub struct AtomFeatures {
     pub mean_xyb: [f32; 3],
     /// Sample variance per channel, in XYB order.
     pub variance_xyb: [f32; 3],
+    /// Sample variance of opponent `B - Y` (pure blue-yellow chroma; `0.0` on
+    /// neutral grey, unlike raw S-cone `B` where `B == Y` on grey).
+    pub variance_b_minus_y: f32,
+    /// Median absolute 4-neighbour Laplacian on the Y plane (stochastic
+    /// texture / noise level; near zero on affine ramps and clean flat zones).
+    pub noise_mad_y: f32,
+    /// Variance asymmetry `[0, 1]` between the two halves split along the
+    /// dominant Y gradient orientation (high on flat-bordered step edges).
+    pub flat_side_asymmetry_y: f32,
+    /// Dominant-orientation coherence `[0, 1]` of Y first differences.
+    pub orientation_coherence_y: f32,
+    /// Peak-to-peak Y sample range `max - min` inside the atom.
+    pub dynamic_range_y: f32,
 }
 
 /// Rich per-atom measurements for offline edge/flatness risk experiments.
@@ -145,6 +158,132 @@ impl AnalysisAtlas {
                         *m = mean as f32;
                         *v = variance as f32;
                     }
+                }
+                if count > 0.0 {
+                    let w_atom = (x1 - x0) as usize;
+                    let h_atom = (y1 - y0) as usize;
+                    let mut y_patch = [0.0f64; 64];
+                    let mut by_sum = 0.0f64;
+                    let mut by_sq = 0.0f64;
+                    let mut y_min = f64::INFINITY;
+                    let mut y_max = f64::NEG_INFINITY;
+                    for dy in 0..h_atom {
+                        for dx in 0..w_atom {
+                            let x = x0 + dx as u32;
+                            let y = y0 + dy as u32;
+                            let yv = f64::from(frame.xyb().y.at(x, y, stride).unwrap_or(0.0));
+                            let bv = f64::from(frame.xyb().b.at(x, y, stride).unwrap_or(0.0));
+                            if let Some(slot) = y_patch.get_mut(dy * 8 + dx) {
+                                *slot = yv;
+                            }
+                            y_min = y_min.min(yv);
+                            y_max = y_max.max(yv);
+                            let diff = bv - yv;
+                            by_sum += diff;
+                            by_sq += diff * diff;
+                        }
+                    }
+                    let by_mean = by_sum / count;
+                    features.variance_b_minus_y =
+                        (by_sq / count - by_mean * by_mean).max(0.0) as f32;
+                    features.dynamic_range_y = if y_min.is_finite() && y_max.is_finite() {
+                        (y_max - y_min).max(0.0) as f32
+                    } else {
+                        0.0
+                    };
+
+                    // Stack-only Y gradient coherence, Laplacian MAD, and half-split asymmetry.
+                    let mut gx_sq = 0.0f64;
+                    let mut gy_sq = 0.0f64;
+                    let mut cross = 0.0f64;
+                    let mut gx_cnt = 0u32;
+                    let mut gy_cnt = 0u32;
+                    let mut cross_cnt = 0u32;
+                    for dy in 0..h_atom {
+                        for dx in 0..w_atom {
+                            let v0 = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
+                            if dx + 1 < w_atom {
+                                let gx = y_patch.get(dy * 8 + dx + 1).copied().unwrap_or(0.0) - v0;
+                                gx_sq += gx * gx;
+                                gx_cnt += 1;
+                                if dy + 1 < h_atom {
+                                    let gy =
+                                        y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0) - v0;
+                                    cross += gx * gy;
+                                    cross_cnt += 1;
+                                }
+                            }
+                            if dy + 1 < h_atom {
+                                let gy =
+                                    y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0) - v0;
+                                gy_sq += gy * gy;
+                                gy_cnt += 1;
+                            }
+                        }
+                    }
+                    let gx_m = divide(gx_sq, gx_cnt);
+                    let gy_m = divide(gy_sq, gy_cnt);
+                    let cr_m = divide(cross, cross_cnt);
+                    features.orientation_coherence_y = (((gx_m - gy_m).powi(2) + 4.0 * cr_m * cr_m)
+                        .sqrt()
+                        / (gx_m + gy_m + 1e-20))
+                        .clamp(0.0, 1.0)
+                        as f32;
+
+                    if w_atom > 2 && h_atom > 2 {
+                        let mut lap_abs = [0.0f64; 36];
+                        let mut lap_len = 0usize;
+                        for dy in 1..h_atom - 1 {
+                            for dx in 1..w_atom - 1 {
+                                let c = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
+                                let l = y_patch.get(dy * 8 + dx - 1).copied().unwrap_or(0.0)
+                                    + y_patch.get(dy * 8 + dx + 1).copied().unwrap_or(0.0)
+                                    + y_patch.get((dy - 1) * 8 + dx).copied().unwrap_or(0.0)
+                                    + y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0)
+                                    - 4.0 * c;
+                                if let Some(slot) = lap_abs.get_mut(lap_len) {
+                                    *slot = l.abs();
+                                    lap_len += 1;
+                                }
+                            }
+                        }
+                        if let Some(slice) = lap_abs.get_mut(..lap_len) {
+                            features.noise_mad_y = median(slice) as f32;
+                        }
+                    }
+
+                    let split_x = gx_m >= gy_m;
+                    let mid = if split_x { w_atom / 2 } else { h_atom / 2 };
+                    let (mut h0_sum, mut h0_sq, mut h0_cnt) = (0.0f64, 0.0f64, 0u32);
+                    let (mut h1_sum, mut h1_sq, mut h1_cnt) = (0.0f64, 0.0f64, 0u32);
+                    for dy in 0..h_atom {
+                        for dx in 0..w_atom {
+                            let v0 = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
+                            if (split_x && dx >= mid) || (!split_x && dy >= mid) {
+                                h1_sum += v0;
+                                h1_sq += v0 * v0;
+                                h1_cnt += 1;
+                            } else {
+                                h0_sum += v0;
+                                h0_sq += v0 * v0;
+                                h0_cnt += 1;
+                            }
+                        }
+                    }
+                    let var0 = if h0_cnt > 0 {
+                        let m = h0_sum / f64::from(h0_cnt);
+                        (h0_sq / f64::from(h0_cnt) - m * m).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let var1 = if h1_cnt > 0 {
+                        let m = h1_sum / f64::from(h1_cnt);
+                        (h1_sq / f64::from(h1_cnt) - m * m).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    features.flat_side_asymmetry_y =
+                        ((var0 - var1).abs() / (var0 + var1 + 1e-20)) as f32;
                 }
                 atoms.push(features);
             }
@@ -555,7 +694,7 @@ mod tests {
             }
         );
         assert_eq!(atlas.atoms().len(), 4);
-        assert!(atlas.byte_size() <= atlas.atoms().len() * 128);
+        assert!(atlas.byte_size() <= atlas.atoms().len() * 160);
         for atom in atlas.atoms() {
             let values = atom
                 .gradient_energy_xyb

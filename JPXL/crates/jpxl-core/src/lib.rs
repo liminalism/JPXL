@@ -33,11 +33,16 @@ pub mod dequant;
 pub mod error;
 pub mod forward;
 pub mod geometry;
+pub mod lf_smoothing;
 pub mod limits;
 pub mod modular_weighted;
+pub mod noise;
+pub mod patches;
 pub mod reconstruct;
 pub mod restoration;
 pub mod simd;
+pub mod splines;
+pub mod upsampling;
 pub mod varblock;
 
 pub use error::{JpxlError, Result};

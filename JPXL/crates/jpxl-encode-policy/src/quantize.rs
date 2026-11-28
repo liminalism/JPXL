@@ -479,12 +479,22 @@ impl HfQuantizer {
         if num_blocks >= size {
             return 0;
         }
-        // The pass only removes nonzeros from the end. Keep the current last
-        // position and scan backwards for its predecessor instead of building
-        // a per-varblock Vec of every nonzero position. Each order position is
-        // inspected at most once across the whole pass.
+        // Exact O(N) suffix cumulative-net-gain argmax: a modest trailing
+        // nonzero with 0 exposed zeros can hide a second-to-last nonzero that
+        // exposes a long zero run (or collapses the whole block to `non_zeros = 0`).
+        // Scanning all nonzeros from the end and taking the maximum positive
+        // cumulative `(bits_saved - distortion_cost)` suffix captures multi-token
+        // run savings without ever creating interior zeros.
+        const ALL_ZERO_BONUS_BITS: f32 = 3.5;
+
         let mut last = previous_nonzero_position(quant, order, num_blocks, size);
-        let mut dropped = 0usize;
+        let mut stack_cells = [0usize; DCT8X8_CELLS];
+        let mut heap_cells: Vec<usize> = Vec::new();
+        let mut seen = 0usize;
+        let mut cum_net = 0.0f32;
+        let mut best_net = 0.0f32;
+        let mut best_drop = 0usize;
+
         while let Some(last_position) = last {
             let Some(&cell_u32) = order.get(last_position) else {
                 break;
@@ -499,10 +509,6 @@ impl HfQuantizer {
                 break;
             };
 
-            // Rate saved: this coefficient's own token, plus every interior
-            // zero it currently keeps inside the walk. With no nonzero before
-            // it, the walk collapses to nothing and every HF position from
-            // `num_blocks` is freed.
             let previous = previous_nonzero_position(quant, order, num_blocks, last_position);
             let exposed_zeros = match previous {
                 Some(p) => last_position.saturating_sub(p).saturating_sub(1),
@@ -510,7 +516,7 @@ impl HfQuantizer {
             };
             #[allow(
                 clippy::cast_precision_loss,
-                reason = "a block has at most 1024 positions; exact in f32"
+                reason = "a block has at most 4096 positions; exact in f32"
             )]
             let zeros = exposed_zeros as f32;
             let own_bits = {
@@ -521,27 +527,47 @@ impl HfQuantizer {
                 let b = (33 - q.unsigned_abs().leading_zeros()) as f32;
                 b
             };
-            let bits_saved = own_bits + zeros * zero_token_bits;
+            let collapse_bonus = if previous.is_none() {
+                ALL_ZERO_BONUS_BITS * zero_token_bits
+            } else {
+                0.0
+            };
+            let bits_saved = own_bits + zeros * zero_token_bits + collapse_bonus;
 
-            // Distortion added: the error goes from (recon - target)^2 to
-            // target^2, because a dropped coefficient reconstructs as zero.
             let target = target_at(cell);
             let recon = self.reconstruct(q, channel, cell);
             let kept = recon - target;
             let added = target.mul_add(target, -(kept * kept));
             let cost = weight * added;
 
-            if bits_saved <= cost {
-                break;
+            if let Some(slot) = stack_cells.get_mut(seen) {
+                *slot = cell;
+            } else {
+                heap_cells.push(cell);
             }
+            seen += 1;
+            cum_net += bits_saved - cost;
+            if cum_net > best_net {
+                best_net = cum_net;
+                best_drop = seen;
+            }
+            last = previous;
+        }
+
+        for idx in 0..best_drop {
+            let cell = if let Some(&c) = stack_cells.get(idx) {
+                c
+            } else if let Some(&c) = heap_cells.get(idx - DCT8X8_CELLS) {
+                c
+            } else {
+                continue;
+            };
             if let Some(slot) = quant.get_mut(cell) {
                 *slot = 0;
             }
             on_drop(cell);
-            dropped += 1;
-            last = previous;
         }
-        dropped
+        best_drop
     }
 
     /// I.5.3's bias adjustment.
@@ -630,6 +656,98 @@ impl HfQuantizer {
         skip_llf: bool,
     ) -> Result<()> {
         self.quantize_lane_with_recon(channel, coeffs, out, None, side, n_blocks, skip_llf)
+    }
+
+    /// Generalised lane quantizer for any Table I.1 transform whose landscape
+    /// coefficient matrix is `coeff_rows x coeff_cols` with top-left LLF
+    /// rectangle `llf_rows x llf_cols`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantize_rect_lane(
+        &self,
+        channel: usize,
+        coeffs: &[f32],
+        out: &mut [i32],
+        coeff_rows: usize,
+        coeff_cols: usize,
+        llf_rows: usize,
+        llf_cols: usize,
+        skip_llf: bool,
+    ) -> Result<()> {
+        self.quantize_rect_lane_with_recon(
+            channel, coeffs, out, None, coeff_rows, coeff_cols, llf_rows, llf_cols, skip_llf,
+        )
+    }
+
+    /// [`Self::quantize_rect_lane`] that also writes each cell's I.5.3
+    /// reconstruction into `recon_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantize_rect_lane_with_recon(
+        &self,
+        channel: usize,
+        coeffs: &[f32],
+        out: &mut [i32],
+        mut recon_out: Option<&mut [f32]>,
+        coeff_rows: usize,
+        coeff_cols: usize,
+        llf_rows: usize,
+        llf_cols: usize,
+        skip_llf: bool,
+    ) -> Result<()> {
+        let cells = coeff_rows
+            .saturating_mul(coeff_cols)
+            .min(coeffs.len())
+            .min(out.len());
+        if coeff_cols == 0 || coeff_rows == 0 {
+            return Err(PolicyError::Unsupported {
+                what: "a zero-sized HF coefficient lane",
+            });
+        }
+        let active_llf_rows = if skip_llf {
+            llf_rows.min(coeff_rows)
+        } else {
+            0
+        };
+        let active_llf_cols = llf_cols.min(coeff_cols);
+        for row in 0..active_llf_rows {
+            let row_start = row.saturating_mul(coeff_cols);
+            if row_start >= cells {
+                break;
+            }
+            let row_end = row_start.saturating_add(coeff_cols).min(cells);
+            let first_hf = row_start.saturating_add(active_llf_cols).min(row_end);
+            if let Some(llf) = out.get_mut(row_start..first_hf) {
+                llf.fill(0);
+            }
+            if let Some(recon) = recon_out.as_deref_mut()
+                && let Some(llf) = recon.get_mut(row_start..first_hf)
+            {
+                for (offset, slot) in llf.iter_mut().enumerate() {
+                    *slot = self.reconstruct(0, channel, row_start + offset);
+                }
+            }
+            let (Some(targets), Some(slots)) = (
+                coeffs.get(first_hf..row_end),
+                out.get_mut(first_hf..row_end),
+            ) else {
+                continue;
+            };
+            let recon_row = recon_out
+                .as_deref_mut()
+                .and_then(|r| r.get_mut(first_hf..row_end));
+            self.choose_run(channel, first_hf, targets, slots, recon_row)?;
+        }
+        let bulk_start = active_llf_rows.saturating_mul(coeff_cols);
+        if bulk_start < cells {
+            let (Some(targets), Some(slots)) = (
+                coeffs.get(bulk_start..cells),
+                out.get_mut(bulk_start..cells),
+            ) else {
+                return Ok(());
+            };
+            let recon_bulk = recon_out.and_then(|r| r.get_mut(bulk_start..cells));
+            self.choose_run(channel, bulk_start, targets, slots, recon_bulk)?;
+        }
+        Ok(())
     }
 
     /// [`Self::quantize_lane`] that also writes each cell's I.5.3
@@ -1633,6 +1751,19 @@ impl CflAccumulator {
         self.s_cc += c * c;
     }
 
+    /// Adds a weighted `(d_y, source)` pair for sample-domain / CSF weighted
+    /// least-squares regression (`Σ w * (C - k * dY)^2`).
+    pub fn add_weighted(&mut self, y: f32, coeff: f32, weight: f64) {
+        if !(weight.is_finite() && weight > 0.0) {
+            return;
+        }
+        let y = f64::from(y);
+        let c = f64::from(coeff);
+        self.s_yy += weight * y * y;
+        self.s_yc += weight * y * c;
+        self.s_cc += weight * c * c;
+    }
+
     /// Residual energy `Σ(C - k·Y)²` at a given `k`.
     fn residual_energy(&self, k: f64) -> f64 {
         self.s_cc - 2.0 * k * self.s_yc + k * k * self.s_yy
@@ -2493,5 +2624,63 @@ mod tests {
             acc.add(0.0, value);
         }
         assert_eq!(acc.best_factor(1.0, DEFAULT_COLOUR_FACTOR, -128, 127), 0);
+    }
+
+    #[test]
+    fn suffix_argmax_truncation_drops_past_a_local_barrier_to_expose_a_zero_run() {
+        let mut q = HfQuantizer::new(TransformType::Dct8x8, 32_768, 1, 2, 2).expect("quantizer");
+        // Set a uniform moderate Lagrange weight across cells.
+        let step46 = q.step(1, 46);
+        let step45 = q.step(1, 45);
+        let recon46 = q.reconstruct(1, 1, 46);
+        let recon45 = q.reconstruct(1, 1, 45);
+        // Choose weight so dropping cell 46 alone (`own_bits = 2.0`, 0 zeros)
+        // loses (`cost ~ 2.6 > 2.0`), while dropping [46, 45] exposes 34 zeros
+        // (`bits_saved = 2 + 2 + 34 = 38 >> 5.2`) and wins overwhelmingly!
+        let target46 = recon46;
+        let target45 = recon45;
+        let w46 = 2.6 / (target46 * target46).max(1e-20);
+        let w45 = 2.6 / (target45 * target45).max(1e-20);
+        q.install_rd_weights(false, |ch, cell| {
+            if ch != 1 {
+                return 1.0;
+            }
+            match cell {
+                46 => f64::from(w46),
+                45 => f64::from(w45),
+                10 => 1e6,
+                _ => 1.0,
+            }
+        });
+        assert!(step46 > 0.0 && step45 > 0.0);
+        let order: Vec<u32> = (0..64u32).collect();
+        let mut quant = vec![0i32; 64];
+        if let Some(s) = quant.get_mut(10) {
+            *s = 3;
+        }
+        if let Some(s) = quant.get_mut(45) {
+            *s = 1;
+        }
+        if let Some(s) = quant.get_mut(46) {
+            *s = 1;
+        }
+        let dropped = q.truncate_trailing(
+            1,
+            &mut quant,
+            &order,
+            1,
+            1.0,
+            |cell| match cell {
+                46 => target46,
+                45 => target45,
+                10 => q.reconstruct(3, 1, 10),
+                _ => 0.0,
+            },
+            |_| {},
+        );
+        assert_eq!(dropped, 2, "must drop both [46, 45] past the local barrier");
+        assert_eq!(quant.get(46).copied(), Some(0));
+        assert_eq!(quant.get(45).copied(), Some(0));
+        assert_eq!(quant.get(10).copied(), Some(3));
     }
 }

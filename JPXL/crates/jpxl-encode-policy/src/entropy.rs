@@ -57,10 +57,14 @@ const CANDIDATE_CONFIGS: &[(u32, u32, u32)] = &[
     (4, 2, 0),
     (0, 0, 0),
     (1, 0, 0),
+    (2, 0, 1),
     (2, 1, 0),
     (3, 1, 0),
+    (3, 1, 1),
     (3, 2, 0),
     (4, 1, 0),
+    (4, 1, 1),
+    (4, 2, 1),
     (5, 2, 0),
     (6, 2, 0),
 ];
@@ -304,31 +308,67 @@ pub(crate) fn propose_block_context(
         return propose_trimmed_map(&used_shapes);
     }
 
-    // QF path: one threshold, Y fine-band split under the 16-context ceiling.
-    // Unused shape classes alias to 0 so density holds after densify.
+    // QF path: preserve distinct shape labels when the used shape count fits
+    // I.2.2's 16-context ceiling; only coarsen (`base_label / 2`) when needed.
     let n_qf = qf_thresholds.len() + 1;
     let bsize = 39 * n_qf;
     if bsize > 39 * 64 {
         return HfBlockContextPlan::Default;
     }
-    let mut map: Vec<u8> = Vec::with_capacity(bsize);
+    let mut used_base_labels = std::collections::BTreeSet::new();
+    let mut used_y_labels = std::collections::BTreeSet::new();
     for base in 0..39usize {
         let shape = base % 13;
-        let base_label = DEFAULT_BLOCK_CTX_MAP.get(base).copied().unwrap_or(0);
-        let coarse = base_label / 2; // 0..14 → 0..7
-        for qf_band in 0..n_qf {
-            let label = if !used_shapes.contains(&shape) {
-                0
-            } else if base < 13 && qf_band > 0 {
-                // Y on the fine QF band.
-                8 + coarse
-            } else {
-                coarse
-            };
-            map.push(label);
+        if used_shapes.contains(&shape) {
+            let lbl = DEFAULT_BLOCK_CTX_MAP.get(base).copied().unwrap_or(0);
+            used_base_labels.insert(lbl);
+            if base < 13 {
+                used_y_labels.insert(lbl);
+            }
+        }
+    }
+    let preserve_full_shapes =
+        used_base_labels.len() + used_y_labels.len().saturating_mul(n_qf.saturating_sub(1)) <= 16;
+    let mut map: Vec<u8> = Vec::with_capacity(bsize);
+    if preserve_full_shapes {
+        for base in 0..39usize {
+            let shape = base % 13;
+            let base_label = DEFAULT_BLOCK_CTX_MAP.get(base).copied().unwrap_or(0);
+            for qf_band in 0..n_qf {
+                let label = if !used_shapes.contains(&shape) {
+                    0
+                } else if base < 13 && qf_band > 0 {
+                    15u8.saturating_add(
+                        u8::try_from((qf_band - 1) * 7).unwrap_or(0) + base_label.min(6),
+                    )
+                } else {
+                    base_label
+                };
+                map.push(label);
+            }
+        }
+    } else {
+        for base in 0..39usize {
+            let shape = base % 13;
+            let base_label = DEFAULT_BLOCK_CTX_MAP.get(base).copied().unwrap_or(0);
+            let coarse = base_label / 2; // 0..14 → 0..7
+            for qf_band in 0..n_qf {
+                let label = if !used_shapes.contains(&shape) {
+                    0
+                } else if base < 13 && qf_band > 0 {
+                    // Y on the fine QF band.
+                    8 + coarse
+                } else {
+                    coarse
+                };
+                map.push(label);
+            }
         }
     }
     densify_inplace(&mut map);
+    if map.iter().copied().max().map_or(0, |m| u64::from(m) + 1) > 16 {
+        return HfBlockContextPlan::Default;
+    }
     HfBlockContextPlan::Custom {
         lf_thresholds: [Vec::new(), Vec::new(), Vec::new()],
         qf_thresholds,
@@ -477,6 +517,7 @@ fn group_mass_score(
     let blocks_w = rect.width.div_ceil(8);
     let blocks_h = rect.height.div_ceil(8);
     let mut mass = 0u64;
+    let mut active_cells = 0u64;
     for (i, block) in spatial_g.blocks.iter().enumerate() {
         let (bx, by) = (block.origin.bx(), block.origin.by());
         if bx < origin_bx || by < origin_by {
@@ -491,19 +532,26 @@ fn group_mass_score(
         };
         for channel in 0..3usize {
             if let Some(values) = coeff.channel(channel) {
-                for &v in values {
+                let skip = values.len() / 64;
+                active_cells =
+                    active_cells.saturating_add(u64::try_from(values.len() - skip).unwrap_or(0));
+                for &v in values.iter().skip(skip) {
                     mass = mass.saturating_add(u64::from(v.unsigned_abs()));
                 }
             }
         }
     }
-    mass
+    mass.saturating_mul(1024)
+        .checked_div(active_cells)
+        .unwrap_or(0)
 }
 
 /// QF thresholds from the distinct `HfMul` values on the plan. I.4 compares
-/// `qf > threshold`, so placing a threshold at each mul (except the largest)
-/// puts every distinct mul into its own band.
+/// `qf > threshold`, so placing a threshold at a `mul < max_mul` puts higher
+/// `mul` values into finer bands. I.2.2's `1 + U32(u(2), 4 + u(3), 12 + u(5),
+/// 44 + u(8))` syntax represents thresholds in `1..=300`.
 fn propose_qf_thresholds(spatial: &SpatialPlan) -> Vec<u32> {
+    const MAX_WIRE_QF_THRESHOLD: u32 = 300;
     let mut muls: Vec<u32> = spatial
         .lf_groups
         .iter()
@@ -514,11 +562,22 @@ fn propose_qf_thresholds(spatial: &SpatialPlan) -> Vec<u32> {
     if muls.len() < 2 {
         return Vec::new();
     }
-    // Drop the largest: a threshold equal to the max mul leaves an empty top
-    // band because nothing is strictly greater.
-    muls.pop();
-    muls.truncate(MAX_QF_THRESHOLDS);
-    muls
+    let max_mul = muls.last().copied().unwrap_or(0);
+    // Drop `>= max_mul` (leaves an empty top band because nothing is strictly
+    // greater) and clamp to I.2.2's wire-representable `1..=300` range.
+    muls.retain(|&m| (1..=MAX_WIRE_QF_THRESHOLD).contains(&m) && m < max_mul);
+    if muls.len() <= MAX_QF_THRESHOLDS {
+        return muls;
+    }
+    let mut quantiles = Vec::with_capacity(MAX_QF_THRESHOLDS);
+    for k in 1..=MAX_QF_THRESHOLDS {
+        let idx = (k * muls.len()) / (MAX_QF_THRESHOLDS + 1);
+        if let Some(&val) = muls.get(idx) {
+            quantiles.push(val);
+        }
+    }
+    quantiles.dedup();
+    quantiles
 }
 
 /// Trains the model from a raw census (§9.2 steps 2–5).
@@ -776,13 +835,16 @@ fn train_with_configs(
             ca.generation += 1;
         }
         live -= 1;
-        // New candidates for the merged cluster against its window in the
-        // original ordering (a linear scan: live cluster counts are small,
-        // and there are at most n - 1 merges).
-        if let Some(position) = order.iter().position(|&i| i == a) {
+        // New candidates for the merged cluster against its LIVE window sorted
+        // by updated fingerprint, preventing tombstone starvation as clusters merge.
+        let mut live_order: Vec<usize> = (0..clusters.len())
+            .filter(|&i| clusters.get(i).is_some_and(|c| !c.contexts.is_empty()))
+            .collect();
+        live_order.sort_by_key(|&i| clusters.get(i).map_or((0, 0), |c| fingerprint(&c.values)));
+        if let Some(position) = live_order.iter().position(|&i| i == a) {
             let lo = position.saturating_sub(CANDIDATE_WINDOW / 2);
-            for &other in order.iter().skip(lo).take(CANDIDATE_WINDOW) {
-                if other != a && clusters.get(other).is_some_and(|c| !c.contexts.is_empty()) {
+            for &other in live_order.iter().skip(lo).take(CANDIDATE_WINDOW + 1) {
+                if other != a {
                     push_edge(&mut queue, &clusters, a, other);
                 }
             }
@@ -790,12 +852,13 @@ fn train_with_configs(
     }
 
     // Step 4: C.2.2's ceiling. Positive-saving merges are exhausted, so any
-    // remaining excess is folded by the least-costly merges regardless of
-    // sign (rare: it needs > 255 genuinely different live distributions).
+    // remaining excess is folded by the least-costly merges among fingerprint
+    // neighbours regardless of sign (rare: > 255 genuinely distinct distributions).
     while live > MAX_CLUSTERS {
-        let live_indices: Vec<usize> = (0..clusters.len())
+        let mut live_indices: Vec<usize> = (0..clusters.len())
             .filter(|&i| clusters.get(i).is_some_and(|c| !c.contexts.is_empty()))
             .collect();
+        live_indices.sort_by_key(|&i| clusters.get(i).map_or((0, 0), |c| fingerprint(&c.values)));
         let mut best: Option<(f64, usize, usize)> = None;
         for pair in live_indices.windows(2) {
             let (&a, &b) = (pair.first().unwrap_or(&0), pair.get(1).unwrap_or(&0));
@@ -1007,6 +1070,30 @@ pub(crate) fn candidate_orders(
             let mut positions: Vec<usize> = (skip..natural.len()).collect();
             positions.sort_by_key(|&p| core::cmp::Reverse(slots.get(p).copied().unwrap_or(0)));
             if positions.iter().enumerate().all(|(i, &p)| p == skip + i) {
+                continue;
+            }
+            // Per-(order_id, channel) net-gain gate: a custom permutation must
+            // pull enough nonzero mass toward the front to plausibly amortise
+            // its Lehmer F.3.2 header entries, avoiding bundle pollution when
+            // one channel wins and another loses.
+            let non_llf = u64::try_from(natural.len() - skip).unwrap_or(0);
+            let block_count = totals.get(order_id).copied().unwrap_or(0) / non_llf.max(1);
+            let mut natural_rank_mass = 0u64;
+            let mut sorted_rank_mass = 0u64;
+            let mut moved_entries = 0u64;
+            for (rank, &orig_pos) in positions.iter().enumerate() {
+                let c = slots.get(orig_pos).copied().unwrap_or(0);
+                let orig_rel = u64::try_from(orig_pos.saturating_sub(skip)).unwrap_or(0);
+                let rank_u64 = u64::try_from(rank).unwrap_or(0);
+                natural_rank_mass = natural_rank_mass.saturating_add(c.saturating_mul(orig_rel));
+                sorted_rank_mass = sorted_rank_mass.saturating_add(c.saturating_mul(rank_u64));
+                if orig_pos != skip + rank {
+                    moved_entries += 1;
+                }
+            }
+            let est_header_bits = moved_entries.saturating_mul(3).saturating_add(16);
+            let rank_gain = natural_rank_mass.saturating_sub(sorted_rank_mass);
+            if block_count == 0 || rank_gain < est_header_bits {
                 continue;
             }
             let mut table: Vec<u32> = natural.get(..skip).unwrap_or_default().to_vec();

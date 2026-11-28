@@ -97,6 +97,12 @@ const TRANSFER_FUNCTION_SRGB: u32 = 13;
 /// Table E.8 `RenderingIntent`: `kRelative`, the bundle default.
 const RENDERING_INTENT_RELATIVE: u32 = 1;
 
+/// Largest `bits_per_sample` for which signed 16-bit Modular working buffers
+/// suffice even after RCT (`+1` bit) and Squeeze (`+1` bit) range expansion
+/// (`2^14 - 1 = 16383` → `±32766` inside `i16`). Images at or below this depth
+/// stay inside 18181-1 Annex M Level 5 (`modular_16bit_buffers = true`).
+pub const MAX_16BIT_BUFFER_BPS: u32 = 14;
+
 /// Largest dimension `SizeHeader` can carry (`1 + u(30)`).
 const MAX_DIMENSION: u32 = 1 << 30;
 
@@ -196,6 +202,38 @@ impl ColourSpace {
     }
 }
 
+/// Declarative metadata for one §D.3.6 `kAlpha` extra channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraChannelMeta {
+    /// Sample precision (`1..=16`).
+    pub bits_per_sample: u32,
+    /// Whether colour channels are premultiplied by this alpha (`alpha_associated`).
+    pub alpha_associated: bool,
+}
+
+/// Writes a single Table D.8 `ExtraChannelInfo` entry (`kAlpha`, `dim_shift = 0`).
+pub fn write_extra_channel_info(w: &mut BitWriter, ec: ExtraChannelMeta) -> Result<()> {
+    if ec.bits_per_sample == 0 || ec.bits_per_sample > 16 {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "extra channel bits_per_sample",
+            value: i64::from(ec.bits_per_sample),
+        });
+    }
+    if ec.bits_per_sample == 8 && !ec.alpha_associated {
+        // Table D.8 `d_alpha = true`: 8-bit unassociated kAlpha in 1 bit!
+        w.write_bool(true);
+        return Ok(());
+    }
+    w.write_bool(false); // d_alpha
+    w.write_u32(&ENUM_SPEC, 0)?; // ExtraChannelType::kAlpha = 0
+    w.write_bool(false); // BitDepth.float_sample
+    w.write_u32(&INT_BPS_SPEC, ec.bits_per_sample)?;
+    w.write_bits(2, 0)?; // dim_shift = U32(0, 3, 4, 1+u(3)) -> Val(0)
+    w.write_bits(2, 0)?; // name_len = U32(0, ...) -> Val(0)
+    w.write_bool(ec.alpha_associated);
+    Ok(())
+}
+
 /// Writes an `ImageMetadata` bundle describing a non-XYB integer still image
 /// (18181-1 D.3, Table D.3).
 ///
@@ -209,6 +247,21 @@ pub fn write_metadata(
     shape: ColourShape,
     bits_per_sample: u32,
     colour: ColourSpace,
+) -> Result<()> {
+    write_metadata_with_extra(w, shape, bits_per_sample, colour, &[])
+}
+
+/// Writes `ImageMetadata` with optional §D.3.6 `kAlpha` extra channels.
+///
+/// # Errors
+///
+/// As [`write_metadata`].
+pub fn write_metadata_with_extra(
+    w: &mut BitWriter,
+    shape: ColourShape,
+    bits_per_sample: u32,
+    colour: ColourSpace,
+    extra: &[ExtraChannelMeta],
 ) -> Result<()> {
     if bits_per_sample == 0 || bits_per_sample > 16 {
         return Err(EncodeError::ValueOutOfRange {
@@ -225,8 +278,19 @@ pub fn write_metadata(
     w.write_u32(&INT_BPS_SPEC, bits_per_sample)?;
 
     // See the module documentation: this is a claim about decoder buffers.
-    w.write_bool(bits_per_sample <= 8);
-    w.write_u32(&NUM_EXTRA_SPEC, 0)?; // no extra channels
+    let fits_16 = bits_per_sample <= MAX_16BIT_BUFFER_BPS
+        && extra
+            .iter()
+            .all(|ec| ec.bits_per_sample <= MAX_16BIT_BUFFER_BPS);
+    w.write_bool(fits_16);
+    let num_extra = u32::try_from(extra.len()).map_err(|_| EncodeError::ValueOutOfRange {
+        what: "num_extra",
+        value: i64::try_from(extra.len()).unwrap_or(i64::MAX),
+    })?;
+    w.write_u32(&NUM_EXTRA_SPEC, num_extra)?;
+    for &ec in extra {
+        write_extra_channel_info(w, ec)?;
+    }
     w.write_bool(false); // xyb_encoded: samples are stored as-is
 
     write_colour_encoding(w, shape, colour)?;
@@ -329,7 +393,7 @@ mod tests {
     fn headers_round_trip_through_the_decoder() {
         for (width, height) in [(1u32, 1u32), (8, 8), (13, 7), (300, 200), (512, 512)] {
             for shape in [ColourShape::Grey, ColourShape::Rgb] {
-                for bits in [8u32, 16] {
+                for bits in [8u32, 10, 12, 14, 16] {
                     let bytes = headers(width, height, shape, bits);
                     let mut r = BitReader::new(&bytes);
                     let parsed = decode_image_headers(&mut r, &Limits::default())
@@ -343,7 +407,10 @@ mod tests {
                         shape == ColourShape::Grey
                     );
                     assert_eq!(parsed.metadata.bit_depth.bits_per_sample(), bits);
-                    assert_eq!(parsed.metadata.modular_16bit_buffers, bits <= 8);
+                    assert_eq!(
+                        parsed.metadata.modular_16bit_buffers,
+                        bits <= MAX_16BIT_BUFFER_BPS
+                    );
                     assert!(parsed.metadata.ec_info.is_empty());
                     assert!(parsed.metadata.default_m);
                     assert!(parsed.metadata.preview.is_none());

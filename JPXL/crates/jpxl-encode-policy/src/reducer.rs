@@ -45,7 +45,18 @@ use jpxl_encode::vardct::{
 use crate::entropy_cost::EntropyCostView;
 use crate::error::{PolicyError, Result};
 use crate::quality::PerceptualEvaluator;
-use crate::quantize::HfQuantizer;
+use crate::quantize::{HfQuantizer, cfl_multiplier};
+
+/// I.4's `CoeffNumNonzeroContext[64]` bucket offsets, mirrored from `walk.rs`
+/// so the reducer prices the exact `PreContextId` shift across surviving
+/// tokens when `non_zeros -> non_zeros - 1` crosses a bucket boundary.
+const COEFF_NUM_NONZERO_CONTEXT: [u32; 64] = [
+    0, 0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123, //
+    152, 152, 152, 152, 152, 152, 152, 152, 180, 180, 180, 180, 180, //
+    180, 180, 180, 180, 180, 180, 180, 206, 206, 206, 206, 206, 206, //
+    206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, //
+    206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+];
 
 /// Work bounds for one reducer run.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -294,6 +305,9 @@ pub(crate) fn enumerate_terminal_edits(
         what: "a finalist with no entropy pass",
     })?;
     let nb_block_ctx = entropy.block_context.nb_block_ctx();
+    let baseline_mul = baseline_hf_mul(&plan.spatial);
+    let channel_rel =
+        quantizers.channel_relative_weights(global_scale, baseline_mul, x_qm, b_qm)?;
 
     let mut edits = Vec::new();
     for group in 0..geometry.num_groups() {
@@ -315,6 +329,13 @@ pub(crate) fn enumerate_terminal_edits(
             let transform = vb.transform;
             let num_blocks = transform.num_blocks();
             let order_id = transform.order_id();
+            let (k_x_hf, k_b_hf) = hf_cfl_for_varblock(&plan.spatial, identity.0, identity.1);
+            let (hf_quant, freq_weights) =
+                quantizers.get_with_weights(transform, global_scale, vb.hf_mul, x_qm, b_qm)?;
+            #[allow(clippy::cast_precision_loss, reason = "dimensions <= 64")]
+            let sample_area = (transform.sample_rows() * transform.sample_cols()) as f32;
+            #[allow(clippy::cast_precision_loss, reason = "hf_mul fits easily in f32")]
+            let mul_ratio_sq = (vb.hf_mul as f32 / baseline_mul.max(1) as f32).powi(2);
             for (slot, &channel) in CHANNEL_WALK_ORDER.iter().enumerate() {
                 let Some(ch) = record.channels.get(slot) else {
                     continue;
@@ -326,7 +347,11 @@ pub(crate) fn enumerate_terminal_edits(
                     num_blocks,
                     orders.order(order_id, channel),
                     view,
-                    quantizers.get(transform, global_scale, vb.hf_mul, x_qm, b_qm)?,
+                    hf_quant,
+                    freq_weights,
+                    channel_rel,
+                    sample_area * mul_ratio_sq,
+                    (k_x_hf, k_b_hf),
                     *identity,
                 )?
                 else {
@@ -339,10 +364,66 @@ pub(crate) fn enumerate_terminal_edits(
     Ok(edits)
 }
 
+/// Estimates the frame's nominal baseline `HfMul` from the median varblock
+/// multiplier (exact on constant-mul frames and stable on AQ frames).
+fn baseline_hf_mul(spatial: &jpxl_encode::vardct::plan::SpatialPlan) -> u32 {
+    let mut muls: Vec<u32> = spatial
+        .lf_groups
+        .iter()
+        .flat_map(|g| g.blocks.iter().map(|b| b.hf_mul.get()))
+        .collect();
+    if muls.is_empty() {
+        return 1;
+    }
+    let mid = muls.len() / 2;
+    let (_, median, _) = muls.select_nth_unstable(mid);
+    (*median).max(1)
+}
+
+/// Looks up the I.6 HF chroma-from-luma multipliers `(k_x_hf, k_b_hf)` active
+/// on `(lf_group, varblock)` so deleting a `Y` coefficient accounts for the
+/// induced `-k * recon_Y` distortion on `X` and `B`.
+fn hf_cfl_for_varblock(
+    spatial: &jpxl_encode::vardct::plan::SpatialPlan,
+    lf_group: usize,
+    varblock: usize,
+) -> (f32, f32) {
+    let corr = &spatial.lf.correlation;
+    let Some(group) = spatial.lf_groups.get(lf_group) else {
+        return (corr.base_correlation_x, corr.base_correlation_b);
+    };
+    let Some(vb) = group.blocks.get(varblock) else {
+        return (corr.base_correlation_x, corr.base_correlation_b);
+    };
+    let tile = usize::try_from(
+        u64::from(vb.origin.by() / 8) * u64::from(group.cfl.tiles().width)
+            + u64::from(vb.origin.bx() / 8),
+    )
+    .unwrap_or(usize::MAX);
+    let x_fac = group
+        .cfl
+        .x_from_y()
+        .get(tile)
+        .copied()
+        .unwrap_or_default()
+        .get();
+    let b_fac = group
+        .cfl
+        .b_from_y()
+        .get(tile)
+        .copied()
+        .unwrap_or_default()
+        .get();
+    (
+        cfl_multiplier(corr.base_correlation_x, x_fac, corr.colour_factor),
+        cfl_multiplier(corr.base_correlation_b, b_fac, corr.colour_factor),
+    )
+}
+
 /// Prices the removal of one channel's last nonzero.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one walk record plus the tables it is priced against"
+    reason = "one walk record plus the perceptual/entropy tables it is priced against"
 )]
 fn terminal_edit_for_channel(
     ch: &ChannelRecord,
@@ -352,6 +433,10 @@ fn terminal_edit_for_channel(
     order: Option<&[u32]>,
     view: &EntropyCostView,
     quantizer: &HfQuantizer,
+    freq_weights: &[Vec<f32>; NUM_CHANNELS],
+    channel_rel: [f32; NUM_CHANNELS],
+    spatial_scale: f32,
+    cfl_hf: (f32, f32),
     identity: (usize, usize),
 ) -> Result<Option<TerminalEdit>> {
     let Some((nz_ctx, non_zeros)) = ch.non_zeros else {
@@ -387,6 +472,7 @@ fn terminal_edit_for_channel(
 
     let mut bits = i64::from(view.cost_q8(last_ctx, packed)?);
     // Interior zeros exposed by the removal: walk back to the previous nonzero.
+    let mut prev_nonzero_end = 0usize;
     let mut i = last_index;
     while i > 0 {
         i -= 1;
@@ -394,6 +480,7 @@ fn terminal_edit_for_channel(
             break;
         };
         if v != 0 {
+            prev_nonzero_end = i + 1;
             break;
         }
         bits = bits.saturating_add(i64::from(view.cost_q8(ctx, 0)?));
@@ -403,7 +490,48 @@ fn terminal_edit_for_channel(
     let after = i64::from(view.cost_q8(nz_ctx, non_zeros - 1)?);
     bits = bits.saturating_add(before - after);
 
+    // If `ceil(non_zeros / num_blocks)` crosses an I.4 `CoeffNumNonzeroContext`
+    // bucket boundary, every surviving token `0..prev_nonzero_end` shifts its
+    // `PreContextId` by `(a_after - a_before) * 2`. Price that exact delta!
+    if prev_nonzero_end > 0 {
+        let nz_before = (non_zeros as usize).div_ceil(num_blocks.max(1));
+        let nz_after = ((non_zeros - 1) as usize).div_ceil(num_blocks.max(1));
+        if let (Some(&a_before), Some(&a_after)) = (
+            COEFF_NUM_NONZERO_CONTEXT.get(nz_before),
+            COEFF_NUM_NONZERO_CONTEXT.get(nz_after),
+        ) && a_before != a_after
+        {
+            let delta = (i64::from(a_after) - i64::from(a_before)) * 2;
+            for &(old_ctx, tok_val) in ch.tokens.get(..prev_nonzero_end).unwrap_or(&[]) {
+                let shifted = i64::from(old_ctx.get()) + delta;
+                if let Ok(new_raw) = u32::try_from(shifted) {
+                    let old_cost = i64::from(view.cost_q8(old_ctx, tok_val)?);
+                    let new_cost = i64::from(view.cost_q8(PreContextId::new(new_raw), tok_val)?);
+                    bits = bits.saturating_add(old_cost - new_cost);
+                }
+            }
+        }
+    }
+
     let recon = quantizer.reconstruct(value, channel, cell);
+    let recon_sq = recon * recon;
+    let fw = |ch_idx: usize| -> f32 {
+        freq_weights
+            .get(ch_idx)
+            .and_then(|w| w.get(cell))
+            .copied()
+            .unwrap_or(1.0)
+    };
+    let ch_w = channel_rel.get(channel).copied().unwrap_or(1.0);
+    let induced_chroma = if channel == 1 {
+        let (kx, kb) = cfl_hf;
+        channel_rel[0] * fw(0) * (kx * kx) * recon_sq
+            + channel_rel[2] * fw(2) * (kb * kb) * recon_sq
+    } else {
+        0.0
+    };
+    let est_loss = spatial_scale * (ch_w * fw(channel) * recon_sq + induced_chroma);
+
     Ok(Some(TerminalEdit {
         lf_group: identity.0,
         varblock: identity.1,
@@ -411,7 +539,7 @@ fn terminal_edit_for_channel(
         cell,
         value,
         bits_saved_q8: bits,
-        est_loss: recon * recon,
+        est_loss,
     }))
 }
 
@@ -640,26 +768,28 @@ impl HfEventSink for RecordingSink {
     }
 }
 
-/// `HfQuantizer`s by `(transform, HfMul)`, built on first use.
+/// `HfQuantizer`s by `(transform, HfMul)` plus per-transform donor weights,
+/// built on first use.
 #[derive(Default)]
 pub(crate) struct QuantizerCache {
     entries: Vec<(TransformType, u32, HfQuantizer)>,
+    weights: Vec<(TransformType, [Vec<f32>; NUM_CHANNELS])>,
 }
 
 impl QuantizerCache {
-    fn get(
+    fn get_with_weights(
         &mut self,
         transform: TransformType,
         global_scale: u32,
         hf_mul: u32,
         x_qm: u32,
         b_qm: u32,
-    ) -> Result<&HfQuantizer> {
-        let position = self
+    ) -> Result<(&HfQuantizer, &[Vec<f32>; NUM_CHANNELS])> {
+        let q_pos = self
             .entries
             .iter()
             .position(|(t, m, _)| *t == transform && *m == hf_mul);
-        let index = match position {
+        let q_idx = match q_pos {
             Some(i) => i,
             None => {
                 let q = HfQuantizer::new(transform, global_scale, hf_mul, x_qm, b_qm)?;
@@ -667,12 +797,68 @@ impl QuantizerCache {
                 self.entries.len() - 1
             }
         };
-        self.entries
-            .get(index)
+        let w_pos = self.weights.iter().position(|(t, _)| *t == transform);
+        let w_idx = match w_pos {
+            Some(i) => i,
+            None => {
+                let w =
+                    core::array::from_fn(|c| crate::csf::quant_donor_for_transform(transform, c));
+                self.weights.push((transform, w));
+                self.weights.len() - 1
+            }
+        };
+        let q = self
+            .entries
+            .get(q_idx)
             .map(|(_, _, q)| q)
             .ok_or(PolicyError::Unsupported {
                 what: "a quantizer cache slot that vanished",
-            })
+            })?;
+        let w = self
+            .weights
+            .get(w_idx)
+            .map(|(_, w)| w)
+            .ok_or(PolicyError::Unsupported {
+                what: "a frequency-weight cache slot that vanished",
+            })?;
+        Ok((q, w))
+    }
+
+    /// Relative per-channel squared-error exchange weights normalised so `Y == 1.0`.
+    fn channel_relative_weights(
+        &mut self,
+        global_scale: u32,
+        baseline_mul: u32,
+        x_qm: u32,
+        b_qm: u32,
+    ) -> Result<[f32; NUM_CHANNELS]> {
+        let (dct8, _) = self.get_with_weights(
+            TransformType::Dct8x8,
+            global_scale,
+            baseline_mul,
+            x_qm,
+            b_qm,
+        )?;
+        let mut inv_mean_sq = [1.0f64; NUM_CHANNELS];
+        for (ch, slot) in inv_mean_sq.iter_mut().enumerate() {
+            let mut sum = 0.0f64;
+            for cell in 1..64 {
+                let s = f64::from(dct8.step(ch, cell));
+                sum += s * s;
+            }
+            let mean = sum / 63.0;
+            *slot = if mean > 0.0 { 1.0 / mean } else { 1.0 };
+        }
+        let y_ref = inv_mean_sq[1].max(1e-30);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "channel ratios are O(0.01..100)"
+        )]
+        Ok([
+            (inv_mean_sq[0] / y_ref) as f32,
+            1.0,
+            (inv_mean_sq[2] / y_ref) as f32,
+        ])
     }
 }
 

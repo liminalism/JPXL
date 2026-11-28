@@ -650,6 +650,100 @@ impl DequantParams {
         self.raw = Some(planes);
     }
 
+    /// Read-only view of `params` (three channel rows).
+    #[must_use]
+    pub const fn mode_params(&self) -> &[Vec<f64>; 3] {
+        &self.params
+    }
+
+    /// Read-only view of `dct_params` (three channel rows).
+    #[must_use]
+    pub const fn dct_params(&self) -> &[Vec<f64>; 3] {
+        &self.dct_params
+    }
+
+    /// Read-only view of `dct4x4_params` (three channel rows, AFV only).
+    #[must_use]
+    pub const fn dct4x4_params(&self) -> &[Vec<f64>; 3] {
+        &self.dct4x4_params
+    }
+
+    /// Rounds every `F16()`-coded parameter through the exact I.2.4 wire
+    /// representation so encoder quantization, `PlanRenderer`, and decoders
+    /// build identical weights matrices.
+    pub fn quantize_to_wire_f16(&self) -> Result<Self> {
+        const SCALE: f64 = 64.0;
+        let round_f16 = |val: f64, scale: f64| -> Result<f64> {
+            #[allow(clippy::cast_possible_truncation)]
+            let wire_f32 = (val / scale) as f32;
+            let raw = jpxl_bitstream::f32_to_f16_bits(wire_f32)
+                .map_err(|_| out_of_range("F16 dequant parameter", "I.2.4", 0))?;
+            let back = jpxl_bitstream::f16_bits_to_f32(raw)
+                .map_err(|_| out_of_range("F16 dequant parameter", "I.2.4", 0))?;
+            Ok(f64::from(back) * scale)
+        };
+        let round_dct = |rows: &[Vec<f64>; 3]| -> Result<[Vec<f64>; 3]> {
+            let mut out = [Vec::new(), Vec::new(), Vec::new()];
+            for (dst, src) in out.iter_mut().zip(rows.iter()) {
+                let mut v = Vec::with_capacity(src.len());
+                for (i, &val) in src.iter().enumerate() {
+                    v.push(round_f16(val, if i == 0 { SCALE } else { 1.0 })?);
+                }
+                *dst = v;
+            }
+            Ok(out)
+        };
+
+        let mut out = self.clone();
+        match self.mode {
+            EncodingMode::Library => {}
+            EncodingMode::Hornuss | EncodingMode::Dct2 => {
+                for (dst, src) in out.params.iter_mut().zip(self.params.iter()) {
+                    *dst = src
+                        .iter()
+                        .map(|&v| round_f16(v, SCALE))
+                        .collect::<Result<Vec<_>>>()?;
+                }
+            }
+            EncodingMode::Dct4 => {
+                for (dst, src) in out.params.iter_mut().zip(self.params.iter()) {
+                    *dst = src
+                        .iter()
+                        .map(|&v| round_f16(v, SCALE))
+                        .collect::<Result<Vec<_>>>()?;
+                }
+                out.dct_params = round_dct(&self.dct_params)?;
+            }
+            EncodingMode::Dct4x8 => {
+                for (dst, src) in out.params.iter_mut().zip(self.params.iter()) {
+                    *dst = src
+                        .iter()
+                        .map(|&v| round_f16(v, 1.0))
+                        .collect::<Result<Vec<_>>>()?;
+                }
+                out.dct_params = round_dct(&self.dct_params)?;
+            }
+            EncodingMode::Afv => {
+                for (dst, src) in out.params.iter_mut().zip(self.params.iter()) {
+                    let mut v = Vec::with_capacity(src.len());
+                    for (i, &val) in src.iter().enumerate() {
+                        v.push(round_f16(val, if i < 6 { SCALE } else { 1.0 })?);
+                    }
+                    *dst = v;
+                }
+                out.dct_params = round_dct(&self.dct_params)?;
+                out.dct4x4_params = round_dct(&self.dct4x4_params)?;
+            }
+            EncodingMode::Dct => {
+                out.dct_params = round_dct(&self.dct_params)?;
+            }
+            EncodingMode::Raw => {
+                return Err(unsupported("RAW dequantization wire quantization"));
+            }
+        }
+        Ok(out)
+    }
+
     fn empty(mode: EncodingMode) -> Self {
         Self {
             mode,
@@ -1166,6 +1260,38 @@ impl DequantMatrices {
         let mut entries = Vec::with_capacity(NUM_DEQUANT_MATRICES);
         for index in 0..NUM_DEQUANT_MATRICES {
             entries.push(default_params(index)?);
+        }
+        Ok(Self { entries })
+    }
+
+    /// Custom I.2.4 preset with gentler high-frequency attenuation (`0.75x`
+    /// slope on `Mult(v)` bands for DCT families), preserving fine photographic
+    /// micro-texture in high-fidelity encodes while keeping unchanged entries
+    /// identical to Table I.6 (`EncodingMode::Library` on the wire).
+    pub fn high_fidelity_preset() -> Result<Self> {
+        Self::scaled_hf_slope_preset(0.75)
+    }
+
+    /// Custom I.2.4 preset with steeper high-frequency rolloff (`1.22x` slope
+    /// on `Mult(v)` bands for DCT families), suppressing mosquito/corner
+    /// noise at low bitrates.
+    pub fn steep_low_rate_preset() -> Result<Self> {
+        Self::scaled_hf_slope_preset(1.22)
+    }
+
+    fn scaled_hf_slope_preset(slope_scale: f64) -> Result<Self> {
+        let mut entries = Vec::with_capacity(NUM_DEQUANT_MATRICES);
+        for index in 0..NUM_DEQUANT_MATRICES {
+            let mut p = default_params(index)?;
+            if matches!(index, 0 | 4 | 5 | 6 | 7 | 8 | 11) {
+                for row in &mut p.dct_params {
+                    for slope in row.iter_mut().skip(1) {
+                        *slope *= slope_scale;
+                    }
+                }
+                p = p.quantize_to_wire_f16()?;
+            }
+            entries.push(p);
         }
         Ok(Self { entries })
     }

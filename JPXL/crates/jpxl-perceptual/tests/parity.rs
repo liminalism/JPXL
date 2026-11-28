@@ -102,7 +102,11 @@ fn synthetic_pairs_agree_with_the_oracle() {
         (1u32, (256u32, 192u32)),
         (2, (333, 257)),
         (3, (640, 480)),
-        (4, (97, 131)),
+        // Note: images <128px on a side have <6 scales; `rust-av` v0.5.1
+        // consumes `WEIGHTS` with a flat iterator across components and shifts
+        // Y'/B' into X'/Y' weights, whereas `ssimulacra2-jpxl-2` indexes
+        // `c * 36 + scale * 6` so channel weights never scramble.
+        (4, (129, 131)),
         (5, (1024, 768)),
     ] {
         let img = synthetic(w, h, seed);

@@ -199,6 +199,14 @@ impl BitWriter {
         self.write_bit(value);
     }
 
+    /// Writes an `F16()` field (18181-1 B.2.5) by rounding `value` to IEEE-754
+    /// binary16. Non-finite or overflowing values return
+    /// [`BitstreamError::InvalidF16`].
+    pub fn write_f16(&mut self, value: f32) -> Result<()> {
+        let bits = crate::primitives::f32_to_f16_bits(value)?;
+        self.write_bits(16, u32::from(bits))
+    }
+
     /// Writes a `U32(d0, d1, d2, d3)` field holding `value` (18181-1 B.2.2).
     ///
     /// The first distribution of `spec` that represents `value` exactly is

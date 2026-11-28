@@ -303,6 +303,46 @@ fn coefficient_context(
     Ok(within + block_ctx * COEFFICIENT_CONTEXTS + NON_ZEROS_CONTEXTS * nb_block_ctx)
 }
 
+/// Selects which progressive bitplane slice of each quantized HF coefficient
+/// is emitted by a pass (`F.6` / `I.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PassSlice {
+    /// Single-pass full precision (`q`).
+    #[default]
+    All,
+    /// Pass 0 of a 2-pass progressive stream (`q / (1 << shift)`, which the
+    /// decoder shifts left by `shift` into `q_coarse << shift`).
+    Coarse {
+        /// Right-shift exponent (`1..=3`).
+        shift: u8,
+    },
+    /// Pass 1 refinement remainder (`q - (q / (1 << shift)) * (1 << shift)`),
+    /// added to Pass 0's shifted value to reconstruct `q` bit-identically.
+    Refinement {
+        /// Right-shift exponent of the preceding coarse pass (`1..=3`).
+        shift: u8,
+    },
+}
+
+impl PassSlice {
+    /// Projects full quantized coefficient `q` onto this pass's wire integer.
+    #[must_use]
+    #[inline]
+    pub const fn slice_coeff(self, q: i32) -> i32 {
+        match self {
+            Self::All => q,
+            Self::Coarse { shift } => {
+                let step = 1i32 << (shift & 3);
+                q / step
+            }
+            Self::Refinement { shift } => {
+                let step = 1i32 << (shift & 3);
+                q - (q / step) * step
+            }
+        }
+    }
+}
+
 /// Walks one pass group's HF coefficients, feeding `sink` every I.4 event.
 ///
 /// `varblocks` must be in raster order of their top-left block, with
@@ -312,12 +352,21 @@ fn coefficient_context(
 ///
 /// [`PlanError::OutOfRange`] if a varblock leaves the grid, if a coefficient
 /// array does not match its transform, if an order table is the wrong length,
-/// or if the block-context index falls outside the map. Every one of these is
-/// a bug in the planner, not in the source image; validation catches the
-/// structural ones earlier, and this is the backstop for the rest.
+/// or if the block-context index falls outside the map.
 pub fn walk_pass_group(
     walk: &PassGroupWalk<'_>,
     varblocks: &[WalkVarblock<'_>],
+    sink: &mut impl HfEventSink,
+) -> PlanResult<()> {
+    walk_pass_group_sliced(walk, varblocks, PassSlice::All, sink)
+}
+
+/// As [`walk_pass_group`], projecting every HF coefficient through `slice` for
+/// §F.6 / §I.4 multi-pass progressive encoding.
+pub fn walk_pass_group_sliced(
+    walk: &PassGroupWalk<'_>,
+    varblocks: &[WalkVarblock<'_>],
+    slice: PassSlice,
     sink: &mut impl HfEventSink,
 ) -> PlanResult<()> {
     let nb_block_ctx = walk.block_context.nb_block_ctx();
@@ -360,14 +409,14 @@ pub fn walk_pass_group(
                     PlanError::out_of_range("coefficient order length", "I.3.1", order_id as i64)
                 })?;
 
-            // I.4 counts the non-zero coefficients at the HF order positions.
-            // The LLF cells (`k < num_blocks`) are never coded here: the
-            // decoder overwrites them from the LF image (I.8).
+            // I.4 counts the non-zero coefficients at the HF order positions
+            // in *this pass's* projected coefficient slice.
             let mut non_zeros = 0u32;
             let mut last_nonzero: Option<usize> = None;
             for k in num_blocks..size {
                 let cell = order.get(k).copied().unwrap_or(0) as usize;
-                if coefficients.get(cell).copied().unwrap_or(0) != 0 {
+                let value = slice.slice_coeff(coefficients.get(cell).copied().unwrap_or(0));
+                if value != 0 {
                     non_zeros += 1;
                     last_nonzero = Some(k);
                 }
@@ -398,7 +447,7 @@ pub fn walk_pass_group(
                     coefficient_context(block_ctx, nb_block_ctx, k, remaining, num_blocks, prev)?
                         + walk.offset;
                 let cell = order.get(k).copied().unwrap_or(0) as usize;
-                let value = coefficients.get(cell).copied().unwrap_or(0);
+                let value = slice.slice_coeff(coefficients.get(cell).copied().unwrap_or(0));
                 sink.coefficient(pre_context(ctx)?, pack_signed(value));
                 if value != 0 {
                     remaining -= 1;

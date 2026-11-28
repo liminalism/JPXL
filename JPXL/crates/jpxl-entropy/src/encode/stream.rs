@@ -389,6 +389,50 @@ impl EncoderPlan {
         })
     }
 
+    /// Identity value contexts (`0..num_value_contexts`) plus a dedicated
+    /// cluster (`num_value_contexts`) for the LZ77 distance context, with an
+    /// independent `dist_config`.
+    ///
+    /// # Errors
+    ///
+    /// As [`identity_with_lz77`](Self::identity_with_lz77), or if
+    /// `num_value_contexts + 1 > 256`.
+    pub fn identity_with_dedicated_lz77(
+        num_value_contexts: usize,
+        mode: CodingMode,
+        value_config: HybridUintConfig,
+        dist_config: HybridUintConfig,
+        lz77: Lz77EncodeParams,
+    ) -> Result<Self> {
+        value_config.validate()?;
+        dist_config.validate()?;
+        lz77.validate()?;
+        if num_value_contexts == 0 {
+            return Err(encode_error!("C.2.1: num_dist must be at least 1"));
+        }
+        let mut clusters = Vec::with_capacity(num_value_contexts + 1);
+        for i in 0..=num_value_contexts {
+            let cluster = u8::try_from(i).map_err(|_| {
+                encode_error!(
+                    "C.2.2: {} contexts exceed the cluster range",
+                    num_value_contexts + 1
+                )
+            })?;
+            clusters.push(cluster);
+        }
+        let context_map = ContextMap::new(clusters)?;
+        let mut configs = vec![value_config; num_value_contexts];
+        configs.push(dist_config);
+        Ok(Self {
+            mode,
+            context_map,
+            context_map_form: ContextMapForm::Auto,
+            configs,
+            log_alphabet_size: None,
+            lz77: Some(lz77),
+        })
+    }
+
     /// A plan with a caller-supplied clustering and one configuration per
     /// cluster. LZ77 is disabled; set [`lz77`](Self::lz77) afterwards if needed
     /// (and size the map with a trailing distance context).

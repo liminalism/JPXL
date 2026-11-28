@@ -353,7 +353,8 @@ impl TransformScratch {
     }
 
     /// Is this scratch big enough for a transform of `cells` cells?
-    fn fits(&self, cells: usize) -> bool {
+    #[must_use]
+    pub fn fits(&self, cells: usize) -> bool {
         self.a.len() >= cells && self.b.len() >= cells
     }
 

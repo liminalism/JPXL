@@ -306,28 +306,7 @@ pub fn dequantize_channel(channel: &Channel, multiplier: f32, extra_precision: u
     }
 }
 
-/// I.5.2's adaptive LF smoothing weights, truncated to `f32` precision (the
-/// full verbatim decimal literals are in
-/// [`smoothing_weights_sum_to_close_to_one`], which checks the sum in `f64`
-/// against the untruncated digits) — a free check on the transcription the
-/// scoping report already relied on.
-const SMOOTH_CENTRE: f32 = 0.052_262_735;
-/// Weight for each of the four horizontally/vertically adjacent neighbours.
-const SMOOTH_EDGE: f32 = 0.203_451_4;
-/// Weight for each of the four diagonal neighbours.
-const SMOOTH_DIAG: f32 = 0.033_482_92;
-
-/// The 3x3 weighted average `wa` of I.5.2's smoothing pass at `(x, y)`.
-///
-/// The caller must guarantee `1 <= x < width - 1` and `1 <= y < height - 1`
-/// so every neighbour access is in bounds; [`adaptive_smoothing`] only calls
-/// this over that interior range.
-fn weighted_average(plane: &DequantPlane, x: u32, y: u32) -> f32 {
-    let g = |dx: u32, dy: u32| plane.get(x + dx - 1, y + dy - 1);
-    SMOOTH_CENTRE * plane.get(x, y)
-        + SMOOTH_EDGE * (g(0, 1) + g(2, 1) + g(1, 0) + g(1, 2))
-        + SMOOTH_DIAG * (g(0, 0) + g(2, 0) + g(0, 2) + g(2, 2))
-}
+pub use jpxl_core::lf_smoothing::{SMOOTH_CENTRE, SMOOTH_DIAG, SMOOTH_EDGE};
 
 /// I.5.2's adaptive LF smoothing pass over three same-shaped, CfL-corrected
 /// planes.
@@ -362,38 +341,14 @@ pub fn adaptive_smoothing(
         ));
     }
     let (width, height) = (x.width, x.height);
-    let mut ox = x.samples.clone();
-    let mut oy = y.samples.clone();
-    let mut ob = b.samples.clone();
-
-    if width >= 3 && height >= 3 {
-        for py in 1..height - 1 {
-            for px in 1..width - 1 {
-                let (sx, sy, sb) = (x.get(px, py), y.get(px, py), b.get(px, py));
-                let (wax, way, wab) = (
-                    weighted_average(x, px, py),
-                    weighted_average(y, px, py),
-                    weighted_average(b, px, py),
-                );
-                let gap = 0.5f32
-                    .max((wax - sx).abs() / multipliers.x())
-                    .max((way - sy).abs() / multipliers.y())
-                    .max((wab - sb).abs() / multipliers.b());
-                let factor = (3.0 - 4.0 * gap).max(0.0);
-                let idx = (py * width + px) as usize;
-                if let Some(slot) = ox.get_mut(idx) {
-                    *slot = (wax - sx) * factor + sx;
-                }
-                if let Some(slot) = oy.get_mut(idx) {
-                    *slot = (way - sy) * factor + sy;
-                }
-                if let Some(slot) = ob.get_mut(idx) {
-                    *slot = (wab - sb) * factor + sb;
-                }
-            }
-        }
-    }
-
+    let [ox, oy, ob] = jpxl_core::lf_smoothing::adaptive_smooth_lf(
+        &x.samples,
+        &y.samples,
+        &b.samples,
+        width,
+        height,
+        [multipliers.x(), multipliers.y(), multipliers.b()],
+    )?;
     Ok((
         DequantPlane {
             width,

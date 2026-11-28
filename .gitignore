@@ -1,5 +1,6 @@
 # Nested checkouts / oracles — never committed (libjxl has its own .git)
 /libjxl/
+/reference-codecs/
 
 # Copyrighted ISO standard scans and derived conversions — must never enter history.
 # Agents read these from disk; see AGENTS.md and STANDARDS_INDEX.md.
@@ -32,8 +33,9 @@ target/
 # Claude Code personal settings
 .claude/settings.local.json
 
-# AKR: a rebuildable cache and disposable agent notes.
+# AKR: a rebuildable cache, local secrets, and disposable agent notes.
 .akr/cache/
+.akr/secrets/
 .agent/scratch/
 
 # Source-export bundle produced by copy-code-only.py (regenerable).

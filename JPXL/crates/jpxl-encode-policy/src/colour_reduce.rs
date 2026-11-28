@@ -76,25 +76,45 @@ impl ColourHistogram {
     }
 }
 
-/// One box of the median cut: a range of the colour array plus its bounds.
+/// Converts an 8-bit sRGB colour into deterministic perceptual fixed-point XYB
+/// `(X_scaled, Y_scaled, B_minus_Y_scaled)` so median-cut box splits and
+/// nearest-colour matching weight opponent red-green (`8 * X`), luma (`Y`), and
+/// blue-yellow (`0.5 * (B - Y)`) perceptually rather than Euclidean sRGB.
+#[inline]
+fn srgb8_to_perceptual_xyb_fp(c: [u8; 3]) -> [i32; 3] {
+    use jpxl_core::color::{linear_srgb_to_xyb, srgb_to_linear};
+    let r = srgb_to_linear(f32::from(c[0]) * (1.0 / 255.0));
+    let g = srgb_to_linear(f32::from(c[1]) * (1.0 / 255.0));
+    let b = srgb_to_linear(f32::from(c[2]) * (1.0 / 255.0));
+    let [x, y, zb] = linear_srgb_to_xyb([r, g, b]);
+    let scale = 65_536.0f32;
+    [
+        (x * 8.0 * scale).round() as i32,
+        (y * scale).round() as i32,
+        ((zb - y) * 0.5 * scale).round() as i32,
+    ]
+}
+
+/// One box of the median cut: a range of the colour array plus its perceptual
+/// XYB bounds.
 struct CutBox {
     start: usize,
     end: usize,
     weight: u64,
-    min: [u8; 3],
-    max: [u8; 3],
+    min: [i32; 3],
+    max: [i32; 3],
 }
 
 impl CutBox {
-    fn of(colours: &[([u8; 3], u64)]) -> (u64, [u8; 3], [u8; 3]) {
+    fn of(colours: &[([u8; 3], [i32; 3], u64)]) -> (u64, [i32; 3], [i32; 3]) {
         let mut weight = 0u64;
-        let mut min = [255u8; 3];
-        let mut max = [0u8; 3];
-        for (c, w) in colours {
+        let mut min = [i32::MAX; 3];
+        let mut max = [i32::MIN; 3];
+        for (_, p, w) in colours {
             weight += w;
             for axis in 0..3 {
-                min[axis] = min[axis].min(c[axis]);
-                max[axis] = max[axis].max(c[axis]);
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
             }
         }
         (weight, min, max)
@@ -102,9 +122,9 @@ impl CutBox {
 
     fn longest_axis(&self) -> usize {
         let spans = [
-            self.max[0] - self.min[0],
-            self.max[1] - self.min[1],
-            self.max[2] - self.min[2],
+            i64::from(self.max[0]) - i64::from(self.min[0]),
+            i64::from(self.max[1]) - i64::from(self.min[1]),
+            i64::from(self.max[2]) - i64::from(self.min[2]),
         ];
         // Ties break toward the lowest axis index: deterministic.
         let mut best = 0;
@@ -116,10 +136,10 @@ impl CutBox {
         best
     }
 
-    fn span(&self) -> u32 {
-        u32::from(self.max[0] - self.min[0])
-            + u32::from(self.max[1] - self.min[1])
-            + u32::from(self.max[2] - self.min[2])
+    fn span(&self) -> i64 {
+        (i64::from(self.max[0]) - i64::from(self.min[0]))
+            + (i64::from(self.max[1]) - i64::from(self.min[1]))
+            + (i64::from(self.max[2]) - i64::from(self.min[2]))
     }
 }
 
@@ -142,20 +162,23 @@ pub fn reduce_to_k_colours(rgb: &[u8], k: u32, colour_cap: u32) -> Option<Reduce
 #[must_use]
 pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) -> ReducedFrame {
     let k = k.max(2);
-    // The cut re-sorts ranges of the colour array in place; work on a copy
-    // so the shared histogram stays canonically ordered for later rungs.
-    let mut colours = histogram.colours.clone();
-
-    if colours.len() <= k as usize {
+    if histogram.colours.len() <= k as usize {
         return ReducedFrame {
             rgb: rgb.to_vec(),
-            palette_len: colours.len() as u32,
+            palette_len: histogram.colours.len() as u32,
             exact: true,
         };
     }
 
-    // Weighted median cut: repeatedly split the box with the widest colour
-    // span at the weighted median of its longest axis.
+    // Attach perceptual fixed-point XYB coordinates once per unique colour.
+    let mut colours: Vec<([u8; 3], [i32; 3], u64)> = histogram
+        .colours
+        .iter()
+        .map(|&(c, w)| (c, srgb8_to_perceptual_xyb_fp(c), w))
+        .collect();
+
+    // Perceptual XYB weighted median cut: repeatedly split the box with the
+    // widest perceptual span at the weighted median of its longest XYB axis.
     let (weight, min, max) = CutBox::of(&colours);
     let mut boxes = vec![CutBox {
         start: 0,
@@ -165,8 +188,6 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
         max,
     }];
     while boxes.len() < k as usize {
-        // The splittable box with the largest span; ties break to the lowest
-        // index. A box of one colour (span 0) cannot split.
         let Some(pick) = (0..boxes.len())
             .filter(|&i| boxes[i].end - boxes[i].start > 1)
             .max_by_key(|&i| (boxes[i].span(), usize::MAX - i))
@@ -176,12 +197,11 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
         let cut = &boxes[pick];
         let axis = cut.longest_axis();
         let slice = &mut colours[cut.start..cut.end];
-        slice.sort_unstable_by_key(|(c, _)| (c[axis], c[0], c[1], c[2]));
-        // Weighted median index, kept strictly inside the slice.
+        slice.sort_unstable_by_key(|(c, p, _)| (p[axis], c[0], c[1], c[2]));
         let half = cut.weight / 2;
         let mut acc = 0u64;
         let mut split = 1usize;
-        for (i, (_, w)) in slice.iter().enumerate() {
+        for (i, (_, _, w)) in slice.iter().enumerate() {
             acc += w;
             if acc >= half {
                 split = i + 1;
@@ -209,13 +229,14 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
         });
     }
 
-    // Each box becomes its weighted mean colour (rounded half up).
-    let palette: Vec<[u8; 3]> = boxes
+    // Each box becomes its weighted mean sRGB colour (preserving neutral greys
+    // identically) paired with its perceptual XYB coordinate for nearest remap.
+    let palette: Vec<([u8; 3], [i32; 3])> = boxes
         .iter()
         .map(|b| {
             let mut sums = [0u64; 3];
             let mut weight = 0u64;
-            for (c, w) in &colours[b.start..b.end] {
+            for (c, _, w) in &colours[b.start..b.end] {
                 for axis in 0..3 {
                     sums[axis] += u64::from(c[axis]) * w;
                 }
@@ -226,25 +247,25 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
                 clippy::cast_possible_truncation,
                 reason = "a weighted mean of u8 samples is a u8"
             )]
-            [
+            let mean_rgb = [
                 ((sums[0] + weight / 2) / weight) as u8,
                 ((sums[1] + weight / 2) / weight) as u8,
                 ((sums[2] + weight / 2) / weight) as u8,
-            ]
+            ];
+            (mean_rgb, srgb8_to_perceptual_xyb_fp(mean_rgb))
         })
         .collect();
 
-    // Nearest palette entry per unique colour (squared distance; ties break
-    // to the lowest palette index), then one remap pass over the pixels.
+    // Nearest palette entry per unique colour in perceptual XYB space.
     let mut mapping: HashMap<u32, [u8; 3]> = HashMap::with_capacity(colours.len());
-    for (c, _) in &colours {
+    for (c, cp, _) in &colours {
         let mut best = 0usize;
-        let mut best_d = u32::MAX;
-        for (i, p) in palette.iter().enumerate() {
-            let d: u32 = (0..3)
+        let mut best_d = u64::MAX;
+        for (i, (_, pp)) in palette.iter().enumerate() {
+            let d: u64 = (0..3)
                 .map(|axis| {
-                    let delta = i32::from(c[axis]) - i32::from(p[axis]);
-                    (delta * delta) as u32
+                    let delta = i64::from(cp[axis]) - i64::from(pp[axis]);
+                    (delta * delta) as u64
                 })
                 .sum();
             if d < best_d {
@@ -253,7 +274,7 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
             }
         }
         let key = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
-        mapping.insert(key, palette.get(best).copied().unwrap_or([0; 3]));
+        mapping.insert(key, palette.get(best).map_or([0; 3], |(rgb_p, _)| *rgb_p));
     }
 
     let mut out = Vec::with_capacity(rgb.len());

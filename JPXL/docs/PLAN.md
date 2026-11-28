@@ -112,8 +112,6 @@ Do not add these without a decision recorded here first:
 - Progressive / partial decoding as a feature (the syntax must parse; the
   streaming API does not exist yet)
 - GPU anything
-- Perceptual metrics, encoder rate/distortion search, effort levels
-- Splines and noise synthesis (patches likewise, until slice 8 is stable)
 
 ## Dependency decisions (AGENTS.md §6)
 
@@ -135,6 +133,24 @@ Do not add these without a decision recorded here first:
   policy above. Scalar-first still governs new code, and item 4's
   encoder-side gate stands: the encoder track admits SIMD/threading only past
   a trusted R-D baseline.
+- **Full normative encoder codec tools and perceptual/rate search (admitted
+  2026-11-28, Wave 8).** With both Modular and VarDCT reference decoders and
+  encoders verified against `jpxl-decode`, `djxl`, and `jxl-oxide`, the
+  remaining ISO/IEC 18181-1 still-image tools are admitted into `jpxl-core`,
+  `jpxl-decode` (where still gated, notably `K.4` `Splines`),
+  `jpxl-plan-render`, `jpxl-encode`, `jpxl-encode-policy`, and `jpxl`:
+  1. Near-lossless Modular (`H.4.2` closed-loop leaf `multiplier > 1` residual
+     quantization, `H.6.2` lossy Squeeze deadzoning, and `H.6.4` `DeltaPalette`
+     with perceptual XYB colour reduction);
+  2. Annex K image features (`K.2` `2x/4x/8x` non-separable min/max-clamped
+     upsampling, `K.3` `Patches` with `kReferenceOnly` Modular dictionary
+     frames, `K.4` `Splines` rendering and encoding, and `K.5` `Noise` LUT
+     synthesis);
+  3. `F.6` multi-pass progressive encoding (`num_passes >= 2` with `shift`
+     coefficient splitting);
+  4. `D.3.6` extra channels (`kAlpha` unassociated and associated in both
+     Modular and VarDCT frames, plus RGBA facade entry points and composited
+     perceptual evaluation).
 
 ## Deferred crate splits
 

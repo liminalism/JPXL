@@ -638,8 +638,11 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "fine-masking" => jpxl_encode_policy::AqMode::FineMasking,
                     "fine-uniform" => jpxl_encode_policy::AqMode::FineUniform,
                     "edge-refine" => jpxl_encode_policy::AqMode::EdgeRefine,
+                    "edge-masked" => jpxl_encode_policy::AqMode::EdgeMasked,
                     _ => {
-                        fail("`--aq-mode` needs one of: off, masking, uniform, fine-masking");
+                        fail(
+                            "`--aq-mode` needs one of: off, masking, uniform, fine-masking, edge-masked",
+                        );
                         return EXIT_ERROR;
                     }
                 });
@@ -716,8 +719,11 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "adaptive" => jpxl_encode_policy::EpfSharpnessMode::Adaptive(
                         jpxl_encode_policy::AdaptiveSharpness::default(),
                     ),
+                    "edge-border" => jpxl_encode_policy::EpfSharpnessMode::EdgeAndBorderAdaptive,
                     _ => {
-                        fail("`--epf-sharpness` needs one of: zero, uniform7, adaptive");
+                        fail(
+                            "`--epf-sharpness` needs one of: zero, uniform7, adaptive, edge-border",
+                        );
                         return EXIT_ERROR;
                     }
                 });
@@ -3495,7 +3501,10 @@ mod cli_tests {
         assert!(header.contains("\"schema\":\"jpxl.analysis-atlas/1\""));
         assert!(header.contains("\"grid_width\":2"));
         assert!(header.contains("\"grid_height\":2"));
-        assert!(header.contains("\"atom_bytes\":128"));
+        let expected_atom_bytes =
+            core::mem::size_of::<jpxl_encode_policy::DiagnosticAtomFeatures>()
+                + core::mem::size_of::<jpxl_encode_policy::AtomFeatures>();
+        assert!(header.contains(&format!("\"atom_bytes\":{expected_atom_bytes}")));
         assert!(rows.get(1).expect("first atom").contains("\"x\":0,\"y\":0"));
         assert!(rows.get(4).expect("last atom").contains("\"x\":1,\"y\":1"));
 

@@ -96,7 +96,73 @@ impl Histogram {
                 counts.len()
             ));
         }
-        Self::from_probabilities(normalize(counts, table_size)?, log_alphabet_size)
+        let base_probs = normalize(counts, table_size)?;
+        let base = Self::from_probabilities(base_probs, log_alphabet_size)?;
+        let used = counts.iter().filter(|&&c| c != 0).count();
+        if used < 3 {
+            return Ok(base);
+        }
+        Ok(Self::select_rd_shift(
+            counts,
+            table_size,
+            log_alphabet_size,
+            base,
+        ))
+    }
+
+    /// Evaluates coarser `shift` quantizations against `base` by exact
+    /// `header_bits + sum_i count_i * log2(4096 / p_i)` cost.
+    fn select_rd_shift(
+        counts: &[u64],
+        table_size: usize,
+        log_alphabet_size: u32,
+        base: Self,
+    ) -> Self {
+        let cost_of = |hist: &Self| -> Option<f64> {
+            let mut probe = BitWriter::counting();
+            hist.write(&mut probe).ok()?;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "bit and symbol counts fit comfortably in f64"
+            )]
+            let mut total = probe.bit_len() as f64;
+            let scale = f64::from(PROBABILITY_TOTAL);
+            for (i, &c) in counts.iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                let p = hist.probabilities.get(i).copied().unwrap_or(0);
+                if p == 0 {
+                    return None;
+                }
+                #[allow(clippy::cast_precision_loss, reason = "counts fit comfortably in f64")]
+                {
+                    total += (c as f64) * (scale / f64::from(p)).log2();
+                }
+            }
+            Some(total)
+        };
+
+        let Some(mut best_cost) = cost_of(&base) else {
+            return base;
+        };
+        let mut best = base.clone();
+
+        for shift in 0..MAX_SHIFT {
+            let Some(probs) = quantize_for_shift(base.probabilities(), table_size, shift) else {
+                continue;
+            };
+            let Ok(candidate) = Self::from_probabilities(probs, log_alphabet_size) else {
+                continue;
+            };
+            if let Some(cost) = cost_of(&candidate)
+                && cost + 1e-9 < best_cost
+            {
+                best_cost = cost;
+                best = candidate;
+            }
+        }
+        best
     }
 
     /// Wraps probabilities that already sum to [`PROBABILITY_TOTAL`].
@@ -295,25 +361,48 @@ impl Histogram {
         write_shift(w, shift)?;
         write_u8(w, self.alphabet_size - 3)?;
 
-        // C.2.5 reads every logarithmic count first, then every refinement
-        // field, so the two loops must stay separate.
-        for &code in &logcounts {
-            write_logcount(w, code)?;
+        // C.2.5 reads every logarithmic count first (allowing lc == 13 RLE
+        // escapes for runs of >= 4 identical probabilities not crossing
+        // omit_pos), then every refinement field outside RLE runs.
+        let head = self
+            .probabilities
+            .get(..self.alphabet_size)
+            .unwrap_or_default();
+        let rle_runs = plan_logcount_rle(head, &logcounts, omit_pos, shift);
+        let mut i = 0usize;
+        while i < logcounts.len() {
+            let run_len = rle_runs.get(i).copied().unwrap_or(0);
+            if run_len >= 4 {
+                write_logcount(w, 13)?;
+                write_u8(w, run_len - 4)?;
+                i += run_len;
+            } else {
+                let code = logcounts.get(i).copied().unwrap_or(0);
+                write_logcount(w, code)?;
+                i += 1;
+            }
         }
-        for (i, &code) in logcounts.iter().enumerate() {
-            if i == omit_pos || code < 2 {
+        let mut i = 0usize;
+        while i < logcounts.len() {
+            let run_len = rle_runs.get(i).copied().unwrap_or(0);
+            if run_len >= 4 {
+                i += run_len;
                 continue;
             }
-            let p = self.probability(u32::try_from(i).unwrap_or(u32::MAX));
-            let bitcount = refinement_bits(shift, code);
-            let granularity = 1u32 << (code - 1 - bitcount);
-            let residue = p - (1u32 << (code - 1));
-            if !residue.is_multiple_of(granularity) {
-                return Err(encode_error!(
-                    "C.2.5: D[{i}] = {p} is not representable at shift {shift}"
-                ));
+            let code = logcounts.get(i).copied().unwrap_or(0);
+            if i != omit_pos && code >= 2 {
+                let p = self.probability(u32::try_from(i).unwrap_or(u32::MAX));
+                let bitcount = refinement_bits(shift, code);
+                let granularity = 1u32 << (code - 1 - bitcount);
+                let residue = p - (1u32 << (code - 1));
+                if !residue.is_multiple_of(granularity) {
+                    return Err(encode_error!(
+                        "C.2.5: D[{i}] = {p} is not representable at shift {shift}"
+                    ));
+                }
+                w.write_bits(bitcount, residue / granularity)?;
             }
-            w.write_bits(bitcount, residue / granularity)?;
+            i += 1;
         }
         Ok(())
     }
@@ -524,6 +613,132 @@ fn set(v: &mut [u32], i: usize, value: u32) -> Result<()> {
     Ok(())
 }
 
+/// Exact bit cost of `write_u8(value)`.
+fn u8_bit_cost(value: usize) -> u32 {
+    if value == 0 {
+        1
+    } else {
+        let v = u32::try_from(value).unwrap_or(255);
+        let n = bit_width(v) - 1;
+        4 + n
+    }
+}
+
+/// Plans `lc == 13` RLE run lengths at start indices where RLE is legal and
+/// strictly cheaper than literal logcounts + refinement bits.
+fn plan_logcount_rle(probs: &[u32], logcounts: &[u32], omit_pos: usize, shift: u32) -> Vec<usize> {
+    let n = logcounts.len();
+    let mut runs = vec![0usize; n];
+    let escape_bits = LOGCOUNT_CODE.get(13).map_or(7, |&(len, _)| len);
+    let mut i = 0usize;
+    while i < n {
+        if i == omit_pos {
+            i += 1;
+            continue;
+        }
+        let target_p = probs.get(i).copied().unwrap_or(0);
+        // C.2.5's second pass sets `prev = d[i - 1]` (or 0 at i == 0), while
+        // `d[omit_pos]` is still 0 during that pass. Require `i - 1 != omit_pos`
+        // so `prev` matches `target_p` unconditionally.
+        let prev_matches = if i == 0 {
+            target_p == 0
+        } else {
+            i - 1 != omit_pos && probs.get(i - 1).copied() == Some(target_p)
+        };
+        if !prev_matches {
+            i += 1;
+            continue;
+        }
+        let mut len = 0usize;
+        while i + len < n && len < 259 {
+            let idx = i + len;
+            if idx == omit_pos || probs.get(idx).copied() != Some(target_p) {
+                break;
+            }
+            len += 1;
+        }
+        if len >= 4 {
+            let code = logcounts.get(i).copied().unwrap_or(0);
+            let sym_lc_bits = LOGCOUNT_CODE.get(code as usize).map_or(8, |&(l, _)| l);
+            let sym_ref_bits = if code >= 2 {
+                refinement_bits(shift, code)
+            } else {
+                0
+            };
+            let literal_bits = u32::try_from(len)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(sym_lc_bits + sym_ref_bits);
+            let rle_bits = escape_bits + u8_bit_cost(len - 4);
+            if rle_bits < literal_bits {
+                if let Some(slot) = runs.get_mut(i) {
+                    *slot = len;
+                }
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    runs
+}
+
+/// Quantizes `base_probs` onto probabilities exactly representable at `shift`,
+/// preserving positive mass for every nonzero entry and the omitted-symbol rule.
+fn quantize_for_shift(base_probs: &[u32], table_size: usize, shift: u32) -> Option<Vec<u32>> {
+    let alphabet_size = base_probs.iter().rposition(|&p| p != 0)? + 1;
+    if alphabet_size < 3 {
+        return None;
+    }
+    let head = base_probs.get(..alphabet_size)?;
+    let mut base_lc = Vec::with_capacity(alphabet_size);
+    for &p in head {
+        let c = bit_width(p);
+        if c >= 13 {
+            return None;
+        }
+        base_lc.push(c);
+    }
+    let omit = omit_pos(&base_lc).ok()?;
+
+    let mut out = vec![0u32; table_size];
+    let mut sum_other = 0u32;
+    for (i, &p) in head.iter().enumerate() {
+        if i == omit || p == 0 {
+            continue;
+        }
+        let code = bit_width(p);
+        let q = if code < 2 {
+            1
+        } else {
+            let bitcount = refinement_bits(shift, code);
+            let gran = 1u32 << (code - 1 - bitcount);
+            let base_pow = 1u32 << (code - 1);
+            let upper = (1u32 << code) - gran;
+            let rounded = base_pow + ((p - base_pow + (gran >> 1)) / gran) * gran;
+            rounded.min(upper).max(1)
+        };
+        *out.get_mut(i)? = q;
+        sum_other = sum_other.checked_add(q)?;
+    }
+    if sum_other >= PROBABILITY_TOTAL {
+        return None;
+    }
+    let omit_p = PROBABILITY_TOTAL - sum_other;
+    if omit_p == 0 || bit_width(omit_p) >= 13 {
+        return None;
+    }
+    *out.get_mut(omit)? = omit_p;
+
+    // Verify omit remains the first maximum logcount so C.2.5 omits the exact
+    // symbol that absorbed the remainder.
+    let new_head = out.get(..alphabet_size)?;
+    let new_lc: Vec<u32> = new_head.iter().map(|&p| bit_width(p)).collect();
+    if omit_pos(&new_lc).ok()? != omit {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 // Test code: an out-of-range index is a failed assertion rather than an attack
 // surface, and the casts are on values these tests chose themselves.
@@ -678,5 +893,31 @@ mod tests {
             assert_eq!(read as usize, value);
         }
         assert!(write_u8(&mut BitWriter::new(), 256).is_err());
+    }
+
+    #[test]
+    fn sparse_general_histogram_uses_rle_and_round_trips() {
+        let mut probs = vec![0u32; 256];
+        probs[0] = 3000;
+        probs[1] = 1000;
+        probs[200] = 96;
+        let h = Histogram::from_probabilities(probs, 8).expect("valid");
+        let bits = round_trip(&h);
+        // Without lc == 13 RLE, 198 zero entries cost >= 396 bits alone.
+        assert!(
+            bits < 120,
+            "lc == 13 RLE should compress the 198-zero gap, got {bits} bits"
+        );
+    }
+
+    #[test]
+    fn small_sample_census_picks_compact_rd_shift() {
+        let counts = vec![45u64, 19, 11, 7, 5, 3, 2, 1];
+        let h = Histogram::from_counts(&counts, 5).expect("normalizes");
+        let bits = round_trip(&h);
+        assert!(
+            bits < 80,
+            "R-D shift should keep small-census header compact, got {bits}"
+        );
     }
 }

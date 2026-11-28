@@ -478,6 +478,40 @@ fn decimated_render_is_deterministic_and_tracks_the_canonical_downscale() {
     );
 }
 
+/// Wave 5: verifies that `PlanRenderer` matches `jpxl-decode` across internal
+/// LF-group seams (`2112 × 2080` = 4 LF groups) when I.5.2 adaptive LF
+/// smoothing, custom I.2.4 `DequantMatrices`, and 2-step `EdgeAndBorderAdaptive`
+/// EPF are all active simultaneously.
+#[test]
+fn adaptive_lf_smoothing_and_custom_dequant_match_the_decoder_across_lf_group_seams() {
+    let (w, h) = (2112u32, 2080u32);
+    let rgb = synthetic_rgb8(w, h, 31);
+    let frame = PreparedFrame::from_srgb8(w, h, &rgb).unwrap();
+    let mut request = fixed_quantizer_request(
+        RestorationDecision {
+            gaborish: true,
+            epf_iters: 2,
+        },
+        EpfSharpnessMode::EdgeAndBorderAdaptive,
+    );
+    request.budget.cover_mode = jpxl_encode_policy::CoverMode::FixedDct8x8;
+    request.adaptive_lf_smoothing = true;
+    request.dequant_matrices = jpxl_encode_policy::DequantMatrixMode::HighFidelity;
+    let plan = plan_frame(&frame, &request).unwrap();
+    assert_eq!(plan.plan().spatial.lf_groups.len(), 4);
+    assert!(plan.plan().spatial.lf.adaptive_smoothing);
+    assert!(plan.plan().spatial.dequant_matrices.is_some());
+
+    let bytes = emit_codestream(&plan).unwrap().bytes;
+    let (dw, dh, decoded) = decode_planes(&bytes);
+    assert_eq!((dw, dh), (w, h));
+    let rendered = render(&plan);
+    assert_parity(
+        "multi-lf-group-smooth-custom-dm",
+        &compare("multi-lf-group-smooth-custom-dm", &rendered, &decoded, 8),
+    );
+}
+
 /// Wall time of one 4 MP render under the production Balanced policy.
 /// Run with `cargo test --release -p jpxl-plan-render --test parity -- --ignored --nocapture timing`.
 #[test]

@@ -85,9 +85,13 @@ pub fn linear_srgb_to_xyb(rgb: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = rgb;
     let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
 
-    let lm = ml[0] * r + ml[1] * g + ml[2] * b + OPSIN_BIAS;
-    let mm_ = mm[0] * r + mm[1] * g + mm[2] * b + OPSIN_BIAS;
-    let sm = ms[0] * r + ms[1] * g + ms[2] * b + OPSIN_BIAS;
+    let lm0 = ml[0] * r + ml[1] * g + ml[2] * b;
+    let mm0 = mm[0] * r + mm[1] * g + mm[2] * b;
+    let sm0 = ms[0] * r + ms[1] * g + ms[2] * b;
+
+    let lm = (if lm0 < 0.0 { 0.0 } else { lm0 }) + OPSIN_BIAS;
+    let mm_ = (if mm0 < 0.0 { 0.0 } else { mm0 }) + OPSIN_BIAS;
+    let sm = (if sm0 < 0.0 { 0.0 } else { sm0 }) + OPSIN_BIAS;
 
     let lg = crate::simd::reproducible_cbrt(lm) - OPSIN_BIAS_CBRT;
     let mg = crate::simd::reproducible_cbrt(mm_) - OPSIN_BIAS_CBRT;
@@ -180,6 +184,7 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub(super) fn linear_srgb_to_xyb_planes_avx2(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
         let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
+        let zero = F32x8::splat(0.0);
         let bias = F32x8::splat(OPSIN_BIAS);
         let bias_c = F32x8::splat(OPSIN_BIAS_CBRT);
         let half = F32x8::splat(0.5);
@@ -213,7 +218,10 @@ mod avx2 {
             let rv = F32x8::load(rs);
             let gv = F32x8::load(gs);
             let bv = F32x8::load(bs);
-            let mix = |row: &[F32x8; 3]| row[0] * rv + row[1] * gv + row[2] * bv + bias;
+            let mix = |row: &[F32x8; 3]| {
+                let raw = row[0] * rv + row[1] * gv + row[2] * bv;
+                raw.cmp_lt(zero).blend(zero, raw) + bias
+            };
             let lm = mix(&m[0]);
             let mm_ = mix(&m[1]);
             let sm = mix(&m[2]);
@@ -245,9 +253,11 @@ mod avx2 {
 
 #[cfg(feature = "simd")]
 fn linear_srgb_to_xyb_planes_simd(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    use crate::simd::F32Vec;
     use wide::f32x4;
     let n = r.len();
     let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
+    let zero = f32x4::splat(0.0);
     let bias = f32x4::splat(OPSIN_BIAS);
     let bias_c = f32x4::splat(OPSIN_BIAS_CBRT);
     let half = f32x4::splat(0.5);
@@ -271,12 +281,16 @@ fn linear_srgb_to_xyb_planes_simd(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
             b.get(i + 2).copied().unwrap_or(0.0),
             b.get(i + 3).copied().unwrap_or(0.0),
         ]);
-        let lm =
-            f32x4::splat(ml[0]) * rv + f32x4::splat(ml[1]) * gv + f32x4::splat(ml[2]) * bv + bias;
-        let mm_ =
-            f32x4::splat(mm[0]) * rv + f32x4::splat(mm[1]) * gv + f32x4::splat(mm[2]) * bv + bias;
-        let sm =
-            f32x4::splat(ms[0]) * rv + f32x4::splat(ms[1]) * gv + f32x4::splat(ms[2]) * bv + bias;
+        let clamp_bias = |raw: f32x4| F32Vec::cmp_lt(raw, zero).blend(zero, raw) + bias;
+        let lm = clamp_bias(
+            f32x4::splat(ml[0]) * rv + f32x4::splat(ml[1]) * gv + f32x4::splat(ml[2]) * bv,
+        );
+        let mm_ = clamp_bias(
+            f32x4::splat(mm[0]) * rv + f32x4::splat(mm[1]) * gv + f32x4::splat(mm[2]) * bv,
+        );
+        let sm = clamp_bias(
+            f32x4::splat(ms[0]) * rv + f32x4::splat(ms[1]) * gv + f32x4::splat(ms[2]) * bv,
+        );
         // The software-defined scalar cbrt per lane keeps this fallback
         // identical to both linear_srgb_to_xyb and the AVX2 path.
         let lma = lm.to_array();
@@ -1151,5 +1165,22 @@ mod tests {
         let got2 = swapped.convert([0.25, 0.75, -0.5]);
         assert!((got2[0] - 0.125).abs() < 1e-6, "{got2:?}");
         assert!((got2[1] - 1.0).abs() < 1e-6, "{got2:?}");
+    }
+
+    #[test]
+    fn negative_cone_absorbances_clamp_smoothly_without_cbrt_singularity() {
+        let mut prev_y = f32::NEG_INFINITY;
+        for step in -50i32..=50 {
+            let v = step as f32 * 0.001;
+            let [x, y, b] = linear_srgb_to_xyb([v, v, v]);
+            assert!(x.abs() < 1e-6, "neutral {v} produced X = {x}");
+            if step <= 0 {
+                assert!(y.abs() < 1e-6, "clamped negative {v} produced Y = {y}");
+                assert!(b.abs() < 1e-6, "clamped negative {v} produced B = {b}");
+            } else {
+                assert!(y >= prev_y, "Y decreased at {v}: {prev_y} -> {y}");
+            }
+            prev_y = y;
+        }
     }
 }

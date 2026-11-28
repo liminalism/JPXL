@@ -208,7 +208,9 @@ fn balanced_anchor_is_exact_and_decodable() {
     assert!(outcome.stats.structural_builds <= 2);
     assert!(outcome.stats.full_prices <= 4);
     assert!(outcome.stats.exact_candidates <= 6);
-    assert_eq!(outcome.stats.candidate_allocations, 3);
+    // Extended 27-transform cover preallocates the 10 common square and
+    // rectangular families once per LF group (`PREALLOC_EXTENDED_FAMILIES`).
+    assert_eq!(outcome.stats.candidate_allocations, 10);
 }
 
 #[cfg(feature = "anchor-sketch")]
@@ -424,13 +426,13 @@ fn a_target_no_quantizer_can_reach_is_refused_with_its_floor() {
         height,
         &source,
         &EncodeRequest::defaults(),
-        RateTarget::Bytes(64),
+        RateTarget::Bytes(24),
     )
-    .expect_err("64 bytes cannot hold the headers, the TOC and a frame");
+    .expect_err("24 bytes cannot hold the headers, the TOC and a frame");
     match err {
         PolicyError::TargetUnreachable { target, floor } => {
-            assert_eq!(target, 64);
-            assert!(floor > 64, "the floor {floor} must exceed the target");
+            assert_eq!(target, 24);
+            assert!(floor > 24, "the floor {floor} must exceed the target");
             // The bounded controller priced the actual floor rung; this is
             // writer evidence, not an arithmetic size estimate.
             let mut request = EncodeRequest::defaults();
@@ -694,6 +696,28 @@ fn the_trace_describes_the_search_that_actually_happened() {
             && s.quantizer == outcome.chosen
             && s.bytes == outcome.achieved()
     }));
+}
+
+#[test]
+fn low_bpp_rate_search_probes_floor_before_declaring_unreachable() {
+    let (width, height) = (300u32, 260u32);
+    let source = test_image(width, height);
+    let target = RateTarget::BitsPerPixel(0.03);
+    let target_bytes = target.bytes_for(width, height);
+    let request = EncodeRequest::for_target(target);
+    match encode_srgb8_to_target(width, height, &source, &request, target) {
+        Ok(outcome) => {
+            assert!(outcome.achieved() <= target_bytes);
+            assert!(decode(&outcome.codestream, &Limits::default()).is_ok());
+        }
+        Err(PolicyError::TargetUnreachable { floor, .. }) => {
+            assert!(
+                floor > target_bytes,
+                "TargetUnreachable reported floor {floor} <= target {target_bytes}"
+            );
+        }
+        Err(other) => panic!("unexpected error at 0.03 bpp: {other}"),
+    }
 }
 
 #[test]

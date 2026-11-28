@@ -49,48 +49,101 @@
 pub mod palette;
 pub mod squeeze;
 
-pub use palette::{MAX_PALETTE_COLOURS, PaletteForward, PaletteParams, try_exact_palette};
-pub use squeeze::{horiz_fsqueeze, tendency, vert_fsqueeze};
+pub use palette::{
+    DELTA_PALETTE_72, MAX_PALETTE_COLOURS, MAX_SPEC_PALETTE_COLOURS, PaletteForward, PaletteParams,
+    try_delta_palette, try_exact_palette, try_exact_palette_up_to,
+};
+pub use squeeze::{
+    default_lossy_squeeze_tree, default_squeeze_tree, horiz_fsqueeze, tendency, vert_fsqueeze,
+};
 
 use jpxl_bitstream::{BitWriter, U32Dist, U32Spec};
+use jpxl_core::modular_weighted::WpHeader;
 use jpxl_entropy::HybridUintConfig;
 use jpxl_entropy::encode::{
-    CodingMode, EncoderPlan, EntropyTables, Lz77EncodeParams, SymbolEncoder, TokenCensus,
+    CodingMode, ContextMap, ContextMapForm, EncoderPlan, EntropyTables, Lz77EncodeParams,
+    SymbolEncoder, TokenCensus,
 };
 
 use crate::entropy::{TREE_CODE, pack_signed};
 use crate::error::{EncodeError, Result};
 use crate::frame::Geometry;
 
-/// Table H.3 predictor indices this track can emit.
+/// All fourteen Table H.3 predictor indices (18181-1 H.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Predictor {
-    /// Always 0.
+    /// 0: Always 0.
     Zero = 0,
-    /// West neighbour.
+    /// 1: West neighbour (`W`).
     West = 1,
-    /// North neighbour.
+    /// 2: North neighbour (`N`).
     North = 2,
-    /// Average of west and north.
+    /// 3: `(W + N) Idiv 2`.
     AverageWestNorth = 3,
-    /// Select (edge-aware).
+    /// 4: `abs(N - NW) < abs(W - NW) ? W : N`.
     Select = 4,
-    /// Gradient (clamped W+N−NW).
+    /// 5: `clamp(W + N - NW, min(W, N), max(W, N))`.
     Gradient = 5,
-    /// Self-correcting (H.5), via the shared `jpxl_core::modular_weighted`
-    /// state machine. Unlike every other variant, this is stateful and
-    /// order-dependent (H.5.1: invoked every sample, in raster order,
-    /// unconditionally) -- see [`collect_plane_residuals_weighted`] and
-    /// [`MaTree::contains_predictor`].
+    /// 6: Self-correcting (H.5), `(prediction + 3) >> 3`.
     Weighted = 6,
+    /// 7: North-east neighbour (`NE`).
+    NorthEast = 7,
+    /// 8: North-west neighbour (`NW`).
+    NorthWest = 8,
+    /// 9: Two-west neighbour (`WW`).
+    WestWest = 9,
+    /// 10: `(W + NW) Idiv 2`.
+    AverageWestNorthWest = 10,
+    /// 11: `(N + NW) Idiv 2`.
+    AverageNorthNorthWest = 11,
+    /// 12: `(N + NE) Idiv 2`.
+    AverageNorthNorthEast = 12,
+    /// 13: `(6*N - 2*NN + 7*W + WW + NEE + 3*NE + 8) Idiv 16`.
+    AverageAll = 13,
 }
 
 impl Predictor {
+    /// All 14 Table H.3 predictors in index order.
+    pub const ALL: [Self; 14] = [
+        Self::Zero,
+        Self::West,
+        Self::North,
+        Self::AverageWestNorth,
+        Self::Select,
+        Self::Gradient,
+        Self::Weighted,
+        Self::NorthEast,
+        Self::NorthWest,
+        Self::WestWest,
+        Self::AverageWestNorthWest,
+        Self::AverageNorthNorthWest,
+        Self::AverageNorthNorthEast,
+        Self::AverageAll,
+    ];
+
     /// The Table H.3 index written into the MA leaf.
     #[must_use]
     pub const fn index(self) -> u32 {
         self as u32
+    }
+
+    /// Whether `predict` always stays on an integer multiple of `G` whenever
+    /// every neighbour sample is a multiple of `G` (true for pure neighbour
+    /// selection and integer linear combinations without division).
+    #[must_use]
+    pub const fn preserves_lattice_step(self) -> bool {
+        matches!(
+            self,
+            Self::Zero
+                | Self::West
+                | Self::North
+                | Self::Select
+                | Self::Gradient
+                | Self::NorthEast
+                | Self::NorthWest
+                | Self::WestWest
+        )
     }
 }
 
@@ -112,37 +165,124 @@ pub enum MaNode {
         /// Child when the test is false.
         right: Box<MaNode>,
     },
-    /// Terminal residual context.
+    /// Terminal residual context (`UnpackSigned(tok) * multiplier + offset + pred`).
     Leaf {
         /// Table H.3 predictor for this leaf.
         predictor: Predictor,
+        /// Additive leaf offset (H.4.2 context 3); `0` by default.
+        offset: i32,
+        /// Positive step multiplier (H.4.2 contexts 4–5); `1` by default.
+        multiplier: u32,
         /// Residual context id (0..num_leaves).
         ctx_id: usize,
     },
 }
 
-/// MA tree this track can emit (H.4.2).
-///
-/// Supports an arbitrary full binary tree of property splits with a Table H.3
-/// predictor per leaf. Policy (`lossless::plan_for`) grows the tree under
-/// depth/leaf caps by exact residual+tree bit cost.
+/// MA tree this track can emit (H.4.2), together with its Table H.5 `WPHeader`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaTree {
     root: MaNode,
     num_leaves: usize,
+    wp_header: WpHeader,
+}
+
+/// Context passed to MA-tree property evaluation (`GetProperties`, H.4.1).
+#[derive(Debug, Clone, Copy)]
+pub struct PropertyEnv {
+    /// Property 0: 0-based channel index inside the active Modular sub-bitstream.
+    pub local_channel: u32,
+    /// Property 1: H.4.1 sub-bitstream index.
+    pub stream_index: u32,
+    /// Active rectangle width (bounds `NE`/`NEE` edge substitution).
+    pub width: u32,
+    /// Property 15: H.5.1 `max_error` (`0` when Weighted state is inactive).
+    pub max_error: i32,
+}
+
+impl PropertyEnv {
+    /// Default single-channel, stream-0 environment for unit tests.
+    #[must_use]
+    pub const fn standalone(width: u32) -> Self {
+        Self {
+            local_channel: 0,
+            stream_index: 0,
+            width,
+            max_error: 0,
+        }
+    }
+}
+
+/// Validates that `multiplier` is representable under H.4.2's
+/// `(mul_bits + 1) << mul_log` encoding (`1..=i32::MAX as u32`).
+fn check_leaf_multiplier(multiplier: u32) -> Result<(u32, u32)> {
+    if multiplier == 0 || multiplier > i32::MAX as u32 {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "MA leaf multiplier",
+            value: i64::from(multiplier),
+        });
+    }
+    let mul_log = multiplier.trailing_zeros();
+    if mul_log > 30 {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "MA leaf mul_log",
+            value: i64::from(mul_log),
+        });
+    }
+    let mul_bits = (multiplier >> mul_log).saturating_sub(1);
+    let max_bits = (1u32 << (31 - mul_log)).saturating_sub(2);
+    if mul_bits > max_bits {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "MA leaf mul_bits",
+            value: i64::from(mul_bits),
+        });
+    }
+    Ok((mul_log, mul_bits))
 }
 
 impl MaTree {
-    /// Single leaf → one residual context.
+    /// Builds an [`MaTree`] from an arbitrary root node, assigning BFS `ctx_id`s.
+    #[must_use]
+    pub fn from_root(root: MaNode) -> Self {
+        let (root, num_leaves) = reassign_ctx_ids_bfs(root);
+        Self {
+            root,
+            num_leaves,
+            wp_header: WpHeader::default_wp(),
+        }
+    }
+
+    /// Single leaf → one residual context (`offset = 0, multiplier = 1`).
     #[must_use]
     pub fn single_leaf(predictor: Predictor) -> Self {
         Self {
             root: MaNode::Leaf {
                 predictor,
+                offset: 0,
+                multiplier: 1,
                 ctx_id: 0,
             },
             num_leaves: 1,
+            wp_header: WpHeader::default_wp(),
         }
+    }
+
+    /// Single leaf with explicit `offset` and `multiplier` (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::ValueOutOfRange`] if `multiplier` is outside H.4.2's range.
+    pub fn single_leaf_scaled(predictor: Predictor, offset: i32, multiplier: u32) -> Result<Self> {
+        check_leaf_multiplier(multiplier)?;
+        Ok(Self {
+            root: MaNode::Leaf {
+                predictor,
+                offset,
+                multiplier,
+                ctx_id: 0,
+            },
+            num_leaves: 1,
+            wp_header: WpHeader::default_wp(),
+        })
     }
 
     /// Root decision with the same predictor on both leaves (ctx 0 left, 1 right).
@@ -159,23 +299,41 @@ impl MaTree {
         left_predictor: Predictor,
         right_predictor: Predictor,
     ) -> Self {
-        let mut tree = Self {
-            root: MaNode::Decision {
-                property,
-                value,
-                left: Box::new(MaNode::Leaf {
-                    predictor: left_predictor,
-                    ctx_id: 0,
-                }),
-                right: Box::new(MaNode::Leaf {
-                    predictor: right_predictor,
-                    ctx_id: 1,
-                }),
-            },
-            num_leaves: 2,
-        };
-        tree.reassign_ctx_ids();
-        tree
+        Self::from_root(MaNode::Decision {
+            property,
+            value,
+            left: Box::new(MaNode::Leaf {
+                predictor: left_predictor,
+                offset: 0,
+                multiplier: 1,
+                ctx_id: 0,
+            }),
+            right: Box::new(MaNode::Leaf {
+                predictor: right_predictor,
+                offset: 0,
+                multiplier: 1,
+                ctx_id: 1,
+            }),
+        })
+    }
+
+    /// Attaches custom Table H.5 self-correcting predictor parameters.
+    #[must_use]
+    pub fn with_wp_header(mut self, wp_header: WpHeader) -> Self {
+        self.wp_header = wp_header;
+        self
+    }
+
+    /// The Table H.5 `WPHeader` bundle carried by this tree.
+    #[must_use]
+    pub const fn wp_header(&self) -> &WpHeader {
+        &self.wp_header
+    }
+
+    /// Root node reference.
+    #[must_use]
+    pub const fn root(&self) -> &MaNode {
+        &self.root
     }
 
     /// Number of residual contexts (= leaf count).
@@ -208,7 +366,8 @@ impl MaTree {
         first_leaf(&self.root)
     }
 
-    /// Leaf context for the sample at rectangle-relative `(x, y)`.
+    /// Leaf context for the sample at rectangle-relative `(x, y)` under a
+    /// standalone environment (`width = u32::MAX`, `local_channel = 0`, `stream_index = 0`).
     #[must_use]
     pub fn context(&self, at: &impl Fn(u32, u32) -> i64, x: u32, y: u32) -> usize {
         self.leaf_at(at, x, y).0
@@ -217,30 +376,49 @@ impl MaTree {
     /// `(ctx_id, predictor)` for the sample at rectangle-relative `(x, y)`.
     #[must_use]
     pub fn leaf_at(&self, at: &impl Fn(u32, u32) -> i64, x: u32, y: u32) -> (usize, Predictor) {
+        let (ctx, pred, _, _) = self.leaf_full_at(at, x, y, PropertyEnv::standalone(u32::MAX));
+        (ctx, pred)
+    }
+
+    /// Full `(ctx_id, predictor, offset, multiplier)` under `env` at `(x, y)`.
+    #[must_use]
+    pub fn leaf_full_at(
+        &self,
+        at: &impl Fn(u32, u32) -> i64,
+        x: u32,
+        y: u32,
+        env: PropertyEnv,
+    ) -> (usize, Predictor, i32, u32) {
         fn walk(
             node: &MaNode,
             at: &impl Fn(u32, u32) -> i64,
             x: u32,
             y: u32,
-        ) -> (usize, Predictor) {
-            match node {
-                MaNode::Leaf { predictor, ctx_id } => (*ctx_id, *predictor),
+            env: PropertyEnv,
+        ) -> (usize, Predictor, i32, u32) {
+            match *node {
+                MaNode::Leaf {
+                    predictor,
+                    offset,
+                    multiplier,
+                    ctx_id,
+                } => (ctx_id, predictor, offset, multiplier.max(1)),
                 MaNode::Decision {
                     property,
                     value,
-                    left,
-                    right,
+                    ref left,
+                    ref right,
                 } => {
-                    let p = property_value(at, x, y, *property);
-                    if p > *value {
-                        walk(left, at, x, y)
+                    let p = property_value_with_env(at, x, y, property, env);
+                    if p > value {
+                        walk(left, at, x, y, env)
                     } else {
-                        walk(right, at, x, y)
+                        walk(right, at, x, y, env)
                     }
                 }
             }
         }
-        walk(&self.root, at, x, y)
+        walk(&self.root, at, x, y, env)
     }
 
     /// Breadth-first list of leaf predictors (ctx order).
@@ -249,7 +427,9 @@ impl MaTree {
         let mut out = vec![Predictor::Zero; self.num_leaves];
         fn collect(node: &MaNode, out: &mut [Predictor]) {
             match node {
-                MaNode::Leaf { predictor, ctx_id } => {
+                MaNode::Leaf {
+                    predictor, ctx_id, ..
+                } => {
                     if let Some(slot) = out.get_mut(*ctx_id) {
                         *slot = *predictor;
                     }
@@ -265,14 +445,6 @@ impl MaTree {
     }
 
     /// Whether any leaf uses `predictor`.
-    ///
-    /// The one case this matters for today is [`Predictor::Weighted`]: unlike
-    /// every other predictor, H.5.1 requires its state to be advanced for
-    /// **every** sample of the scan, unconditionally, regardless of which
-    /// leaf a given sample lands in (see [`collect_plane_residuals_weighted`]).
-    /// Residual collection checks this once per tree to decide whether that
-    /// full sequential walk is needed, instead of the cheaper order-
-    /// independent paths every other predictor allows.
     #[must_use]
     pub fn contains_predictor(&self, predictor: Predictor) -> bool {
         fn any(node: &MaNode, predictor: Predictor) -> bool {
@@ -284,6 +456,40 @@ impl MaTree {
             }
         }
         any(&self.root, predictor)
+    }
+
+    /// Whether evaluating this tree requires running H.5's `WeightedState` on
+    /// every sample in raster order (true when any leaf selects
+    /// [`Predictor::Weighted`] OR any decision node tests Table H.4 property
+    /// `15`, `max_error`).
+    #[must_use]
+    pub fn uses_weighted_state(&self) -> bool {
+        fn any(node: &MaNode) -> bool {
+            match node {
+                MaNode::Leaf { predictor, .. } => *predictor == Predictor::Weighted,
+                MaNode::Decision {
+                    property,
+                    left,
+                    right,
+                    ..
+                } => *property == 15 || any(left) || any(right),
+            }
+        }
+        any(&self.root)
+    }
+
+    /// Whether any leaf carries a non-trivial `offset != 0` or `multiplier != 1`.
+    #[must_use]
+    pub fn has_scaled_leaf(&self) -> bool {
+        fn any(node: &MaNode) -> bool {
+            match node {
+                MaNode::Leaf {
+                    offset, multiplier, ..
+                } => *offset != 0 || *multiplier != 1,
+                MaNode::Decision { left, right, .. } => any(left) || any(right),
+            }
+        }
+        any(&self.root)
     }
 
     /// Replaces the leaf with `ctx_id` by a decision whose children are leaves.
@@ -318,6 +524,7 @@ impl MaTree {
         let mut tree = Self {
             root,
             num_leaves: self.num_leaves + 1,
+            wp_header: self.wp_header,
         };
         tree.reassign_ctx_ids();
         Ok(tree)
@@ -340,6 +547,49 @@ impl MaTree {
         Ok(Self {
             root,
             num_leaves: self.num_leaves,
+            wp_header: self.wp_header,
+        })
+    }
+
+    /// Sets `(offset, multiplier)` on every leaf, replacing any non-lattice
+    /// averaging predictor with [`Predictor::Gradient`] when `multiplier > 1` so
+    /// multi-leaf learned trees keep their context splits on lattice-stepped planes.
+    pub fn with_lattice_multipliers(&self, offset: i32, multiplier: u32) -> Result<Self> {
+        check_leaf_multiplier(multiplier)?;
+        fn apply(node: &MaNode, offset: i32, multiplier: u32) -> MaNode {
+            match *node {
+                MaNode::Leaf {
+                    predictor, ctx_id, ..
+                } => {
+                    let pred = if multiplier > 1 && !predictor.preserves_lattice_step() {
+                        Predictor::Gradient
+                    } else {
+                        predictor
+                    };
+                    MaNode::Leaf {
+                        predictor: pred,
+                        offset,
+                        multiplier,
+                        ctx_id,
+                    }
+                }
+                MaNode::Decision {
+                    property,
+                    value,
+                    ref left,
+                    ref right,
+                } => MaNode::Decision {
+                    property,
+                    value,
+                    left: Box::new(apply(left, offset, multiplier)),
+                    right: Box::new(apply(right, offset, multiplier)),
+                },
+            }
+        }
+        Ok(Self {
+            root: apply(&self.root, offset, multiplier),
+            num_leaves: self.num_leaves,
+            wp_header: self.wp_header,
         })
     }
 
@@ -349,6 +599,8 @@ impl MaTree {
             &mut self.root,
             MaNode::Leaf {
                 predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: 1,
                 ctx_id: 0,
             },
         );
@@ -370,6 +622,8 @@ fn reassign_ctx_ids_bfs(root: MaNode) -> (MaNode, usize) {
         },
         Leaf {
             predictor: Predictor,
+            offset: i32,
+            multiplier: u32,
         },
     }
     let mut flats: Vec<Flat> = Vec::new();
@@ -377,8 +631,17 @@ fn reassign_ctx_ids_bfs(root: MaNode) -> (MaNode, usize) {
     queue.push_back(root);
     while let Some(node) = queue.pop_front() {
         match node {
-            MaNode::Leaf { predictor, .. } => {
-                flats.push(Flat::Leaf { predictor });
+            MaNode::Leaf {
+                predictor,
+                offset,
+                multiplier,
+                ..
+            } => {
+                flats.push(Flat::Leaf {
+                    predictor,
+                    offset,
+                    multiplier: multiplier.max(1),
+                });
             }
             MaNode::Decision {
                 property,
@@ -412,8 +675,14 @@ fn reassign_ctx_ids_bfs(root: MaNode) -> (MaNode, usize) {
     }
     fn rebuild(flats: &[Flat], ctx_of: &[usize], index: usize) -> MaNode {
         match flats.get(index) {
-            Some(Flat::Leaf { predictor }) => MaNode::Leaf {
+            Some(Flat::Leaf {
+                predictor,
+                offset,
+                multiplier,
+            }) => MaNode::Leaf {
                 predictor: *predictor,
+                offset: *offset,
+                multiplier: *multiplier,
                 ctx_id: ctx_of.get(index).copied().unwrap_or(0),
             },
             Some(Flat::Decision {
@@ -429,6 +698,8 @@ fn reassign_ctx_ids_bfs(root: MaNode) -> (MaNode, usize) {
             },
             None => MaNode::Leaf {
                 predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: 1,
                 ctx_id: 0,
             },
         }
@@ -445,34 +716,60 @@ fn split_leaf_node(
     right_predictor: Predictor,
     found: &mut bool,
 ) -> Result<MaNode> {
-    match node {
-        MaNode::Leaf { ctx_id, .. } if *ctx_id == target => {
+    match *node {
+        MaNode::Leaf {
+            offset,
+            multiplier,
+            ctx_id,
+            ..
+        } if ctx_id == target => {
             *found = true;
+            let left_mul = if left_predictor.preserves_lattice_step() {
+                multiplier
+            } else {
+                1
+            };
+            let right_mul = if right_predictor.preserves_lattice_step() {
+                multiplier
+            } else {
+                1
+            };
             Ok(MaNode::Decision {
                 property,
                 value,
                 left: Box::new(MaNode::Leaf {
                     predictor: left_predictor,
+                    offset: if left_mul == multiplier { offset } else { 0 },
+                    multiplier: left_mul,
                     ctx_id: 0,
                 }),
                 right: Box::new(MaNode::Leaf {
                     predictor: right_predictor,
+                    offset: if right_mul == multiplier { offset } else { 0 },
+                    multiplier: right_mul,
                     ctx_id: 0,
                 }),
             })
         }
-        MaNode::Leaf { predictor, ctx_id } => Ok(MaNode::Leaf {
-            predictor: *predictor,
-            ctx_id: *ctx_id,
+        MaNode::Leaf {
+            predictor,
+            offset,
+            multiplier,
+            ctx_id,
+        } => Ok(MaNode::Leaf {
+            predictor,
+            offset,
+            multiplier,
+            ctx_id,
         }),
         MaNode::Decision {
             property: p,
             value: v,
-            left,
-            right,
+            ref left,
+            ref right,
         } => Ok(MaNode::Decision {
-            property: *p,
-            value: *v,
+            property: p,
+            value: v,
             left: Box::new(split_leaf_node(
                 left,
                 target,
@@ -501,49 +798,127 @@ fn set_leaf_predictor(
     predictor: Predictor,
     found: &mut bool,
 ) -> Result<MaNode> {
-    match node {
-        MaNode::Leaf { ctx_id, .. } if *ctx_id == target => {
+    match *node {
+        MaNode::Leaf {
+            offset,
+            multiplier,
+            ctx_id,
+            ..
+        } if ctx_id == target => {
             *found = true;
+            let (new_off, new_mul) = if multiplier > 1 && !predictor.preserves_lattice_step() {
+                (0, 1)
+            } else {
+                (offset, multiplier)
+            };
             Ok(MaNode::Leaf {
                 predictor,
-                ctx_id: *ctx_id,
+                offset: new_off,
+                multiplier: new_mul,
+                ctx_id,
             })
         }
         MaNode::Leaf {
             predictor: pred,
+            offset,
+            multiplier,
             ctx_id,
         } => Ok(MaNode::Leaf {
-            predictor: *pred,
-            ctx_id: *ctx_id,
+            predictor: pred,
+            offset,
+            multiplier,
+            ctx_id,
         }),
         MaNode::Decision {
             property,
             value,
-            left,
-            right,
+            ref left,
+            ref right,
         } => Ok(MaNode::Decision {
-            property: *property,
-            value: *value,
+            property,
+            value,
             left: Box::new(set_leaf_predictor(left, target, predictor, found)?),
             right: Box::new(set_leaf_predictor(right, target, predictor, found)?),
         }),
     }
 }
 
-/// Static Table H.4 properties this encoder uses for splits.
-fn property_value(at: &impl Fn(u32, u32) -> i64, x: u32, y: u32, property: u32) -> i32 {
-    let (w, n, nw) = neighbours(at, x, y);
+/// Evaluates all 16 static Table H.4 properties (`0..=15`) at `(x, y)` per
+/// 18181-1 H.4.1.
+#[must_use]
+pub fn static_properties_at(
+    at: &impl Fn(u32, u32) -> i64,
+    x: u32,
+    y: u32,
+    env: PropertyEnv,
+) -> [i32; 16] {
+    let nb = weighted_neighbours(at, x, y, env.width);
+    let prop8 = if x > 0 {
+        let left = weighted_neighbours(at, x - 1, y, env.width);
+        nb.w - (left.w + left.n - left.nw)
+    } else {
+        nb.w
+    };
+    let raw = [
+        i64::from(env.local_channel),
+        i64::from(env.stream_index),
+        i64::from(y),
+        i64::from(x),
+        nb.n.abs(),
+        nb.w.abs(),
+        nb.n,
+        nb.w,
+        prop8,
+        nb.w + nb.n - nb.nw,
+        nb.w - nb.nw,
+        nb.nw - nb.n,
+        nb.n - nb.ne,
+        nb.n - nb.nn,
+        nb.w - nb.ww,
+        i64::from(env.max_error),
+    ];
+    raw.map(narrow)
+}
+
+/// Static Table H.4 property lookup (`0..=15`; indices `>= 16` evaluate to `0`).
+fn property_value_with_env(
+    at: &impl Fn(u32, u32) -> i64,
+    x: u32,
+    y: u32,
+    property: u32,
+    env: PropertyEnv,
+) -> i32 {
+    if property >= 16 {
+        return 0;
+    }
+    let nb = weighted_neighbours(at, x, y, env.width);
     let raw = match property {
-        4 => n.abs(),
-        5 => w.abs(),
-        6 => n,
-        7 => w,
-        9 => w + n - nw,
-        10 => w - nw,
-        11 => nw - n,
+        0 => i64::from(env.local_channel),
+        1 => i64::from(env.stream_index),
+        2 => i64::from(y),
+        3 => i64::from(x),
+        4 => nb.n.abs(),
+        5 => nb.w.abs(),
+        6 => nb.n,
+        7 => nb.w,
+        8 => {
+            if x > 0 {
+                let left = weighted_neighbours(at, x - 1, y, env.width);
+                nb.w - (left.w + left.n - left.nw)
+            } else {
+                nb.w
+            }
+        }
+        9 => nb.w + nb.n - nb.nw,
+        10 => nb.w - nb.nw,
+        11 => nb.nw - nb.n,
+        12 => nb.n - nb.ne,
+        13 => nb.n - nb.nn,
+        14 => nb.w - nb.ww,
+        15 => i64::from(env.max_error),
         _ => 0,
     };
-    i32::try_from(raw).unwrap_or(if raw < 0 { i32::MIN } else { i32::MAX })
+    narrow(raw)
 }
 
 /// 18181-1 H.2: `U32(0, 1, 2 + u(4), 18 + u(8))` for `nb_transforms`.
@@ -653,10 +1028,12 @@ const NB_DELTAS_SPEC: U32Spec = U32Spec::new([
 /// Number of pre-clustered contexts the MA-tree stream uses (18181-1 H.4.2).
 const TREE_NUM_CONTEXTS: usize = 6;
 
-/// Hybrid-uint configurations tried for a residual stream (same family as
-/// the VarDCT policy trainer).
+/// Hybrid-uint configurations tried for a residual stream (including `(4, 1, 1)`
+/// and `(5, 1, 1)` parity-split configurations for symmetric Modular residuals).
 const HYBRID_CANDIDATES: &[(u32, u32, u32)] = &[
     (4, 2, 0),
+    (4, 1, 1),
+    (5, 1, 1),
     (0, 0, 0),
     (1, 0, 0),
     (2, 1, 0),
@@ -672,36 +1049,77 @@ const RESIDUAL_LZ77_MIN_LENGTH: u32 = 3;
 /// ANS `log_alphabet_size ≤ 8` ⇒ tokens fit in `0..255`. Length triggers start
 /// at `min_symbol`, so that value must stay ≤ 224 to leave room for copies.
 const RESIDUAL_LZ77_MAX_MIN_SYMBOL: u32 = 224;
-/// Residual LZ77 lookback (symbols). Not the full Table C.1 1 Mi window.
-///
-/// Phase 4D measured `max(256, dist_multiplier)` so a one-row-up match is
-/// always in window: on the photo corpus it was **size-identical** to 256
-/// and ~10× slower under linear search (12 MP: 135 s vs 14 s). Hash-chain
-/// recovered most of that (17 s) but still paid wall time for zero density.
-/// Production stays at 256; vertical-row expansion is an honest negative
-/// until a content class or effort tier proves a size win worth the cost.
-const RESIDUAL_LZ77_LOOKBACK: usize = 256;
+/// Minimum residual LZ77 lookback window (symbols).
+const RESIDUAL_LZ77_LOOKBACK_FLOOR: usize = 4096;
 
-/// Effective residual LZ77 lookback (currently independent of row stride).
+/// Effective residual LZ77 lookback: spans at least `4` full scanlines plus 16
+/// symbols (with a 4096-symbol floor, bounded at Table C.1's `1 << 20` window)
+/// so 2D vertical/diagonal matches (`SPECIAL_DISTANCES`) are always reachable.
 #[must_use]
-fn residual_lz77_lookback(_dist_multiplier: u32) -> usize {
-    RESIDUAL_LZ77_LOOKBACK
+fn residual_lz77_lookback(dist_multiplier: u32) -> usize {
+    let four_rows = (dist_multiplier as usize)
+        .saturating_mul(4)
+        .saturating_add(16);
+    RESIDUAL_LZ77_LOOKBACK_FLOOR.max(four_rows).min(1 << 20)
 }
 
 /// One channel's samples in raster order, as fed to H.3.
 pub type Plane = Vec<i32>;
 
+/// Number of reversible colour transforms defined by 18181-1 H.6.3 (`0..42`).
+pub const NUM_RCT_TYPES: u32 = 42;
+
+/// `SubtractGreen` (`permutation = 1, kind = 3` -> `(G, B - G, R - G)`).
+pub const RCT_TYPE_SUBTRACT_GREEN: u32 = 10;
+
+/// Forward reversible colour transform for any of the 42 `rct_type` values in
+/// `0..42` (18181-1 H.6.3).
+///
+/// H.6.3 specifies the inverse transform from stored `(A, B, C)` into `(D, E, F)`
+/// followed by inverse channel permutation `perm = rct_type / 7`. This computes
+/// the exact integer inverse of that map so `inverse_pixel(rct_type, a, b, c)`
+/// recovers `[v0, v1, v2]` bit-for-bit across the full 16-bit sample range.
+///
+/// # Errors
+///
+/// [`EncodeError::ValueOutOfRange`] if `rct_type >= 42`.
+pub fn rct_forward_type(rct_type: u32, v0: i32, v1: i32, v2: i32) -> Result<(i32, i32, i32)> {
+    if rct_type >= NUM_RCT_TYPES {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "rct_type",
+            value: i64::from(rct_type),
+        });
+    }
+    let perm = (rct_type / 7) as usize;
+    let kind = rct_type % 7;
+    let half = perm / 3;
+    let v = [i64::from(v0), i64::from(v1), i64::from(v2)];
+    let d = v.get(perm % 3).copied().unwrap_or(0);
+    let e = v.get((perm + 1 + half) % 3).copied().unwrap_or(0);
+    let f = v.get((perm + 2 - half) % 3).copied().unwrap_or(0);
+    let (a, b, c) = if kind == 6 {
+        let b = d - f;
+        let tmp = f + (b >> 1);
+        let c = e - tmp;
+        let a = tmp + (c >> 1);
+        (a, b, c)
+    } else {
+        let a = d;
+        let third = kind & 1;
+        let second = kind >> 1;
+        let b = match second {
+            1 => e - d,
+            2 => e - ((d + f) >> 1),
+            _ => e,
+        };
+        let c = if third != 0 { f - d } else { f };
+        (a, b, c)
+    };
+    Ok((narrow(a), narrow(b), narrow(c)))
+}
+
 /// The forward reversible colour transform matching `rct_type = 6` (18181-1
 /// H.6.3), i.e. the YCoCg-R lifting.
-///
-/// H.6.3 specifies the **inverse**; this is the map that inverse undoes. For
-/// stored `(A, B, C)` the clause computes
-/// `tmp = A - (C >> 1); G = C + tmp; Blue = tmp - (B >> 1); Red = Blue + B`,
-/// so `A` is luma, `B` is `R - Blue` and `C` is the green-difference. Solving
-/// for the stored triple in that order gives the four lifting steps below.
-/// `>>` floors, which is what makes the pair exactly reversible over the
-/// negative chroma range; Rust's `>>` on a signed integer is the same
-/// arithmetic shift.
 #[must_use]
 pub fn rct_forward(red: i32, green: i32, blue: i32) -> (i32, i32, i32) {
     let r = i64::from(red);
@@ -711,8 +1129,6 @@ pub fn rct_forward(red: i32, green: i32, blue: i32) -> (i32, i32, i32) {
     let tmp = b + (co >> 1);
     let cg = g - tmp;
     let y = tmp + (cg >> 1);
-    // Inputs are at most 16-bit samples, so every intermediate stays far
-    // inside i32; the conversions are exact.
     (narrow(y), narrow(co), narrow(cg))
 }
 
@@ -721,15 +1137,22 @@ fn narrow(value: i64) -> i32 {
     i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
 }
 
-/// Applies [`rct_forward`] across three equally sized planes in place.
+/// Applies [`rct_forward_type`] across three equally sized planes in place.
 ///
 /// # Errors
 ///
-/// [`EncodeError::SampleCountMismatch`] if the three planes differ in length.
-pub fn apply_rct(planes: &mut [Plane]) -> Result<()> {
-    let [first, second, third] = planes else {
+/// [`EncodeError::SampleCountMismatch`] if the three planes differ in length,
+/// or [`EncodeError::ValueOutOfRange`] if `rct_type >= 42`.
+pub fn apply_rct_type(planes: &mut [Plane], rct_type: u32) -> Result<()> {
+    if rct_type >= NUM_RCT_TYPES {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "rct_type",
+            value: i64::from(rct_type),
+        });
+    }
+    let [first, second, third, ..] = planes else {
         return Err(EncodeError::unsupported(
-            "an RCT over a channel count other than three",
+            "an RCT over fewer than three channels",
             "H.6.3",
         ));
     };
@@ -740,24 +1163,36 @@ pub fn apply_rct(planes: &mut [Plane]) -> Result<()> {
             found: second.len().min(third.len()) as u64,
         });
     }
+    if rct_type == 0 {
+        return Ok(());
+    }
     for i in 0..n {
-        let (r, g, b) = (
+        let (v0, v1, v2) = (
             first.get(i).copied().unwrap_or(0),
             second.get(i).copied().unwrap_or(0),
             third.get(i).copied().unwrap_or(0),
         );
-        let (y, co, cg) = rct_forward(r, g, b);
+        let (a, b, c) = rct_forward_type(rct_type, v0, v1, v2)?;
         if let Some(slot) = first.get_mut(i) {
-            *slot = y;
+            *slot = a;
         }
         if let Some(slot) = second.get_mut(i) {
-            *slot = co;
+            *slot = b;
         }
         if let Some(slot) = third.get_mut(i) {
-            *slot = cg;
+            *slot = c;
         }
     }
     Ok(())
+}
+
+/// Applies [`rct_forward`] (`rct_type = 6`, YCoCg-R) across three planes.
+///
+/// # Errors
+///
+/// [`EncodeError::SampleCountMismatch`] if the three planes differ in length.
+pub fn apply_rct(planes: &mut [Plane]) -> Result<()> {
+    apply_rct_type(planes, RCT_TYPE_YCOCG)
 }
 
 /// A rectangle of the frame, in samples.
@@ -922,9 +1357,19 @@ pub struct ModularSource {
     pub tree: MaTree,
     /// When false, residual streams never enable LZ77 (policy scoring path).
     pub allow_lz77: bool,
+    /// When true, leaves with `multiplier > 1` quantize residuals in closed-loop
+    /// DPCM (maintaining exact decoder-reconstructed neighbours and `Weighted`
+    /// state) instead of requiring exact divisibility.
+    pub allow_lossy: bool,
 }
 
 impl ModularSource {
+    /// Enables or disables closed-loop lossy residual quantization (`multiplier > 1`).
+    #[must_use]
+    pub const fn with_allow_lossy(mut self, allow_lossy: bool) -> Self {
+        self.allow_lossy = allow_lossy;
+        self
+    }
     /// Direct planes (optional RCT already applied to samples).
     ///
     /// Each plane is copied into an [`SharedPlane`] once. Prefer
@@ -959,16 +1404,54 @@ impl ModularSource {
         tree: MaTree,
         allow_lz77: bool,
     ) -> Self {
+        Self::direct_shared_with_rct(
+            width,
+            height,
+            planes,
+            rct.then_some(RCT_TYPE_YCOCG),
+            tree,
+            allow_lz77,
+        )
+    }
+
+    /// Direct planes with an explicit optional `rct_type` (`0..42`).
+    #[must_use]
+    pub fn direct_with_rct(
+        width: u32,
+        height: u32,
+        planes: &[Plane],
+        rct_type: Option<u32>,
+        tree: MaTree,
+        allow_lz77: bool,
+    ) -> Self {
+        let shared: Vec<SharedPlane> = planes
+            .iter()
+            .map(|p| {
+                let bytes = (p.len() as u64).saturating_mul(4);
+                crate::lossless::note_plane_clone_bytes(bytes);
+                std::sync::Arc::<[i32]>::from(p.as_slice())
+            })
+            .collect();
+        Self::direct_shared_with_rct(width, height, &shared, rct_type, tree, allow_lz77)
+    }
+
+    /// Shared planes with an explicit optional `rct_type` (`0..42`).
+    #[must_use]
+    pub fn direct_shared_with_rct(
+        width: u32,
+        height: u32,
+        planes: &[SharedPlane],
+        rct_type: Option<u32>,
+        tree: MaTree,
+        allow_lz77: bool,
+    ) -> Self {
         let channels = planes
             .iter()
             .map(|p| CodedChannel::full_shared(width, height, std::sync::Arc::clone(p)))
             .collect();
-        let transforms = if rct {
-            vec![ModularTransform::Rct {
-                rct_type: RCT_TYPE_YCOCG,
-            }]
-        } else {
-            Vec::new()
+        let transforms = match rct_type {
+            Some(rt) if rt != 0 => vec![ModularTransform::Rct { rct_type: rt }],
+            _ => Vec::new(),
         };
         Self {
             width,
@@ -978,6 +1461,7 @@ impl ModularSource {
             transforms,
             tree,
             allow_lz77,
+            allow_lossy: false,
         }
     }
 
@@ -997,6 +1481,7 @@ impl ModularSource {
             transforms: vec![ModularTransform::Palette(fwd.params)],
             tree,
             allow_lz77,
+            allow_lossy: false,
         }
     }
 
@@ -1013,12 +1498,35 @@ impl ModularSource {
         tree: MaTree,
         allow_lz77: bool,
     ) -> Result<Self> {
+        Self::with_default_squeeze_rct(
+            width,
+            height,
+            planes,
+            rct.then_some(RCT_TYPE_YCOCG),
+            tree,
+            allow_lz77,
+        )
+    }
+
+    /// Direct or explicit-`rct_type` samples followed by default squeeze.
+    ///
+    /// # Errors
+    ///
+    /// As [`squeeze::apply_default_to_planes`].
+    pub fn with_default_squeeze_rct(
+        width: u32,
+        height: u32,
+        planes: &[Plane],
+        rct_type: Option<u32>,
+        tree: MaTree,
+        allow_lz77: bool,
+    ) -> Result<Self> {
         let channels = squeeze::apply_default_to_planes(width, height, planes)?;
         let mut transforms = Vec::new();
-        if rct {
-            transforms.push(ModularTransform::Rct {
-                rct_type: RCT_TYPE_YCOCG,
-            });
+        if let Some(rt) = rct_type
+            && rt != 0
+        {
+            transforms.push(ModularTransform::Rct { rct_type: rt });
         }
         transforms.push(ModularTransform::SqueezeDefault);
         Ok(Self {
@@ -1029,6 +1537,7 @@ impl ModularSource {
             transforms,
             tree,
             allow_lz77,
+            allow_lossy: false,
         })
     }
 
@@ -1073,6 +1582,26 @@ pub fn encode_lf_global(source: &ModularSource, geometry: &Geometry) -> Result<V
     encode_lf_global_local(source, geometry)
 }
 
+/// H.4.1 stream index for `ModularLfGroup(lf_index)` given `rect` and `geometry`.
+fn lf_group_stream_index(geometry: &Geometry, rect: Rect) -> u32 {
+    let lf_dim = geometry.group_dim().saturating_mul(8).max(1);
+    let cols = geometry.width().div_ceil(lf_dim).max(1);
+    let gx = rect.x0 / lf_dim;
+    let gy = rect.y0 / lf_dim;
+    let lf_idx = u64::from(gy) * u64::from(cols) + u64::from(gx);
+    u32::try_from(1 + geometry.num_lf_groups() + lf_idx).unwrap_or(u32::MAX)
+}
+
+/// H.4.1 stream index for `ModularGroup(pass = 0, group_index)` given `rect` and `geometry`.
+fn pass_group_stream_index(geometry: &Geometry, rect: Rect) -> u32 {
+    let g_dim = geometry.group_dim().max(1);
+    let cols = geometry.width().div_ceil(g_dim).max(1);
+    let gx = rect.x0 / g_dim;
+    let gy = rect.y0 / g_dim;
+    let g_idx = u64::from(gy) * u64::from(cols) + u64::from(gx);
+    u32::try_from(1 + 3 * geometry.num_lf_groups() + 17 + g_idx).unwrap_or(u32::MAX)
+}
+
 /// Local-tree `LfGlobal` (single-section frames and the pre-4C path).
 fn encode_lf_global_local(source: &ModularSource, geometry: &Geometry) -> Result<Vec<u8>> {
     source.validate()?;
@@ -1085,7 +1614,7 @@ fn encode_lf_global_local(source: &ModularSource, geometry: &Geometry) -> Result
     // G.1.3: no global MA tree; this sub-bitstream carries its own.
     w.write_bool(false);
 
-    write_modular_header(&mut w, &source.transforms, false)?;
+    write_modular_header(&mut w, &source.transforms, false, source.tree.wp_header())?;
     write_ma_tree(&mut w, &source.tree)?;
 
     // G.1.3: residual-code meta + channels that fit in group_dim.
@@ -1093,7 +1622,7 @@ fn encode_lf_global_local(source: &ModularSource, geometry: &Geometry) -> Result
     if part.lf_global.is_empty() {
         write_empty_residual_stream(&mut w, source.tree.num_contexts())?;
     } else {
-        write_residual_payload_indices(&mut w, source, &part.lf_global, None)?;
+        write_residual_payload_indices_stream(&mut w, source, &part.lf_global, None, 0)?;
     }
 
     w.zero_pad_to_byte();
@@ -1122,19 +1651,14 @@ pub fn encode_lf_global_with_global_tree(
         .map_err(|_| EncodeError::unsupported("global residual D bundle", "C.2.1"))?;
 
     // GlobalModular sub-bitstream: tree comes from G.1.3.
-    write_modular_header(&mut w, &source.transforms, true)?;
+    write_modular_header(&mut w, &source.transforms, true, source.tree.wp_header())?;
     let part = partition_channels(source, geometry.group_dim());
     let events = if part.lf_global.is_empty() {
         Vec::new()
     } else {
-        collect_residuals_indices(source, &part.lf_global, None)?
+        collect_residuals_indices_stream(source, &part.lf_global, None, 0)?
     };
-    let dist_mul = part
-        .lf_global
-        .iter()
-        .filter_map(|&i| source.channels.get(i).map(|c| c.width))
-        .max()
-        .unwrap_or(0);
+    let dist_mul = section_dist_multiplier(source, &part.lf_global, None);
     write_residual_stream_with_tables_dist(&mut w, &model.tables, &events, dist_mul)?;
 
     w.zero_pad_to_byte();
@@ -1156,15 +1680,16 @@ fn encode_lf_group_local(
     geometry: &Geometry,
 ) -> Result<Vec<u8>> {
     source.validate()?;
-    let mut w = BitWriter::new();
-    write_modular_header(&mut w, &[], false)?;
-    write_ma_tree(&mut w, &source.tree)?;
     let part = partition_channels(source, geometry.group_dim());
+    // 18181-1 H.1: when N == 0 the decoder takes no action and reads zero bits.
     if part.lf_group.is_empty() {
-        write_empty_residual_stream(&mut w, source.tree.num_contexts())?;
-    } else {
-        write_residual_payload_indices(&mut w, source, &part.lf_group, Some(rect))?;
+        return Ok(Vec::new());
     }
+    let stream_idx = lf_group_stream_index(geometry, rect);
+    let mut w = BitWriter::new();
+    write_modular_header(&mut w, &[], false, source.tree.wp_header())?;
+    write_ma_tree(&mut w, &source.tree)?;
+    write_residual_payload_indices_stream(&mut w, source, &part.lf_group, Some(rect), stream_idx)?;
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
 }
@@ -1181,20 +1706,16 @@ pub fn encode_lf_group_with_global_tree(
     model: &GlobalResidualModel,
 ) -> Result<Vec<u8>> {
     source.validate()?;
-    let mut w = BitWriter::new();
-    write_modular_header(&mut w, &[], true)?;
     let part = partition_channels(source, geometry.group_dim());
-    let events = if part.lf_group.is_empty() {
-        Vec::new()
-    } else {
-        collect_residuals_indices(source, &part.lf_group, Some(rect))?
-    };
-    let dist_mul = part
-        .lf_group
-        .iter()
-        .filter_map(|&i| source.channels.get(i).map(|c| c.width))
-        .max()
-        .unwrap_or(0);
+    // 18181-1 H.1: when N == 0 the decoder takes no action and reads zero bits.
+    if part.lf_group.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream_idx = lf_group_stream_index(geometry, rect);
+    let mut w = BitWriter::new();
+    write_modular_header(&mut w, &[], true, source.tree.wp_header())?;
+    let events = collect_residuals_indices_stream(source, &part.lf_group, Some(rect), stream_idx)?;
+    let dist_mul = section_dist_multiplier(source, &part.lf_group, Some(rect));
     write_residual_stream_with_tables_dist(&mut w, &model.tables, &events, dist_mul)?;
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
@@ -1211,18 +1732,25 @@ pub fn encode_group(source: &ModularSource, rect: Rect, geometry: &Geometry) -> 
 
 fn encode_group_local(source: &ModularSource, rect: Rect, geometry: &Geometry) -> Result<Vec<u8>> {
     source.validate()?;
+    let part = partition_channels(source, geometry.group_dim());
+    // 18181-1 H.1: when N == 0 the decoder takes no action and reads zero bits.
+    if part.pass_group.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream_idx = pass_group_stream_index(geometry, rect);
     let mut w = BitWriter::new();
 
     // A group sub-bitstream declares no transforms of its own: the channel
     // list it works on is the one LfGlobal already transformed.
-    write_modular_header(&mut w, &[], false)?;
+    write_modular_header(&mut w, &[], false, source.tree.wp_header())?;
     write_ma_tree(&mut w, &source.tree)?;
-    let part = partition_channels(source, geometry.group_dim());
-    if part.pass_group.is_empty() {
-        write_empty_residual_stream(&mut w, source.tree.num_contexts())?;
-    } else {
-        write_residual_payload_indices(&mut w, source, &part.pass_group, Some(rect))?;
-    }
+    write_residual_payload_indices_stream(
+        &mut w,
+        source,
+        &part.pass_group,
+        Some(rect),
+        stream_idx,
+    )?;
 
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
@@ -1240,23 +1768,358 @@ pub fn encode_group_with_global_tree(
     model: &GlobalResidualModel,
 ) -> Result<Vec<u8>> {
     source.validate()?;
-    let mut w = BitWriter::new();
-    write_modular_header(&mut w, &[], true)?;
     let part = partition_channels(source, geometry.group_dim());
-    let events = if part.pass_group.is_empty() {
-        Vec::new()
-    } else {
-        collect_residuals_indices(source, &part.pass_group, Some(rect))?
-    };
-    let dist_mul = part
-        .pass_group
-        .iter()
-        .filter_map(|&i| source.channels.get(i).map(|c| c.width))
-        .max()
-        .unwrap_or(0);
+    // 18181-1 H.1: when N == 0 the decoder takes no action and reads zero bits.
+    if part.pass_group.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stream_idx = pass_group_stream_index(geometry, rect);
+    let mut w = BitWriter::new();
+    write_modular_header(&mut w, &[], true, source.tree.wp_header())?;
+    let events =
+        collect_residuals_indices_stream(source, &part.pass_group, Some(rect), stream_idx)?;
+    let dist_mul = section_dist_multiplier(source, &part.pass_group, Some(rect));
     write_residual_stream_with_tables_dist(&mut w, &model.tables, &events, dist_mul)?;
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
+}
+
+/// Single-scan multi-section builder: collects `SectionResiduals` across the
+/// frame **once**, then emits both the local-tree `SectionStore` and the
+/// global-tree `SectionStore` from those cached event streams without
+/// re-scanning pixel planes.
+pub(crate) fn build_multi_section_stores_cached(
+    source: &ModularSource,
+    geometry: &Geometry,
+    resources: crate::EncodeResources,
+) -> Result<(
+    crate::section::SectionStore,
+    crate::section::SectionStore,
+    u64,
+)> {
+    source.validate()?;
+    let part = partition_channels(source, geometry.group_dim());
+    let wp = source.tree.wp_header();
+    let num_contexts = source.tree.num_contexts();
+
+    let lf_global_sec = SectionResiduals {
+        events: if part.lf_global.is_empty() {
+            Vec::new()
+        } else {
+            collect_residuals_indices_stream(source, &part.lf_global, None, 0)?
+        },
+        dist_multiplier: section_dist_multiplier(source, &part.lf_global, None),
+    };
+
+    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
+    let lf_secs: Vec<SectionResiduals> = if part.lf_group.is_empty() {
+        Vec::new()
+    } else {
+        let workers = resources.workers_for(n_lf);
+        crate::resources::ordered_map(n_lf, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| {
+                    EncodeError::unsupported("an LF group index past the grid", "G.2")
+                })?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = lf_group_stream_index(geometry, rect);
+            Ok::<_, EncodeError>(SectionResiduals {
+                events: collect_residuals_indices_stream(
+                    source,
+                    &part.lf_group,
+                    Some(rect),
+                    stream_idx,
+                )?,
+                dist_multiplier: section_dist_multiplier(source, &part.lf_group, Some(rect)),
+            })
+        })?
+    };
+
+    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
+    let pg_secs: Vec<SectionResiduals> = if part.pass_group.is_empty() {
+        Vec::new()
+    } else {
+        let workers = resources.workers_for(n_pg);
+        crate::resources::ordered_map(n_pg, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = pass_group_stream_index(geometry, rect);
+            Ok::<_, EncodeError>(SectionResiduals {
+                events: collect_residuals_indices_stream(
+                    source,
+                    &part.pass_group,
+                    Some(rect),
+                    stream_idx,
+                )?,
+                dist_multiplier: section_dist_multiplier(source, &part.pass_group, Some(rect)),
+            })
+        })?
+    };
+
+    // Assemble non-empty streams in section order for the shared global model.
+    let mut all_secs: Vec<SectionResiduals> = Vec::with_capacity(1 + lf_secs.len() + pg_secs.len());
+    if !part.lf_global.is_empty() {
+        all_secs.push(SectionResiduals {
+            events: lf_global_sec.events.clone(),
+            dist_multiplier: lf_global_sec.dist_multiplier,
+        });
+    }
+    for s in &lf_secs {
+        all_secs.push(SectionResiduals {
+            events: s.events.clone(),
+            dist_multiplier: s.dist_multiplier,
+        });
+    }
+    for s in &pg_secs {
+        all_secs.push(SectionResiduals {
+            events: s.events.clone(),
+            dist_multiplier: s.dist_multiplier,
+        });
+    }
+    if all_secs.is_empty() {
+        all_secs.push(SectionResiduals {
+            events: Vec::new(),
+            dist_multiplier: 0,
+        });
+    }
+
+    // 1. Build local-tree SectionStore from cached events.
+    let mut local_store = crate::section::SectionStore::new();
+    {
+        let mut w = BitWriter::new();
+        w.write_bool(true);
+        w.write_bool(false);
+        write_modular_header(&mut w, &source.transforms, false, wp)?;
+        write_ma_tree(&mut w, &source.tree)?;
+        if part.lf_global.is_empty() {
+            write_empty_residual_stream(&mut w, num_contexts)?;
+        } else {
+            write_ans_stream(
+                &mut w,
+                num_contexts,
+                &lf_global_sec.events,
+                lf_global_sec.dist_multiplier,
+                source.allow_lz77,
+            )?;
+        }
+        w.zero_pad_to_byte();
+        local_store.push(w.into_bytes());
+    }
+    if part.lf_group.is_empty() {
+        for _ in 0..n_lf {
+            local_store.push_empty();
+        }
+    } else {
+        let workers = resources.workers_for(n_lf);
+        let bodies = crate::resources::ordered_map(n_lf, workers, |idx| {
+            let sec = lf_secs.get(idx).ok_or_else(|| {
+                EncodeError::unsupported("missing cached LF group residuals", "G.2.3")
+            })?;
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], false, wp)?;
+            write_ma_tree(&mut w, &source.tree)?;
+            write_ans_stream(
+                &mut w,
+                num_contexts,
+                &sec.events,
+                sec.dist_multiplier,
+                source.allow_lz77,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>(w.into_bytes())
+        })?;
+        for b in bodies {
+            local_store.push(b);
+        }
+    }
+    local_store.push_empty(); // HfGlobal
+    if part.pass_group.is_empty() {
+        for _ in 0..n_pg {
+            local_store.push_empty();
+        }
+    } else {
+        let workers = resources.workers_for(n_pg);
+        let bodies = crate::resources::ordered_map(n_pg, workers, |idx| {
+            let sec = pg_secs.get(idx).ok_or_else(|| {
+                EncodeError::unsupported("missing cached pass-group residuals", "G.4.2")
+            })?;
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], false, wp)?;
+            write_ma_tree(&mut w, &source.tree)?;
+            write_ans_stream(
+                &mut w,
+                num_contexts,
+                &sec.events,
+                sec.dist_multiplier,
+                source.allow_lz77,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>(w.into_bytes())
+        })?;
+        for b in bodies {
+            local_store.push(b);
+        }
+    }
+
+    // 2. Build global model & global-tree SectionStore from the SAME cached events.
+    let model_started = crate::lossless::plan_diagnostics_enabled().then(std::time::Instant::now);
+    let model_workers = resources.workers_for(all_secs.len());
+    let plain = tables_from_plain_events(num_contexts.max(1), &all_secs, model_workers)?;
+    let tables = if source.allow_lz77 {
+        match tables_from_lz77_events(num_contexts.max(1), &all_secs, model_workers) {
+            Ok(lz)
+                if residual_model_bits(&lz, &all_secs, true, model_workers)
+                    < residual_model_bits(&plain, &all_secs, false, model_workers) =>
+            {
+                lz
+            }
+            _ => plain,
+        }
+    } else {
+        plain
+    };
+    let model_ns = model_started
+        .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    let mut global_store = crate::section::SectionStore::new();
+    {
+        let mut w = BitWriter::new();
+        w.write_bool(true);
+        w.write_bool(true);
+        write_ma_tree(&mut w, &source.tree)?;
+        tables
+            .write_bundle(&mut w)
+            .map_err(|_| EncodeError::unsupported("global residual D bundle", "C.2.1"))?;
+        write_modular_header(&mut w, &source.transforms, true, wp)?;
+        write_residual_stream_with_tables_dist(
+            &mut w,
+            &tables,
+            &lf_global_sec.events,
+            lf_global_sec.dist_multiplier,
+        )?;
+        w.zero_pad_to_byte();
+        global_store.push(w.into_bytes());
+    }
+    if part.lf_group.is_empty() {
+        for _ in 0..n_lf {
+            global_store.push_empty();
+        }
+    } else {
+        let workers = resources.workers_for(n_lf);
+        let bodies = crate::resources::ordered_map(n_lf, workers, |idx| {
+            let sec = lf_secs.get(idx).ok_or_else(|| {
+                EncodeError::unsupported("missing cached LF group residuals", "G.2.3")
+            })?;
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], true, wp)?;
+            write_residual_stream_with_tables_dist(
+                &mut w,
+                &tables,
+                &sec.events,
+                sec.dist_multiplier,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>(w.into_bytes())
+        })?;
+        for b in bodies {
+            global_store.push(b);
+        }
+    }
+    global_store.push_empty(); // HfGlobal
+    if part.pass_group.is_empty() {
+        for _ in 0..n_pg {
+            global_store.push_empty();
+        }
+    } else {
+        let workers = resources.workers_for(n_pg);
+        let bodies = crate::resources::ordered_map(n_pg, workers, |idx| {
+            let sec = pg_secs.get(idx).ok_or_else(|| {
+                EncodeError::unsupported("missing cached pass-group residuals", "G.4.2")
+            })?;
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], true, wp)?;
+            write_residual_stream_with_tables_dist(
+                &mut w,
+                &tables,
+                &sec.events,
+                sec.dist_multiplier,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>(w.into_bytes())
+        })?;
+        for b in bodies {
+            global_store.push(b);
+        }
+    }
+
+    Ok((local_store, global_store, model_ns))
+}
+
+/// Exact multi-section residual bit price (`min(local, global_residual_model)`),
+/// collecting section residuals **once** so Stage-C finalist ranking matches
+/// `build_sections`'s global-vs-local adoption gate.
+pub(crate) fn exact_multi_section_residual_bits(
+    source: &ModularSource,
+    geometry: &Geometry,
+    workers: usize,
+) -> Result<u64> {
+    let resources = if workers <= 1 {
+        crate::EncodeResources::serial()
+    } else {
+        crate::EncodeResources::groups(workers)
+    };
+    let section_events = collect_all_section_residuals(source, geometry, resources)?;
+    let num_contexts = source.tree.num_contexts().max(1);
+    let sec_workers = resources.workers_for(section_events.len());
+
+    // 1. Shared global residual D bundle + per-section streams.
+    let plain = tables_from_plain_events(num_contexts, &section_events, sec_workers)?;
+    let mut global_bits = residual_model_bits(&plain, &section_events, false, sec_workers);
+    if source.allow_lz77
+        && let Ok(lz) = tables_from_lz77_events(num_contexts, &section_events, sec_workers)
+    {
+        global_bits = global_bits.min(residual_model_bits(&lz, &section_events, true, sec_workers));
+    }
+
+    // 2. Local per-section residual streams (plus extra per-section tree bits).
+    let tree_bits = ma_tree_bit_cost(&source.tree).unwrap_or(0);
+    let local_parts = map_section_chunks(&section_events, sec_workers, |chunk| {
+        let mut sum = 0u64;
+        for sec in chunk {
+            let mut w = BitWriter::counting();
+            write_ans_stream(
+                &mut w,
+                num_contexts,
+                &sec.events,
+                sec.dist_multiplier,
+                source.allow_lz77,
+            )?;
+            sum = sum.saturating_add(w.bit_len());
+        }
+        Ok(sum)
+    })?;
+    let extra_trees = u64::try_from(section_events.len().saturating_sub(1))
+        .unwrap_or(0)
+        .saturating_mul(tree_bits);
+    let local_bits = local_parts
+        .into_iter()
+        .fold(extra_trees, u64::saturating_add);
+
+    Ok(global_bits.min(local_bits))
 }
 
 /// Builds residual tables from every modular residual stream in the frame.
@@ -1340,18 +2203,10 @@ fn collect_all_section_residuals(
     let part = partition_channels(source, geometry.group_dim());
     let mut out = Vec::new();
 
-    let dist_mul = |indices: &[usize]| -> u32 {
-        indices
-            .iter()
-            .filter_map(|&i| source.channels.get(i).map(|c| c.width))
-            .max()
-            .unwrap_or(0)
-    };
-
     if !part.lf_global.is_empty() {
         out.push(SectionResiduals {
-            events: collect_residuals_indices(source, &part.lf_global, None)?,
-            dist_multiplier: dist_mul(&part.lf_global),
+            events: collect_residuals_indices_stream(source, &part.lf_global, None, 0)?,
+            dist_multiplier: section_dist_multiplier(source, &part.lf_global, None),
         });
     }
 
@@ -1364,18 +2219,21 @@ fn collect_all_section_residuals(
                 .ok_or_else(|| {
                     EncodeError::unsupported("an LF group index past the grid", "G.2")
                 })?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = lf_group_stream_index(geometry, rect);
             Ok::<_, EncodeError>(SectionResiduals {
-                events: collect_residuals_indices(
+                events: collect_residuals_indices_stream(
                     source,
                     &part.lf_group,
-                    Some(Rect {
-                        x0,
-                        y0,
-                        width,
-                        height,
-                    }),
+                    Some(rect),
+                    stream_idx,
                 )?,
-                dist_multiplier: dist_mul(&part.lf_group),
+                dist_multiplier: section_dist_multiplier(source, &part.lf_group, Some(rect)),
             })
         })?;
         out.extend(sections);
@@ -1388,18 +2246,21 @@ fn collect_all_section_residuals(
             let (x0, y0, width, height) = geometry
                 .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
                 .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = pass_group_stream_index(geometry, rect);
             Ok::<_, EncodeError>(SectionResiduals {
-                events: collect_residuals_indices(
+                events: collect_residuals_indices_stream(
                     source,
                     &part.pass_group,
-                    Some(Rect {
-                        x0,
-                        y0,
-                        width,
-                        height,
-                    }),
+                    Some(rect),
+                    stream_idx,
                 )?,
-                dist_multiplier: dist_mul(&part.pass_group),
+                dist_multiplier: section_dist_multiplier(source, &part.pass_group, Some(rect)),
             })
         })?;
         out.extend(sections);
@@ -1455,12 +2316,59 @@ fn tables_from_plain_events(
     workers: usize,
 ) -> Result<EntropyTables> {
     let num_contexts = num_contexts.max(1);
+    let total_events: usize = sections.iter().map(|s| s.events.len()).sum();
     let (mut census, any) = merged_literal_census(num_contexts, sections, workers)?;
     seed_empty_contexts(&mut census, num_contexts, !any);
     let config = best_hybrid_config(&census, num_contexts, None)?;
-    let plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
-    EntropyTables::build(&plan, &census)
-        .map_err(|_| EncodeError::unsupported("shared plain residual tables", "C.2.1"))
+    let id_plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
+    let mut best = EntropyTables::build(&id_plan, &census)
+        .map_err(|_| EncodeError::unsupported("shared plain residual tables", "C.2.1"))?;
+    let mut best_bits = residual_model_bits(&best, sections, false, workers);
+
+    if num_contexts > 1 {
+        let (cluster_map, num_clusters) = cluster_residual_contexts(&census, num_contexts);
+        if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+            let mut cluster_census = TokenCensus::new(num_clusters)?;
+            for ctx in 0..num_contexts {
+                let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+                if let Some(hist) = census.context(ctx) {
+                    for (val, cnt) in hist.iter() {
+                        cluster_census.record_many(cl, val, cnt)?;
+                    }
+                }
+            }
+            seed_empty_contexts(&mut cluster_census, num_clusters, !any);
+            let configs: Vec<HybridUintConfig> = (0..num_clusters)
+                .map(|cl| best_hybrid_config_for_ctx(&cluster_census, cl).unwrap_or(config))
+                .collect();
+            let cl_plan = EncoderPlan {
+                mode: CodingMode::Ans,
+                context_map: cmap,
+                context_map_form: ContextMapForm::Auto,
+                configs,
+                log_alphabet_size: None,
+                lz77: None,
+            };
+            if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census) {
+                let bits = residual_model_bits(&cl_tables, sections, false, workers);
+                if bits < best_bits {
+                    best_bits = bits;
+                    best = cl_tables;
+                }
+            }
+        }
+    }
+
+    if total_events <= 4096
+        && let Ok(pref_plan) = EncoderPlan::identity(num_contexts, CodingMode::Prefix, config)
+        && let Ok(pref_tables) = EntropyTables::build(&pref_plan, &census)
+    {
+        let bits = residual_model_bits(&pref_tables, sections, false, workers);
+        if bits < best_bits {
+            best = pref_tables;
+        }
+    }
+    Ok(best)
 }
 
 fn tables_from_lz77_events(
@@ -1536,10 +2444,69 @@ fn tables_from_lz77_events(
         ));
     }
     seed_empty_contexts(&mut census, num_dist, false);
-    let plan = EncoderPlan::identity_with_lz77(num_contexts, CodingMode::Ans, config, lz77)
+    let dist_config = best_hybrid_config_for_ctx(&census, dist_ctx).unwrap_or(config);
+    let shared_plan = EncoderPlan::identity_with_lz77(num_contexts, CodingMode::Ans, config, lz77)
         .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables", "Table C.1"))?;
-    EntropyTables::build(&plan, &census)
-        .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables build", "C.2.1"))
+    let mut best_tables = EntropyTables::build(&shared_plan, &census)
+        .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables build", "C.2.1"))?;
+    let mut best_bits = residual_model_bits(&best_tables, sections, true, workers);
+    if let Ok(ded_plan) = EncoderPlan::identity_with_dedicated_lz77(
+        num_contexts,
+        CodingMode::Ans,
+        config,
+        dist_config,
+        lz77,
+    ) && let Ok(ded_tables) = EntropyTables::build(&ded_plan, &census)
+    {
+        let bits = residual_model_bits(&ded_tables, sections, true, workers);
+        if bits < best_bits {
+            best_bits = bits;
+            best_tables = ded_tables;
+        }
+    }
+    if num_contexts > 1 {
+        let (mut cluster_map, num_lit_clusters) = cluster_residual_contexts(&census, num_contexts);
+        if num_lit_clusters < 255
+            && let Ok(dist_cl) = u8::try_from(num_lit_clusters)
+        {
+            cluster_map.push(dist_cl);
+            let total_clusters = num_lit_clusters + 1;
+            if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+                let mut cluster_census = TokenCensus::new(total_clusters)?;
+                for ctx in 0..num_dist {
+                    let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+                    if let Some(hist) = census.context(ctx) {
+                        for (val, cnt) in hist.iter() {
+                            cluster_census.record_many(cl, val, cnt)?;
+                        }
+                    }
+                }
+                seed_empty_contexts(&mut cluster_census, total_clusters, false);
+                let mut configs: Vec<HybridUintConfig> = (0..num_lit_clusters)
+                    .map(|cl| {
+                        best_hybrid_config_for_ctx_capped(&cluster_census, cl, min_symbol)
+                            .unwrap_or(config)
+                    })
+                    .collect();
+                configs.push(dist_config);
+                let cl_plan = EncoderPlan {
+                    mode: CodingMode::Ans,
+                    context_map: cmap,
+                    context_map_form: ContextMapForm::Auto,
+                    configs,
+                    log_alphabet_size: None,
+                    lz77: Some(lz77),
+                };
+                if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census) {
+                    let bits = residual_model_bits(&cl_tables, sections, true, workers);
+                    if bits < best_bits {
+                        best_tables = cl_tables;
+                    }
+                }
+            }
+        }
+    }
+    Ok(best_tables)
 }
 
 fn residual_model_bits(
@@ -1589,14 +2556,45 @@ fn stream_bit_len(
     w.bit_len()
 }
 
+/// Writes Table H.5 `WPHeader` (`1` bit when default, `52` bits when custom).
+fn write_wp_header(w: &mut BitWriter, wp: &WpHeader) -> Result<()> {
+    if *wp == WpHeader::default_wp() {
+        w.write_bool(true);
+        return Ok(());
+    }
+    let u5 = |v: i64, what: &'static str| -> Result<u32> {
+        if !(0..=31).contains(&v) {
+            return Err(EncodeError::ValueOutOfRange { what, value: v });
+        }
+        Ok(u32::try_from(v).unwrap_or(0))
+    };
+    let u4 = |v: i64, what: &'static str| -> Result<u32> {
+        if !(0..=15).contains(&v) {
+            return Err(EncodeError::ValueOutOfRange { what, value: v });
+        }
+        Ok(u32::try_from(v).unwrap_or(0))
+    };
+    w.write_bool(false);
+    w.write_bits(5, u5(wp.p1, "wp_p1")?)?;
+    w.write_bits(5, u5(wp.p2, "wp_p2")?)?;
+    for &p in &wp.p3 {
+        w.write_bits(5, u5(p, "wp_p3")?)?;
+    }
+    for &wt in &wp.w {
+        w.write_bits(4, u4(wt, "wp_w")?)?;
+    }
+    Ok(())
+}
+
 /// Writes Table H.1 and the transform list (H.2 / Table H.7).
 fn write_modular_header(
     w: &mut BitWriter,
     transforms: &[ModularTransform],
     use_global_tree: bool,
+    wp_header: &WpHeader,
 ) -> Result<()> {
     w.write_bool(use_global_tree);
-    w.write_bool(true); // WPHeader: default_wp
+    write_wp_header(w, wp_header)?;
     let n = u32::try_from(transforms.len()).unwrap_or(0);
     w.write_u32(&NB_TRANSFORMS_SPEC, n)?;
     for tr in transforms {
@@ -1626,13 +2624,17 @@ fn write_modular_header(
 
 /// Writes the MA tree of H.4.2 (six-context stream), breadth-first.
 ///
-/// Public so policy can measure exact tree bits when scoring candidates.
+/// Supports full 32-bit signed decision thresholds (`pack_signed(*value)`) by
+/// compiling a self-contained Prefix/ANS entropy stream over the 6 H.4.2
+/// contexts (and choosing `TREE_CODE` only when every token fits its 15-bit
+/// range and it is strictly shorter).
 ///
 /// # Errors
 ///
 /// Tree-code emission or a bit writer error.
 pub fn write_ma_tree(w: &mut BitWriter, tree: &MaTree) -> Result<()> {
-    TREE_CODE.write_bundle(w, TREE_NUM_CONTEXTS)?;
+    let mut events: Vec<(usize, u32)> = Vec::new();
+    let mut max_val = 0u32;
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(&tree.root);
     while let Some(node) = queue.pop_front() {
@@ -1643,14 +2645,103 @@ pub fn write_ma_tree(w: &mut BitWriter, tree: &MaTree) -> Result<()> {
                 left,
                 right,
             } => {
-                TREE_CODE.write_uint(w, property.saturating_add(1))?; // ctx 1
-                TREE_CODE.write_uint(w, pack_signed(*value))?; // ctx 0
+                let p_sym = property.saturating_add(1);
+                let v_sym = pack_signed(*value);
+                max_val = max_val.max(p_sym).max(v_sym);
+                events.push((1, p_sym));
+                events.push((0, v_sym));
                 queue.push_back(left);
                 queue.push_back(right);
             }
-            MaNode::Leaf { predictor, .. } => write_leaf_node(w, *predictor)?,
+            MaNode::Leaf {
+                predictor,
+                offset,
+                multiplier,
+                ..
+            } => {
+                let pred_sym = predictor.index();
+                let off_sym = pack_signed(*offset);
+                let (mul_log, mul_bits) = check_leaf_multiplier(*multiplier)?;
+                max_val = max_val
+                    .max(pred_sym)
+                    .max(off_sym)
+                    .max(mul_log)
+                    .max(mul_bits);
+                events.push((1, 0));
+                events.push((2, pred_sym));
+                events.push((3, off_sym));
+                events.push((4, mul_log));
+                events.push((5, mul_bits));
+            }
         }
     }
+
+    let mut best: Option<BitWriter> = None;
+    if max_val <= TREE_CODE.max_value() {
+        let mut flat_w = BitWriter::new();
+        if TREE_CODE
+            .write_bundle(&mut flat_w, TREE_NUM_CONTEXTS)
+            .is_ok()
+        {
+            let mut ok = true;
+            for &(_, val) in &events {
+                if TREE_CODE.write_uint(&mut flat_w, val).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                best = Some(flat_w);
+            }
+        }
+    }
+
+    let mut census = TokenCensus::new(TREE_NUM_CONTEXTS)?;
+    for &(ctx, val) in &events {
+        census.record(ctx, val)?;
+    }
+    seed_empty_contexts(&mut census, TREE_NUM_CONTEXTS, events.is_empty());
+
+    let single_map = jpxl_entropy::encode::ContextMap::new(vec![0u8; TREE_NUM_CONTEXTS])?;
+    let id_map = jpxl_entropy::encode::ContextMap::identity(TREE_NUM_CONTEXTS)?;
+    for cmap in [&single_map, &id_map] {
+        for mode in [CodingMode::Prefix, CodingMode::Ans] {
+            for &(split, msb, lsb) in &[(4u32, 2u32, 0u32), (2, 0, 0), (0, 0, 0)] {
+                let Ok(conf) = HybridUintConfig::new(split, msb, lsb) else {
+                    continue;
+                };
+                let configs = vec![conf; cmap.num_clusters()];
+                let Ok(plan) = EncoderPlan::clustered(cmap.clone(), mode, configs) else {
+                    continue;
+                };
+                let Ok(tables) = EntropyTables::build(&plan, &census) else {
+                    continue;
+                };
+                let mut probe = BitWriter::new();
+                if tables.write_bundle(&mut probe).is_err() {
+                    continue;
+                }
+                let mut enc = SymbolEncoder::new(&tables);
+                let mut ok = true;
+                for &(ctx, val) in &events {
+                    if enc.push_uint(ctx, val).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || enc.write_stream(&mut probe).is_err() {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| probe.bit_len() < b.bit_len()) {
+                    best = Some(probe);
+                }
+            }
+        }
+    }
+
+    let chosen =
+        best.ok_or_else(|| EncodeError::unsupported("MA tree entropy encoding", "H.4.2"))?;
+    append_bits(w, &chosen);
     Ok(())
 }
 
@@ -1770,37 +2861,58 @@ pub(crate) fn estimate_residual_bits_sampled_with(
     row_stride: u32,
     workers: usize,
 ) -> Result<u64> {
-    if source.tree.contains_predictor(Predictor::Weighted) {
+    if source.allow_lossy {
         return estimate_residual_bits_full_with(source, workers);
     }
-    let indices: Vec<usize> = (0..source.channels.len()).collect();
-    let events = collect_residuals_indices_sampled(source, &indices, row_stride)?;
-    // Extrapolate the sample back to a whole-frame estimate. Callers add
-    // whole-frame fixed costs -- notably `ma_tree_bit_cost * sections` in
-    // `lossless::total_cost_source` -- to whatever this returns, so returning
-    // the bits for a 1/stride subset would compare a scaled-down saving
-    // against an unscaled-up cost. That mismatch scales with the stride, so it
-    // over-prices every extra context by exactly the sampling ratio and grows
-    // worse as frames get bigger: the split that pays for itself at stride 1
-    // looks like a loss at stride 4. Extrapolating here keeps the tier's
-    // return value in one unit -- estimated bits for the whole frame -- which
-    // is the same unit `estimate_residual_bits_full` and the Exact tier speak.
-    let scanned = u64::try_from(events.len()).unwrap_or(u64::MAX);
-    let total: u64 = indices
-        .iter()
-        .filter_map(|&i| source.channels.get(i))
-        .map(|ch| u64::from(ch.width).saturating_mul(u64::from(ch.height)))
-        .fold(0u64, u64::saturating_add);
-    hybrid_estimate_from_events(&events, source.tree.num_contexts(), scanned, total)
+    if row_stride <= 1 {
+        return estimate_residual_bits_full_with(source, workers);
+    }
+    let num_contexts = source.tree.num_contexts().max(1);
+    let mut census = TokenCensus::new(num_contexts)?;
+    let mut any = false;
+    for (local_idx, ch) in source.channels.iter().enumerate() {
+        if ch.width == 0 || ch.height == 0 {
+            continue;
+        }
+        let local_channel = u32::try_from(local_idx).unwrap_or(u32::MAX);
+        collect_plane_residuals_stratified(
+            &ch.data,
+            ch.width,
+            ch.height,
+            row_stride,
+            &source.tree,
+            local_channel,
+            &mut census,
+            &mut any,
+        )?;
+    }
+    seed_empty_contexts(&mut census, num_contexts, !any);
+    let config = best_hybrid_config(&census, num_contexts, None)?;
+    let data = hybrid_data_cost(&census, num_contexts, &config);
+    const TABLE_OVERHEAD_BITS: f64 = 256.0;
+    const PER_LEAF_MDL_BITS: f64 = 96.0;
+    #[allow(clippy::cast_precision_loss, reason = "context counts are small")]
+    let mdl_overhead =
+        TABLE_OVERHEAD_BITS + PER_LEAF_MDL_BITS * (num_contexts.saturating_sub(1) as f64);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bit estimate for ranking only; floored to non-negative u64"
+    )]
+    let bits = if data.is_finite() {
+        (data + mdl_overhead).max(0.0).ceil() as u64
+    } else {
+        u64::MAX / 4
+    };
+    Ok(bits)
 }
 
 /// Shared Shannon-hybrid cost tail for both the full and sampled scorers.
 ///
-/// `scanned` and `total` express how much of the frame `events` actually
-/// covers; the data cost is extrapolated by `total / scanned` so the result is
-/// always an estimate for the whole frame. The fixed table overhead is *not*
-/// extrapolated -- one set of ANS tables is emitted however densely the
-/// estimate sampled. Pass `scanned == total` for an unsampled scan.
+/// Sums conditional per-context Shannon entropy plus an MDL per-leaf table
+/// penalty (`96` bits per additional leaf context) so the cheap ranker does not
+/// confuse pooled marginal entropy with multi-context conditional entropy or
+/// split small regions for zero net table gain.
 fn hybrid_estimate_from_events(
     events: &[(usize, u32)],
     num_contexts: usize,
@@ -1815,8 +2927,6 @@ fn hybrid_estimate_from_events(
     seed_empty_contexts(&mut census, num_contexts, events.is_empty());
     let config = best_hybrid_config(&census, num_contexts, None)?;
     let data = hybrid_data_cost(&census, num_contexts, &config);
-    // Whole-frame extrapolation (see the doc comment). Exactly 1.0 when the
-    // scan was unsampled, so the full scorer is bit-for-bit unaffected.
     #[allow(
         clippy::cast_precision_loss,
         reason = "sample counts stay far inside f64's exact-integer range"
@@ -1826,29 +2936,22 @@ fn hybrid_estimate_from_events(
     } else {
         data
     };
-    // Clustered ANS tables are usually hundreds of bits; a fixed pad keeps the
-    // estimate from systematically undercutting exact prices.
     const TABLE_OVERHEAD_BITS: f64 = 256.0;
+    const PER_LEAF_MDL_BITS: f64 = 96.0;
+    #[allow(clippy::cast_precision_loss, reason = "context counts are small")]
+    let mdl_overhead =
+        TABLE_OVERHEAD_BITS + PER_LEAF_MDL_BITS * (num_contexts.saturating_sub(1) as f64);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "bit estimate for ranking only; floored to non-negative u64"
     )]
     let bits = if data.is_finite() {
-        (data + TABLE_OVERHEAD_BITS).max(0.0).ceil() as u64
+        (data + mdl_overhead).max(0.0).ceil() as u64
     } else {
         u64::MAX / 4
     };
     Ok(bits)
-}
-
-fn write_leaf_node(w: &mut BitWriter, predictor: Predictor) -> Result<()> {
-    TREE_CODE.write_uint(w, 0)?; // ctx 1: property+1 == 0 → leaf
-    TREE_CODE.write_uint(w, predictor.index())?; // ctx 2
-    TREE_CODE.write_uint(w, pack_signed(0))?; // ctx 3: offset
-    TREE_CODE.write_uint(w, 0)?; // ctx 4: mul_log
-    TREE_CODE.write_uint(w, 0)?; // ctx 5: mul_bits → multiplier 1
-    Ok(())
 }
 
 /// Residual-codes selected channels; `rect` clips when `Some` (group sections).
@@ -1862,12 +2965,18 @@ pub fn write_residual_payload_indices(
     indices: &[usize],
     rect: Option<Rect>,
 ) -> Result<()> {
-    let events = collect_residuals_indices(source, indices, rect)?;
-    let dist_mul = indices
-        .iter()
-        .filter_map(|&i| source.channels.get(i).map(|c| c.width))
-        .max()
-        .unwrap_or(0);
+    write_residual_payload_indices_stream(w, source, indices, rect, 0)
+}
+
+fn write_residual_payload_indices_stream(
+    w: &mut BitWriter,
+    source: &ModularSource,
+    indices: &[usize],
+    rect: Option<Rect>,
+    stream_index: u32,
+) -> Result<()> {
+    let events = collect_residuals_indices_stream(source, indices, rect, stream_index)?;
+    let dist_mul = section_dist_multiplier(source, indices, rect);
     write_ans_stream(
         w,
         source.tree.num_contexts(),
@@ -1991,7 +3100,8 @@ fn write_ans_stream(
     Ok(())
 }
 
-/// Literal-only ANS residual stream (LZ77 flag false).
+/// Literal-only ANS/Prefix residual stream (LZ77 flag false), trying both
+/// identity and JS-clustered `ContextMap`s plus `Prefix` codes on short streams.
 fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Result<BitWriter> {
     let num_contexts = num_contexts.max(1);
     let mut census = TokenCensus::new(num_contexts)?;
@@ -2000,16 +3110,75 @@ fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Resu
     }
     seed_empty_contexts(&mut census, num_contexts, events.is_empty());
     let config = best_hybrid_config(&census, num_contexts, None)?;
-    let plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
-    let tables = EntropyTables::build(&plan, &census)?;
-    let mut w = BitWriter::new();
-    tables.write_bundle(&mut w)?;
-    let mut encoder = SymbolEncoder::new(&tables);
-    for &(ctx, value) in events {
-        encoder.push_uint(ctx, value)?;
+    let emit = |plan: &EncoderPlan| -> Result<BitWriter> {
+        let tables = EntropyTables::build(plan, &census)?;
+        let mut w = BitWriter::new();
+        tables.write_bundle(&mut w)?;
+        let mut encoder = SymbolEncoder::new(&tables);
+        for &(ctx, value) in events {
+            encoder.push_uint(ctx, value)?;
+        }
+        encoder.write_stream(&mut w)?;
+        Ok(w)
+    };
+    let id_plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
+    let mut best = emit(&id_plan)?;
+
+    if num_contexts > 1 {
+        let (cluster_map, num_clusters) = cluster_residual_contexts(&census, num_contexts);
+        if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+            let mut cluster_census = TokenCensus::new(num_clusters)?;
+            for ctx in 0..num_contexts {
+                let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+                if let Some(hist) = census.context(ctx) {
+                    for (val, cnt) in hist.iter() {
+                        cluster_census.record_many(cl, val, cnt)?;
+                    }
+                }
+            }
+            seed_empty_contexts(&mut cluster_census, num_clusters, events.is_empty());
+            let configs: Vec<HybridUintConfig> = (0..num_clusters)
+                .map(|cl| best_hybrid_config_for_ctx(&cluster_census, cl).unwrap_or(config))
+                .collect();
+            let cl_ans = EncoderPlan {
+                mode: CodingMode::Ans,
+                context_map: cmap.clone(),
+                context_map_form: ContextMapForm::Auto,
+                configs: configs.clone(),
+                log_alphabet_size: None,
+                lz77: None,
+            };
+            if let Ok(cand) = emit(&cl_ans)
+                && cand.bit_len() < best.bit_len()
+            {
+                best = cand;
+            }
+            if events.len() <= 4096 {
+                let cl_pref = EncoderPlan {
+                    mode: CodingMode::Prefix,
+                    context_map: cmap,
+                    context_map_form: ContextMapForm::Auto,
+                    configs,
+                    log_alphabet_size: None,
+                    lz77: None,
+                };
+                if let Ok(cand) = emit(&cl_pref)
+                    && cand.bit_len() < best.bit_len()
+                {
+                    best = cand;
+                }
+            }
+        }
     }
-    encoder.write_stream(&mut w)?;
-    Ok(w)
+
+    if events.len() <= 4096
+        && let Ok(pref_plan) = EncoderPlan::identity(num_contexts, CodingMode::Prefix, config)
+        && let Ok(cand) = emit(&pref_plan)
+        && cand.bit_len() < best.bit_len()
+    {
+        best = cand;
+    }
+    Ok(best)
 }
 
 /// ANS residual stream with LZ77, or an error if copies cannot be expressed.
@@ -2017,7 +3186,7 @@ fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Resu
 /// `dist_multiplier` is H.3's value (largest channel width). Match distances
 /// are 1-based positions in the residual sequence; raw wire distances use the
 /// C.3.3 transform inverse so the modular decoder recovers them.
-fn encode_ans_stream_lz77(
+pub(crate) fn encode_ans_stream_lz77(
     num_contexts: usize,
     events: &[(usize, u32)],
     dist_multiplier: u32,
@@ -2077,31 +3246,91 @@ fn encode_ans_stream_lz77(
             "C.3.3",
         ));
     }
-    let plan = EncoderPlan::identity_with_lz77(num_contexts, CodingMode::Ans, config, lz77)?;
-    let tables = EntropyTables::build(&plan, &census)?;
-    let mut w = BitWriter::new();
-    tables.write_bundle(&mut w)?;
-    let mut encoder = SymbolEncoder::new(&tables);
-    for ev in &coded {
-        match *ev {
-            LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value)?,
-            LzEvent::Copy {
-                ctx,
-                length,
-                raw_distance,
-            } => encoder.push_copy(ctx, length, raw_distance)?,
+    let encode_with_plan = |plan: EncoderPlan| -> Result<BitWriter> {
+        let tables = EntropyTables::build(&plan, &census)?;
+        let mut w = BitWriter::new();
+        tables.write_bundle(&mut w)?;
+        let mut encoder = SymbolEncoder::new(&tables);
+        for ev in &coded {
+            match *ev {
+                LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value)?,
+                LzEvent::Copy {
+                    ctx,
+                    length,
+                    raw_distance,
+                } => encoder.push_copy(ctx, length, raw_distance)?,
+            }
+        }
+        encoder.write_stream(&mut w)?;
+        Ok(w)
+    };
+    let mut best_w = encode_with_plan(EncoderPlan::identity_with_lz77(
+        num_contexts,
+        CodingMode::Ans,
+        config,
+        lz77,
+    )?)?;
+    let dist_config = best_hybrid_config_for_ctx(&census, dist_ctx).unwrap_or(config);
+    if let Ok(ded_plan) = EncoderPlan::identity_with_dedicated_lz77(
+        num_contexts,
+        CodingMode::Ans,
+        config,
+        dist_config,
+        lz77,
+    ) && let Ok(ded_w) = encode_with_plan(ded_plan)
+        && ded_w.bit_len() < best_w.bit_len()
+    {
+        best_w = ded_w;
+    }
+    if num_contexts > 1 {
+        let (mut cluster_map, num_lit_clusters) = cluster_residual_contexts(&census, num_contexts);
+        if num_lit_clusters < 255
+            && let Ok(dist_cl) = u8::try_from(num_lit_clusters)
+        {
+            cluster_map.push(dist_cl);
+            let total_clusters = num_lit_clusters + 1;
+            if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+                let mut cluster_census = TokenCensus::new(total_clusters)?;
+                for ctx in 0..num_dist {
+                    let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+                    if let Some(hist) = census.context(ctx) {
+                        for (val, cnt) in hist.iter() {
+                            cluster_census.record_many(cl, val, cnt)?;
+                        }
+                    }
+                }
+                seed_empty_contexts(&mut cluster_census, total_clusters, false);
+                let mut configs: Vec<HybridUintConfig> = (0..num_lit_clusters)
+                    .map(|cl| {
+                        best_hybrid_config_for_ctx_capped(&cluster_census, cl, min_symbol)
+                            .unwrap_or(config)
+                    })
+                    .collect();
+                configs.push(dist_config);
+                let cl_plan = EncoderPlan {
+                    mode: CodingMode::Ans,
+                    context_map: cmap,
+                    context_map_form: ContextMapForm::Auto,
+                    configs,
+                    log_alphabet_size: None,
+                    lz77: Some(lz77),
+                };
+                if let Ok(cl_w) = encode_with_plan(cl_plan)
+                    && cl_w.bit_len() < best_w.bit_len()
+                {
+                    best_w = cl_w;
+                }
+            }
         }
     }
-    encoder.write_stream(&mut w)?;
-    Ok(w)
+    Ok(best_w)
 }
 
 /// Inverse of C.3.3 `resolve_distance` for a desired 1-based window distance.
 ///
-/// With `dist_multiplier == 0` the wire stores `distance - 1`. Otherwise values
-/// below 120 index the special table, and larger values encode as
-/// `distance + 119`. We always use the `+ 119` form when `dist_multiplier > 0`
-/// so every 1D residual distance is expressible without searching the table.
+/// Searches Table C.2's 120 2D neighbourhood offsets (`SPECIAL_DISTANCES`) first
+/// when `dist_multiplier > 0` so vertical/diagonal matches (`distance == M`,
+/// `M ± 1`, `2*M`, etc.) emit compact `0..119` symbols instead of `distance + 119`!
 fn encode_raw_distance(distance: u64, dist_multiplier: u32) -> Result<u32> {
     if distance == 0 {
         return Err(EncodeError::unsupported("LZ77 distance of zero", "C.3.3"));
@@ -2109,6 +3338,13 @@ fn encode_raw_distance(distance: u64, dist_multiplier: u32) -> Result<u32> {
     if dist_multiplier == 0 {
         return u32::try_from(distance - 1)
             .map_err(|_| EncodeError::unsupported("LZ77 distance exceeds u32", "C.3.3"));
+    }
+    let m = i64::from(dist_multiplier);
+    for (raw, &(dx, dy)) in jpxl_entropy::lz77::SPECIAL_DISTANCES.iter().enumerate() {
+        let resolved = (i64::from(dx) + m * i64::from(dy)).max(1);
+        if u64::try_from(resolved).ok() == Some(distance) {
+            return Ok(u32::try_from(raw).unwrap_or(0));
+        }
     }
     // distance = raw - 119  ⇒  raw = distance + 119, for raw ≥ 120.
     let raw = distance
@@ -2188,6 +3424,11 @@ fn greedy_lz77_events(
 }
 
 /// Same as [`greedy_lz77_events`] with an explicit lookback (tests / measurement).
+///
+/// Combines a bounded 3-symbol hash chain (`MAX_CHAIN_STEPS = 64`) with explicit
+/// probing of key 2D `SPECIAL_DISTANCES` (`M`, `M ± 1`, `2M`, `3M`, `4M`) and
+/// 1-step lazy match lookahead so long vertical/2D copies are never missed even
+/// when constant-zero runs saturate a hash bucket.
 fn greedy_lz77_events_lookback(
     events: &[(usize, u32)],
     min_length: u32,
@@ -2199,80 +3440,164 @@ fn greedy_lz77_events_lookback(
     let mut out = Vec::with_capacity(n);
     let min_len = min_length as usize;
     let max_len = max_length as usize;
-    // Hash chain: head[bucket] = most recent position with that 3-value hash,
-    // prev[pos] = previous position in the same bucket (or NONE).
     const NONE: u32 = u32::MAX;
     const BUCKETS: usize = 4096;
+    const MAX_CHAIN_STEPS: usize = 64;
     let mut head = [NONE; BUCKETS];
     let mut prev = vec![NONE; n];
-    let mut i = 0usize;
-    while i < n {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize; // 1-based
-        let search_start = i.saturating_sub(lookback);
 
-        if min_len >= 3 && i + 2 < n {
-            // Walk the chain of positions that share the same first three
-            // residual values; extend each candidate. Only distances inside
-            // the lookback window are accepted.
-            let h = residual_lz77_hash3(events, i);
-            let mut pos = head.get(h).copied().unwrap_or(NONE);
-            while pos != NONE {
+    // Precompute distinct positive 2D special-distance offsets within `lookback`.
+    let mut special_dists: Vec<usize> = Vec::new();
+    if dist_multiplier > 0 {
+        let m = i64::from(dist_multiplier);
+        for &(dx, dy) in jpxl_entropy::lz77::SPECIAL_DISTANCES.iter().take(32) {
+            let d = i64::from(dx) + m * i64::from(dy);
+            if let Ok(du) = usize::try_from(d)
+                && du >= 1
+                && du <= lookback
+                && !special_dists.contains(&du)
+            {
+                special_dists.push(du);
+            }
+        }
+    }
+
+    let find_best = |at_idx: usize,
+                     head_ref: &[u32; BUCKETS],
+                     prev_ref: &[u32]|
+     -> (usize, usize) {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let search_start = at_idx.saturating_sub(lookback);
+        if min_len >= 3 && at_idx + 2 < n {
+            let a0 = events.get(at_idx).map(|e| e.1);
+            let a1 = events.get(at_idx + 1).map(|e| e.1);
+            let a2 = events.get(at_idx + 2).map(|e| e.1);
+            let h = residual_lz77_hash3(events, at_idx);
+            let mut pos = head_ref.get(h).copied().unwrap_or(NONE);
+            let mut steps = 0usize;
+            while pos != NONE && steps < MAX_CHAIN_STEPS {
                 let start = pos as usize;
                 if start < search_start {
                     break;
                 }
-                let dist = i - start;
-                // Same first three by construction of the hash chain (verify
-                // in case of collision).
-                if events.get(start).map(|e| e.1) == events.get(i).map(|e| e.1)
-                    && events.get(start + 1).map(|e| e.1) == events.get(i + 1).map(|e| e.1)
-                    && events.get(start + 2).map(|e| e.1) == events.get(i + 2).map(|e| e.1)
+                let dist = at_idx - start;
+                if events.get(start).map(|e| e.1) == a0
+                    && events.get(start + 1).map(|e| e.1) == a1
+                    && events.get(start + 2).map(|e| e.1) == a2
                 {
                     let mut len = 3usize;
                     while len < max_len
-                        && i + len < n
-                        && events.get(start + len).map(|e| e.1) == events.get(i + len).map(|e| e.1)
+                        && at_idx + len < n
+                        && events.get(start + len).map(|e| e.1)
+                            == events.get(at_idx + len).map(|e| e.1)
                     {
                         len += 1;
                     }
-                    // Strictly longer wins; equal length keeps nearer match
-                    // (chain walks newest → oldest).
                     if len >= min_len && len > best_len {
                         best_len = len;
                         best_dist = dist;
                         if best_len == max_len {
-                            break;
+                            return (best_len, best_dist);
                         }
                     }
                 }
-                pos = prev.get(start).copied().unwrap_or(NONE);
+                pos = prev_ref.get(start).copied().unwrap_or(NONE);
+                steps += 1;
+            }
+            for &dist in &special_dists {
+                if dist > at_idx || best_len == max_len {
+                    continue;
+                }
+                let start = at_idx - dist;
+                if start < search_start {
+                    continue;
+                }
+                if events.get(start).map(|e| e.1) == a0
+                    && events.get(start + 1).map(|e| e.1) == a1
+                    && events.get(start + 2).map(|e| e.1) == a2
+                {
+                    let mut len = 3usize;
+                    while len < max_len
+                        && at_idx + len < n
+                        && events.get(start + len).map(|e| e.1)
+                            == events.get(at_idx + len).map(|e| e.1)
+                    {
+                        len += 1;
+                    }
+                    if len >= min_len && (len > best_len || (len == best_len && dist < best_dist)) {
+                        best_len = len;
+                        best_dist = dist;
+                    }
+                }
             }
         } else {
-            // Tail / short min_length: linear reverse scan (rare).
-            for start in (search_start..i).rev() {
-                let dist = i - start;
+            for start in (search_start..at_idx).rev() {
                 if best_len == max_len {
                     break;
                 }
-                if events.get(start).map(|e| e.1) != events.get(i).map(|e| e.1) {
+                if events.get(start).map(|e| e.1) != events.get(at_idx).map(|e| e.1) {
                     continue;
                 }
                 let mut len = 1usize;
                 while len < max_len
-                    && i + len < n
-                    && events.get(start + len).map(|e| e.1) == events.get(i + len).map(|e| e.1)
+                    && at_idx + len < n
+                    && events.get(start + len).map(|e| e.1) == events.get(at_idx + len).map(|e| e.1)
                 {
                     len += 1;
                 }
                 if len >= min_len && len > best_len {
                     best_len = len;
-                    best_dist = dist;
+                    best_dist = at_idx - start;
                 }
             }
         }
+        (best_len, best_dist)
+    };
 
-        if best_len >= min_len {
+    let mut i = 0usize;
+    while i < n {
+        let (best_len, best_dist) = find_best(i, &head, &prev);
+
+        // Short zero-literal runs (`len <= 4` of all `0`s) cost ~2-4 bits as
+        // ANS literals vs ~12+ bits as a `(length, distance)` copy pair; gate
+        // them out unless the zero run is at least 5 symbols long!
+        let short_zero_run = best_len > 0
+            && best_len <= 4
+            && (0..best_len).all(|k| events.get(i + k).is_some_and(|e| e.1 == 0));
+
+        if best_len >= min_len && !short_zero_run {
+            // 1-step lazy match lookahead: if advancing by 1 literal yields a
+            // match at `i + 1` strictly longer by >= 2 symbols, emit literal `i`.
+            if best_len + 2 <= max_len && i + 1 < n {
+                insert_lz77_chain(events, i, &mut head, &mut prev);
+                let (next_len, _) = find_best(i + 1, &head, &prev);
+                if next_len >= best_len + 2 {
+                    let (ctx, value) = events.get(i).copied().unwrap_or((0, 0));
+                    out.push(LzEvent::Lit { ctx, value });
+                    i += 1;
+                    continue;
+                }
+                // Otherwise keep the match at `i` (note `i` is already in chain!).
+                let ctx = events.get(i).map_or(0, |e| e.0);
+                if let Ok(raw_distance) = encode_raw_distance(best_dist as u64, dist_multiplier) {
+                    out.push(LzEvent::Copy {
+                        ctx,
+                        length: u32::try_from(best_len).unwrap_or(max_length),
+                        raw_distance,
+                    });
+                    for k in 1..best_len {
+                        insert_lz77_chain(events, i + k, &mut head, &mut prev);
+                    }
+                    i += best_len;
+                    continue;
+                }
+                let (ctx, value) = events.get(i).copied().unwrap_or((0, 0));
+                out.push(LzEvent::Lit { ctx, value });
+                i += 1;
+                continue;
+            }
+
             let ctx = events.get(i).map_or(0, |e| e.0);
             let Ok(raw_distance) = encode_raw_distance(best_dist as u64, dist_multiplier) else {
                 let (ctx, value) = events.get(i).copied().unwrap_or((0, 0));
@@ -2286,8 +3611,6 @@ fn greedy_lz77_events_lookback(
                 length: u32::try_from(best_len).unwrap_or(max_length),
                 raw_distance,
             });
-            // Insert every position covered by the copy so later matches can
-            // land inside the expanded history (decoder expands the same way).
             for k in 0..best_len {
                 insert_lz77_chain(events, i + k, &mut head, &mut prev);
             }
@@ -2402,6 +3725,230 @@ pub(crate) fn best_hybrid_config(
     })
 }
 
+/// Picks the best [`HybridUintConfig`] for a single pre-clustered context
+/// (used for the dedicated LZ77 distance context).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "counts fit comfortably inside f64's exact integer range"
+)]
+pub(crate) fn best_hybrid_config_for_ctx(
+    census: &TokenCensus,
+    ctx: usize,
+) -> Option<HybridUintConfig> {
+    best_hybrid_config_for_ctx_capped(census, ctx, u32::MAX)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "counts fit comfortably inside f64's exact integer range"
+)]
+fn best_hybrid_config_for_ctx_capped(
+    census: &TokenCensus,
+    ctx: usize,
+    max_literal_token: u32,
+) -> Option<HybridUintConfig> {
+    let hist = census.context(ctx)?;
+    let mut best: Option<(f64, HybridUintConfig)> = None;
+    for &(split, msb, lsb) in HYBRID_CANDIDATES {
+        let Ok(config) = HybridUintConfig::new(split, msb, lsb) else {
+            continue;
+        };
+        let mut token_counts: Vec<u64> = Vec::new();
+        let mut extra_bits = 0.0f64;
+        let mut ok = true;
+        for (value, count) in hist.iter() {
+            let Ok(split_tok) = config.tokenize(value) else {
+                ok = false;
+                break;
+            };
+            if split_tok.token >= max_literal_token {
+                ok = false;
+                break;
+            }
+            let token = usize::try_from(split_tok.token).unwrap_or(usize::MAX);
+            if token_counts.len() <= token {
+                token_counts.resize(token + 1, 0);
+            }
+            if let Some(slot) = token_counts.get_mut(token) {
+                *slot = slot.saturating_add(count);
+            }
+            extra_bits += count as f64 * f64::from(split_tok.extra_bits);
+        }
+        if !ok {
+            continue;
+        }
+        let total: u64 = token_counts.iter().sum();
+        let mut data = 0.0f64;
+        if total > 0 {
+            for &c in &token_counts {
+                if c > 0 {
+                    let p = c as f64 / total as f64;
+                    data += -(c as f64) * p.log2();
+                }
+            }
+        }
+        let cost = data + extra_bits;
+        if best.is_none_or(|(b, _)| cost < b) {
+            best = Some((cost, config));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// Greedy Jensen-Shannon context clustering for multi-leaf Modular residual
+/// streams when merging two leaf histograms saves more than an ANS histogram header.
+#[allow(clippy::cast_precision_loss, reason = "entropy pricing only")]
+fn cluster_residual_contexts(census: &TokenCensus, num_contexts: usize) -> (Vec<u8>, usize) {
+    if num_contexts <= 1 || num_contexts > 255 {
+        let map: Vec<u8> = (0..num_contexts)
+            .map(|i| u8::try_from(i.min(255)).unwrap_or(0))
+            .collect();
+        let n = map.iter().copied().max().map_or(1, |m| usize::from(m) + 1);
+        return (map, n);
+    }
+    const MERGE_THRESHOLD_BITS: f64 = 112.0;
+    let mut hists: Vec<[u64; 32]> = vec![[0u64; 32]; num_contexts];
+    let mut totals: Vec<u64> = vec![0u64; num_contexts];
+    for ctx in 0..num_contexts {
+        if let Some(raw) = census.context(ctx)
+            && let (Some(bins), Some(tot)) = (hists.get_mut(ctx), totals.get_mut(ctx))
+        {
+            for (val, cnt) in raw.iter() {
+                let bucket = if val < 16 {
+                    val as usize
+                } else {
+                    (16 + (31 - val.leading_zeros() - 4) as usize).min(31)
+                };
+                if let Some(b) = bins.get_mut(bucket) {
+                    *b = b.saturating_add(cnt);
+                }
+                *tot = tot.saturating_add(cnt);
+            }
+        }
+    }
+    let shannon = |bins: &[u64; 32], total: u64| -> f64 {
+        if total == 0 {
+            return 0.0;
+        }
+        let tf = total as f64;
+        bins.iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| -(c as f64) * (c as f64 / tf).log2())
+            .sum()
+    };
+    let mut alive: Vec<bool> = vec![true; num_contexts];
+    let mut parent: Vec<usize> = (0..num_contexts).collect();
+    loop {
+        let mut best_pair: Option<(f64, usize, usize)> = None;
+        for i in 0..num_contexts {
+            if !alive.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let (Some(hi), Some(&ti)) = (hists.get(i), totals.get(i)) else {
+                continue;
+            };
+            let ci = shannon(hi, ti);
+            for j in (i + 1)..num_contexts {
+                if !alive.get(j).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (Some(hj), Some(&tj)) = (hists.get(j), totals.get(j)) else {
+                    continue;
+                };
+                let cj = shannon(hj, tj);
+                let mut merged = [0u64; 32];
+                for ((m, &a), &b) in merged.iter_mut().zip(hi.iter()).zip(hj.iter()) {
+                    *m = a + b;
+                }
+                let delta = shannon(&merged, ti + tj) - (ci + cj);
+                if delta <= MERGE_THRESHOLD_BITS && best_pair.is_none_or(|(b, _, _)| delta < b) {
+                    best_pair = Some((delta, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best_pair else {
+            break;
+        };
+        if let (Some(&hj), Some(&tj)) = (hists.get(j), totals.get(j)) {
+            if let Some(hi) = hists.get_mut(i) {
+                for (a, &b) in hi.iter_mut().zip(hj.iter()) {
+                    *a += b;
+                }
+            }
+            if let Some(ti) = totals.get_mut(i) {
+                *ti += tj;
+            }
+        }
+        if let Some(aj) = alive.get_mut(j) {
+            *aj = false;
+        }
+        for p in &mut parent {
+            if *p == j {
+                *p = i;
+            }
+        }
+    }
+    let mut dense_id = vec![u8::MAX; num_contexts];
+    let mut next = 0u8;
+    let mut out = Vec::with_capacity(num_contexts);
+    for &root in &parent {
+        let id = match dense_id.get(root).copied() {
+            Some(existing) if existing != u8::MAX => existing,
+            _ => {
+                let assigned = next;
+                next = next.saturating_add(1);
+                if let Some(slot) = dense_id.get_mut(root) {
+                    *slot = assigned;
+                }
+                assigned
+            }
+        };
+        out.push(id);
+    }
+    (out, usize::from(next).max(1))
+}
+
+/// Computes H.3's `dist_multiplier` for a section: the largest width among the
+/// section's active channels, clipped to the group rectangle when `rect` is `Some`.
+fn section_dist_multiplier(source: &ModularSource, indices: &[usize], rect: Option<Rect>) -> u32 {
+    indices
+        .iter()
+        .filter_map(|&i| {
+            let ch = source.channels.get(i)?;
+            let sample_rect = channel_sample_rect(ch, rect);
+            (sample_rect.width > 0 && sample_rect.height > 0).then_some(sample_rect.width)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn channel_sample_rect(ch: &CodedChannel, rect: Option<Rect>) -> Rect {
+    match rect {
+        None => Rect {
+            x0: 0,
+            y0: 0,
+            width: ch.width,
+            height: ch.height,
+        },
+        Some(r) => {
+            let hs = u32::try_from(ch.hshift.clamp(0, 31)).unwrap_or(0);
+            let vs = u32::try_from(ch.vshift.clamp(0, 31)).unwrap_or(0);
+            let x0 = r.x0 >> hs;
+            let y0 = r.y0 >> vs;
+            let x1 = (r.x0 + r.width).div_ceil(1u32 << hs);
+            let y1 = (r.y0 + r.height).div_ceil(1u32 << vs);
+            let width = x1.saturating_sub(x0).min(ch.width.saturating_sub(x0));
+            let height = y1.saturating_sub(y0).min(ch.height.saturating_sub(y0));
+            Rect {
+                x0,
+                y0,
+                width,
+                height,
+            }
+        }
+    }
+}
+
 fn literals_below_min_symbol(
     census: &TokenCensus,
     num_contexts: usize,
@@ -2424,13 +3971,19 @@ fn literals_below_min_symbol(
     true
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "token counts fit inside f64's exact integer range"
+)]
 fn hybrid_data_cost(census: &TokenCensus, num_contexts: usize, config: &HybridUintConfig) -> f64 {
     let mut token_counts: Vec<u64> = Vec::new();
-    let mut extra_bits = 0.0f64;
+    let mut total_cost = 0.0f64;
     for ctx in 0..num_contexts {
         let Some(hist) = census.context(ctx) else {
             continue;
         };
+        token_counts.fill(0);
+        let mut extra_bits = 0.0f64;
         for (value, count) in hist.iter() {
             let Ok(split) = config.tokenize(value) else {
                 return f64::INFINITY;
@@ -2444,20 +3997,20 @@ fn hybrid_data_cost(census: &TokenCensus, num_contexts: usize, config: &HybridUi
             }
             extra_bits += count as f64 * f64::from(split.extra_bits);
         }
-    }
-    let total: u64 = token_counts.iter().sum();
-    if total == 0 {
-        return 0.0;
-    }
-    let mut data = 0.0f64;
-    for &c in &token_counts {
-        if c == 0 {
+        let ctx_total: u64 = token_counts.iter().sum();
+        if ctx_total == 0 {
             continue;
         }
-        let p = c as f64 / total as f64;
-        data += -(c as f64) * p.log2();
+        let mut ctx_data = 0.0f64;
+        for &c in &token_counts {
+            if c != 0 {
+                let p = c as f64 / ctx_total as f64;
+                ctx_data += -(c as f64) * p.log2();
+            }
+        }
+        total_cost += ctx_data + extra_bits;
     }
-    data + extra_bits
+    total_cost
 }
 
 /// Residuals for selected channels at full geometry or a group rectangle.
@@ -2466,97 +4019,125 @@ fn collect_residuals_indices(
     indices: &[usize],
     rect: Option<Rect>,
 ) -> Result<Vec<(usize, u32)>> {
+    collect_residuals_indices_stream(source, indices, rect, 0)
+}
+
+fn collect_residuals_indices_stream(
+    source: &ModularSource,
+    indices: &[usize],
+    rect: Option<Rect>,
+    stream_index: u32,
+) -> Result<Vec<(usize, u32)>> {
     let mut out = Vec::new();
-    for &i in indices {
+    for (local_idx, &i) in indices.iter().enumerate() {
         let Some(ch) = source.channels.get(i) else {
             continue;
         };
-        let sample_rect = match rect {
-            None => Rect {
-                x0: 0,
-                y0: 0,
-                width: ch.width,
-                height: ch.height,
-            },
-            Some(r) => {
-                // G.2.3 / G.4.2: map frame rect into channel coordinates.
-                let hs = ch.hshift.clamp(0, 31) as u32;
-                let vs = ch.vshift.clamp(0, 31) as u32;
-                let x0 = r.x0 >> hs;
-                let y0 = r.y0 >> vs;
-                let x1 = (r.x0 + r.width).div_ceil(1u32 << hs);
-                let y1 = (r.y0 + r.height).div_ceil(1u32 << vs);
-                let width = x1.saturating_sub(x0).min(ch.width.saturating_sub(x0));
-                let height = y1.saturating_sub(y0).min(ch.height.saturating_sub(y0));
-                Rect {
-                    x0,
-                    y0,
-                    width,
-                    height,
-                }
-            }
-        };
+        let sample_rect = channel_sample_rect(ch, rect);
         if sample_rect.width == 0 || sample_rect.height == 0 {
             continue;
         }
-        collect_plane_residuals(&ch.data, ch.width, sample_rect, &source.tree, &mut out)?;
+        let local_channel = u32::try_from(local_idx).unwrap_or(u32::MAX);
+        if source.allow_lossy {
+            collect_plane_residuals_lossy(
+                &ch.data,
+                ch.width,
+                sample_rect,
+                &source.tree,
+                local_channel,
+                stream_index,
+                &mut out,
+            )?;
+        } else {
+            collect_plane_residuals(
+                &ch.data,
+                ch.width,
+                sample_rect,
+                &source.tree,
+                local_channel,
+                stream_index,
+                &mut out,
+            )?;
+        }
     }
     Ok(out)
 }
 
-/// Sampled variant of [`collect_residuals_indices`] for Phase 4B's scorer:
-/// visits a row-strided subset of each channel's samples instead of a full
-/// scan (no `rect` clipping -- always relative to the channel's own
-/// dimensions, matching how `estimate_residual_bits_sampled` is used during
-/// MA-tree topology search on the whole score plane).
-fn collect_residuals_indices_sampled(
-    source: &ModularSource,
-    indices: &[usize],
-    row_stride: u32,
-) -> Result<Vec<(usize, u32)>> {
-    let mut out = Vec::new();
-    for &i in indices {
-        let Some(ch) = source.channels.get(i) else {
-            continue;
-        };
-        collect_plane_residuals_sampled(
-            &ch.data,
-            ch.width,
-            ch.height,
-            row_stride,
-            &source.tree,
-            &mut out,
-        )?;
-    }
-    Ok(out)
-}
-
-/// Rows visited by the sampled scorer: every `row_stride`-th row, always
-/// including the final row so the tree's bottom edge is represented.
-fn sampled_rows(height: u32, row_stride: u32) -> Vec<u32> {
+/// Stratified `(row, weight)` schedule for sampled residual scoring:
+/// - Row `0` (where top-edge boundary substitutions apply) is visited with
+///   exact weight `1` so boundary transitions are never extrapolated by `row_stride`.
+/// - Interior rows `1..height` are partitioned into bands of height `row_stride`,
+///   visiting each band's midpoint row with weight equal to the band's true height
+///   (and always visiting `height - 1` when `height <= row_stride + 1`), so total
+///   weight across all visited rows equals `height` identically!
+fn stratified_row_bands(height: u32, row_stride: u32) -> Vec<(u32, u64)> {
     if height == 0 {
         return Vec::new();
     }
-    let row_stride = row_stride.max(1) as usize;
-    let mut rows: Vec<u32> = (0..height).step_by(row_stride).collect();
+    let s = row_stride.max(1);
+    if s == 1 || height <= 2 {
+        return (0..height).map(|y| (y, 1u64)).collect();
+    }
+    let mut bands = Vec::with_capacity((height / s) as usize + 3);
+    bands.push((0u32, 1u64));
+    let mut b0 = 1u32;
+    while b0 < height {
+        let b1 = b0.saturating_add(s).min(height);
+        let span = b1 - b0;
+        let rep = if b1 == height {
+            height - 1
+        } else {
+            b0 + span / 2
+        };
+        bands.push((rep, u64::from(span)));
+        b0 = b1;
+    }
+    bands
+}
+
+/// Rows visited by the sampled scorer (`0, row_stride, 2*row_stride, ...`,
+/// always including `height - 1`).
+pub(crate) fn sampled_rows(height: u32, row_stride: u32) -> Vec<u32> {
+    if height == 0 {
+        return Vec::new();
+    }
+    let stride_u32 = row_stride.max(1);
+    let mut rows: Vec<u32> = (0..height).step_by(stride_u32 as usize).collect();
     if rows.last().copied() != Some(height - 1) {
         rows.push(height - 1);
     }
     rows
 }
 
-fn collect_plane_residuals_sampled(
+fn pack_scaled_residual(sample: i64, prediction: i64, offset: i32, multiplier: u32) -> Result<u32> {
+    let diff = sample - prediction - i64::from(offset);
+    let m = i64::from(multiplier.max(1));
+    if m > 1 && diff % m != 0 {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "non-divisible lossless MA leaf residual",
+            value: diff,
+        });
+    }
+    let q = if m > 1 { diff / m } else { diff };
+    let q_i32 = i32::try_from(q).map_err(|_| EncodeError::ValueOutOfRange {
+        what: "modular residual",
+        value: q,
+    })?;
+    Ok(pack_signed(q_i32))
+}
+
+#[allow(clippy::too_many_arguments, reason = "internal stratified sampler")]
+fn collect_plane_residuals_stratified(
     plane: &[i32],
     width: u32,
     height: u32,
     row_stride: u32,
     tree: &MaTree,
-    out: &mut Vec<(usize, u32)>,
+    local_channel: u32,
+    census: &mut TokenCensus,
+    any: &mut bool,
 ) -> Result<()> {
     let stride = usize::try_from(width).unwrap_or(usize::MAX);
-    // Absolute (not rect-relative) indexing: predictions and context
-    // properties always read ground-truth samples, so a sampled row can look
-    // at its true W/N/NW neighbours even when those rows aren't visited.
     let at = |x: u32, y: u32| -> i64 {
         let index = usize::try_from(y)
             .ok()
@@ -2566,16 +4147,68 @@ fn collect_plane_residuals_sampled(
             .and_then(|i| plane.get(i))
             .map_or(0, |&v| i64::from(v))
     };
-    for y in sampled_rows(height, row_stride) {
+    let bands = stratified_row_bands(height, row_stride);
+    if tree.uses_weighted_state() {
+        use jpxl_core::limits::{AllocGuard, Limits};
+        use jpxl_core::modular_weighted::WeightedState;
+        let header = tree.wp_header();
+        let mut guard = AllocGuard::new(&Limits::relaxed());
+        let mut wp_state = WeightedState::new(width, &mut guard)?;
+        let mut band_cursor = 0usize;
+        for y in 0..height {
+            let weight = match bands.get(band_cursor).copied() {
+                Some((ry, w)) if ry == y => {
+                    band_cursor += 1;
+                    w
+                }
+                _ => 0,
+            };
+            for x in 0..width {
+                let nb = weighted_neighbours(&at, x, y, width);
+                let wp = wp_state.predict(header, &nb, x);
+                let sample = at(x, y);
+                if weight > 0 {
+                    let env = PropertyEnv {
+                        local_channel,
+                        stream_index: 0,
+                        width,
+                        max_error: wp.max_error,
+                    };
+                    let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+                    let prediction = if predictor == Predictor::Weighted {
+                        (wp.prediction + 3) >> 3
+                    } else {
+                        predict_from_neighbours(&nb, predictor)
+                    };
+                    let packed = pack_scaled_residual(sample, prediction, offset, multiplier)?;
+                    census.record_many(ctx, packed, weight)?;
+                    *any = true;
+                }
+                let sample_i32 =
+                    i32::try_from(sample).map_err(|_| EncodeError::ValueOutOfRange {
+                        what: "modular sample",
+                        value: sample,
+                    })?;
+                wp_state.update(x, &wp, sample_i32);
+            }
+            wp_state.advance_row();
+        }
+        return Ok(());
+    }
+
+    let env = PropertyEnv {
+        local_channel,
+        stream_index: 0,
+        width,
+        max_error: 0,
+    };
+    for (y, weight) in bands {
         for x in 0..width {
-            let (ctx, predictor) = tree.leaf_at(&at, x, y);
-            let prediction = predict(&at, x, y, predictor);
-            let residual = at(x, y) - prediction;
-            let residual = i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
-                what: "modular residual",
-                value: residual,
-            })?;
-            out.push((ctx, pack_signed(residual)));
+            let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+            let prediction = predict_at(&at, x, y, width, predictor);
+            let packed = pack_scaled_residual(at(x, y), prediction, offset, multiplier)?;
+            census.record_many(ctx, packed, weight)?;
+            *any = true;
         }
     }
     Ok(())
@@ -2586,14 +4219,20 @@ fn collect_plane_residuals(
     stride: u32,
     rect: Rect,
     tree: &MaTree,
+    local_channel: u32,
+    stream_index: u32,
     out: &mut Vec<(usize, u32)>,
 ) -> Result<()> {
-    // Phase 4A: any tree with a Weighted leaf needs the full sequential,
-    // state-carrying walk -- H.5.1 requires the self-correcting state to
-    // advance on every sample regardless of which leaf it lands in, so this
-    // cannot share the order-independent paths below.
-    if tree.contains_predictor(Predictor::Weighted) {
-        return collect_plane_residuals_weighted(plane, stride, rect, tree, out);
+    if tree.uses_weighted_state() {
+        return collect_plane_residuals_weighted(
+            plane,
+            stride,
+            rect,
+            tree,
+            local_channel,
+            stream_index,
+            out,
+        );
     }
 
     let stride = usize::try_from(stride).unwrap_or(usize::MAX);
@@ -2611,86 +4250,66 @@ fn collect_plane_residuals(
             .map_or(0, |&v| i64::from(v))
     };
 
-    // Phase-1: specialized single-leaf paths skip MA tree walks.
-    if tree.num_contexts() == 1 {
+    if tree.num_contexts() == 1 && !tree.has_scaled_leaf() {
         let predictor = tree.primary_predictor();
-        match predictor {
-            Predictor::Zero => {
-                for y in 0..rect.height {
-                    for x in 0..rect.width {
-                        let residual =
-                            i32::try_from(at(x, y)).map_err(|_| EncodeError::ValueOutOfRange {
-                                what: "modular residual",
-                                value: at(x, y),
-                            })?;
-                        out.push((0, pack_signed(residual)));
-                    }
+        if predictor == Predictor::Zero {
+            for y in 0..rect.height {
+                for x in 0..rect.width {
+                    let residual =
+                        i32::try_from(at(x, y)).map_err(|_| EncodeError::ValueOutOfRange {
+                            what: "modular residual",
+                            value: at(x, y),
+                        })?;
+                    out.push((0, pack_signed(residual)));
                 }
-                return Ok(());
             }
-            Predictor::West | Predictor::North | Predictor::Gradient => {
-                for y in 0..rect.height {
-                    for x in 0..rect.width {
-                        let prediction = predict(&at, x, y, predictor);
-                        let residual = at(x, y) - prediction;
-                        let residual =
-                            i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
-                                what: "modular residual",
-                                value: residual,
-                            })?;
-                        out.push((0, pack_signed(residual)));
-                    }
-                }
-                return Ok(());
-            }
-            Predictor::AverageWestNorth | Predictor::Select => {}
-            Predictor::Weighted => {
-                unreachable!("Weighted-containing trees are dispatched above")
+            return Ok(());
+        }
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let prediction = predict_at(&at, x, y, rect.width, predictor);
+                let residual = at(x, y) - prediction;
+                let residual =
+                    i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
+                        what: "modular residual",
+                        value: residual,
+                    })?;
+                out.push((0, pack_signed(residual)));
             }
         }
+        return Ok(());
     }
 
+    let env = PropertyEnv {
+        local_channel,
+        stream_index,
+        width: rect.width,
+        max_error: 0,
+    };
     for y in 0..rect.height {
         for x in 0..rect.width {
-            let (ctx, predictor) = tree.leaf_at(&at, x, y);
-            let prediction = predict(&at, x, y, predictor);
-            let residual = at(x, y) - prediction;
-            let residual = i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
-                what: "modular residual",
-                value: residual,
-            })?;
-            out.push((ctx, pack_signed(residual)));
+            let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+            let prediction = predict_at(&at, x, y, rect.width, predictor);
+            let packed = pack_scaled_residual(at(x, y), prediction, offset, multiplier)?;
+            out.push((ctx, packed));
         }
     }
     Ok(())
 }
 
-/// Full sequential collection for a tree containing [`Predictor::Weighted`]
-/// anywhere in it.
-///
-/// H.5.1 requires the self-correcting state to advance for every sample of
-/// the scan, in raster order, unconditionally -- including samples whose
-/// leaf selects a different predictor -- so unlike
-/// [`collect_plane_residuals`] and [`collect_plane_residuals_sampled`], this
-/// cannot skip rows, reorder them, or use a specialised fast path.
-///
-/// `rect` is a self-contained scan region, matching how this encoder already
-/// treats group rects for every other predictor: H.3 edge substitution (and
-/// here, the H.5 error state) resets at the rect's own boundaries, not the
-/// full channel's -- see [`neighbours`]'s `x > 0` / `y > 0` tests, which are
-/// rect-relative, not absolute-plane. This is what lets groups decode
-/// independently on the decoder side (`jpxl_decode::modular::decode_channels`
-/// is handed one group-local channel per call); [`WeightedState`] follows the
-/// same scoping so the two sides agree on where state resets.
+/// Full sequential collection for a tree using [`Predictor::Weighted`] or
+/// Table H.4 property `15` (`max_error`).
 fn collect_plane_residuals_weighted(
     plane: &[i32],
     stride: u32,
     rect: Rect,
     tree: &MaTree,
+    local_channel: u32,
+    stream_index: u32,
     out: &mut Vec<(usize, u32)>,
 ) -> Result<()> {
     use jpxl_core::limits::{AllocGuard, Limits};
-    use jpxl_core::modular_weighted::{WeightedState, WpHeader};
+    use jpxl_core::modular_weighted::WeightedState;
 
     let stride_usize = usize::try_from(stride).unwrap_or(usize::MAX);
     let at = |x: u32, y: u32| -> i64 {
@@ -2707,60 +4326,166 @@ fn collect_plane_residuals_weighted(
             .map_or(0, |&v| i64::from(v))
     };
 
-    // The encoder always emits WPHeader's default_wp = true (see
-    // encode_lf_global); the search-time cost estimate must match what will
-    // actually be emitted.
-    let header = WpHeader::default_wp();
+    let header = tree.wp_header();
     let mut guard = AllocGuard::new(&Limits::relaxed());
     let mut wp_state = WeightedState::new(rect.width, &mut guard)?;
 
     for y in 0..rect.height {
         for x in 0..rect.width {
             let nb = weighted_neighbours(&at, x, y, rect.width);
-            let wp = wp_state.predict(&header, &nb, x);
-            let (ctx, predictor) = tree.leaf_at(&at, x, y);
-            // Table H.3 row 6: (prediction + 3) >> 3 converts out of the <<3
-            // domain H.5.2 works in.
+            let wp = wp_state.predict(header, &nb, x);
+            let env = PropertyEnv {
+                local_channel,
+                stream_index,
+                width: rect.width,
+                max_error: wp.max_error,
+            };
+            let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
             let prediction = if predictor == Predictor::Weighted {
                 (wp.prediction + 3) >> 3
             } else {
-                predict(&at, x, y, predictor)
+                predict_from_neighbours(&nb, predictor)
             };
             let sample = at(x, y);
-            let residual = sample - prediction;
-            let residual = i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
-                what: "modular residual",
-                value: residual,
-            })?;
+            let packed = pack_scaled_residual(sample, prediction, offset, multiplier)?;
             let sample_i32 = i32::try_from(sample).map_err(|_| EncodeError::ValueOutOfRange {
                 what: "modular sample",
                 value: sample,
             })?;
-            // H.5.1: the state advances on every sample, unconditionally --
-            // not only ones that selected predictor 6.
             wp_state.update(x, &wp, sample_i32);
-            out.push((ctx, pack_signed(residual)));
+            out.push((ctx, packed));
         }
         wp_state.advance_row();
     }
     Ok(())
 }
 
-/// Table H.3 prediction at rectangle-relative `(x, y)`.
+/// Closed-loop DPCM residual collection for near-lossless / lossy Modular
+/// (`source.allow_lossy == true`).
 ///
-/// Never called with [`Predictor::Weighted`]: that predictor has no
-/// stateless form (H.5 is a running state machine, not a neighbour
-/// function) and is handled entirely by
-/// [`collect_plane_residuals_weighted`]'s own dispatch.
-fn predict(at: &impl Fn(u32, u32) -> i64, x: u32, y: u32, predictor: Predictor) -> i64 {
-    let (w, n, nw) = neighbours(at, x, y);
+/// Maintains a rectangle-scoped buffer of exact decoder-reconstructed samples
+/// (`recon = prediction + offset + q * multiplier`) so causal neighbour
+/// lookups, MA-tree properties, and `WeightedState::update` match the decoder
+/// bit-for-bit without predictor drift.
+fn collect_plane_residuals_lossy(
+    plane: &[i32],
+    stride: u32,
+    rect: Rect,
+    tree: &MaTree,
+    local_channel: u32,
+    stream_index: u32,
+    out: &mut Vec<(usize, u32)>,
+) -> Result<()> {
+    use jpxl_core::limits::{AllocGuard, Limits};
+    use jpxl_core::modular_weighted::WeightedState;
+
+    let stride_usize = usize::try_from(stride).unwrap_or(usize::MAX);
+    let rw = usize::try_from(rect.width).unwrap_or(0);
+    let rh = usize::try_from(rect.height).unwrap_or(0);
+    let mut recon = vec![0i32; rw.saturating_mul(rh)];
+    for y in 0..rh {
+        let src_row = (rect.y0 as usize + y).saturating_mul(stride_usize);
+        let src_start = src_row.saturating_add(rect.x0 as usize);
+        if let (Some(dst), Some(src)) = (
+            recon.get_mut(y * rw..(y + 1) * rw),
+            plane.get(src_start..src_start + rw),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+
+    let uses_wp = tree.uses_weighted_state();
+    let header = tree.wp_header();
+    let mut guard = AllocGuard::new(&Limits::relaxed());
+    let mut wp_state = if uses_wp {
+        Some(WeightedState::new(rect.width, &mut guard)?)
+    } else {
+        None
+    };
+
+    for y in 0..rect.height {
+        let yu = y as usize;
+        for x in 0..rect.width {
+            let xu = x as usize;
+            let cell = yu * rw + xu;
+            let orig_sample = i64::from(recon.get(cell).copied().unwrap_or(0));
+            let (ctx, predictor, offset, multiplier, prediction, wp_pred) = {
+                let at_recon = |px: u32, py: u32| -> i64 {
+                    recon
+                        .get((py as usize) * rw + (px as usize))
+                        .map_or(0, |&v| i64::from(v))
+                };
+                if let Some(ref wp_s) = wp_state {
+                    let nb = weighted_neighbours(&at_recon, x, y, rect.width);
+                    let wp = wp_s.predict(header, &nb, x);
+                    let env = PropertyEnv {
+                        local_channel,
+                        stream_index,
+                        width: rect.width,
+                        max_error: wp.max_error,
+                    };
+                    let (ctx, pred, off, mul) = tree.leaf_full_at(&at_recon, x, y, env);
+                    let p_val = if pred == Predictor::Weighted {
+                        (wp.prediction + 3) >> 3
+                    } else {
+                        predict_from_neighbours(&nb, pred)
+                    };
+                    (ctx, pred, off, mul, p_val, Some(wp))
+                } else {
+                    let env = PropertyEnv {
+                        local_channel,
+                        stream_index,
+                        width: rect.width,
+                        max_error: 0,
+                    };
+                    let (ctx, pred, off, mul) = tree.leaf_full_at(&at_recon, x, y, env);
+                    let p_val = predict_at(&at_recon, x, y, rect.width, pred);
+                    (ctx, pred, off, mul, p_val, None)
+                }
+            };
+            let _ = predictor;
+            let m = i64::from(multiplier.max(1));
+            let diff = orig_sample - prediction - i64::from(offset);
+            let q = if m <= 1 {
+                diff
+            } else if diff >= 0 {
+                (diff + m / 2) / m
+            } else {
+                -((-diff + m / 2) / m)
+            };
+            let q_i32 = i32::try_from(q).map_err(|_| EncodeError::ValueOutOfRange {
+                what: "lossy modular residual",
+                value: q,
+            })?;
+            let rec_sample = narrow(prediction + i64::from(offset) + q * m);
+            if let Some(slot) = recon.get_mut(cell) {
+                *slot = rec_sample;
+            }
+            if let (Some(wp_s), Some(wp)) = (wp_state.as_mut(), wp_pred.as_ref()) {
+                wp_s.update(x, wp, rec_sample);
+            }
+            out.push((ctx, pack_signed(q_i32)));
+        }
+        if let Some(ref mut wp_s) = wp_state {
+            wp_s.advance_row();
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates any stateless Table H.3 predictor (`0..=5, 7..=13`) from `nb`.
+#[must_use]
+pub fn predict_from_neighbours(
+    nb: &jpxl_core::modular_weighted::SelfCorrectingNeighbours,
+    predictor: Predictor,
+) -> i64 {
+    let (w, n, nw, ne, nn, nee, ww) = (nb.w, nb.n, nb.nw, nb.ne, nb.nn, nb.nee, nb.ww);
     match predictor {
         Predictor::Zero => 0,
         Predictor::West => w,
         Predictor::North => n,
         Predictor::AverageWestNorth => (w + n) / 2,
         Predictor::Select => {
-            // Table H.3: abs(N - NW) < abs(W - NW) ? W : N
             if (n - nw).abs() < (w - nw).abs() {
                 w
             } else {
@@ -2769,23 +4494,34 @@ fn predict(at: &impl Fn(u32, u32) -> i64, x: u32, y: u32, predictor: Predictor) 
         }
         Predictor::Gradient => (w + n - nw).clamp(w.min(n), w.max(n)),
         Predictor::Weighted => {
-            unreachable!("Weighted is priced by collect_plane_residuals_weighted, not predict()")
+            unreachable!("Weighted is priced via WeightedState, not predict_from_neighbours()")
         }
+        Predictor::NorthEast => ne,
+        Predictor::NorthWest => nw,
+        Predictor::WestWest => ww,
+        Predictor::AverageWestNorthWest => (w + nw) / 2,
+        Predictor::AverageNorthNorthWest => (n + nw) / 2,
+        Predictor::AverageNorthNorthEast => (n + ne) / 2,
+        Predictor::AverageAll => (6 * n - 2 * nn + 7 * w + ww + nee + 3 * ne + 8) / 16,
     }
 }
 
-/// H.3 edge substitutions for W, N, NW.
-fn neighbours(at: &impl Fn(u32, u32) -> i64, x: u32, y: u32) -> (i64, i64, i64) {
-    let w = if x > 0 {
-        at(x - 1, y)
-    } else if y > 0 {
-        at(x, y - 1)
-    } else {
-        0
-    };
-    let n = if y > 0 { at(x, y - 1) } else { w };
-    let nw = if x > 0 && y > 0 { at(x - 1, y - 1) } else { w };
-    (w, n, nw)
+/// Table H.3 prediction at rectangle-relative `(x, y)` with rectangle `width`.
+#[must_use]
+pub fn predict_at(
+    at: &impl Fn(u32, u32) -> i64,
+    x: u32,
+    y: u32,
+    width: u32,
+    predictor: Predictor,
+) -> i64 {
+    let nb = weighted_neighbours(at, x, y, width);
+    predict_from_neighbours(&nb, predictor)
+}
+
+#[cfg(test)]
+fn predict(at: &impl Fn(u32, u32) -> i64, x: u32, y: u32, predictor: Predictor) -> i64 {
+    predict_at(at, x, y, u32::MAX, predictor)
 }
 
 /// Table H.2's full seven-neighbour set, with H.3's edge-substitution
@@ -2969,6 +4705,69 @@ mod tests {
     }
 
     #[test]
+    fn all_42_forward_rcts_invert_through_jpxl_decode() {
+        let samples = [
+            (0i32, 0, 0),
+            (255, 255, 255),
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (17, 193, 88),
+            (65535, 0, 32768),
+            (12345, 54321, 999),
+        ];
+        for rct_type in 0..NUM_RCT_TYPES {
+            for &(r, g, b) in &samples {
+                let (a, b_out, c_out) = rct_forward_type(rct_type, r, g, b).expect("valid rct");
+                let inv = jpxl_decode::modular::rct::inverse_pixel(
+                    rct_type,
+                    i64::from(a),
+                    i64::from(b_out),
+                    i64::from(c_out),
+                )
+                .expect("decoder inverse");
+                assert_eq!(
+                    inv,
+                    [i64::from(r), i64::from(g), i64::from(b)],
+                    "rct_type={rct_type} ({r},{g},{b})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_stateless_predictors_match_jpxl_decode_table_h3() {
+        use jpxl_decode::modular::channel::{Channel, ChannelSpec};
+        use jpxl_decode::modular::predictor::{Neighbours as DecNb, Predictor as DecPred};
+
+        let width = 5u32;
+        let height = 4u32;
+        let samples: Vec<i32> = (0..(width * height))
+            .map(|i| ((i as i32 * 37 - 91) * 13) % 509)
+            .collect();
+        let ch =
+            Channel::from_samples(ChannelSpec::new(width, height), samples.clone()).expect("ch");
+        let at = |x: u32, y: u32| -> i64 {
+            samples
+                .get((y * width + x) as usize)
+                .map_or(0, |&v| i64::from(v))
+        };
+        for pred in Predictor::ALL {
+            if pred == Predictor::Weighted {
+                continue;
+            }
+            let dec_pred = DecPred::from_value(pred.index()).expect("valid pred");
+            for y in 0..height {
+                for x in 0..width {
+                    let enc_p = predict_at(&at, x, y, width, pred);
+                    let dec_p = DecNb::gather(&ch, x, y).predict(dec_pred, 0);
+                    assert_eq!(enc_p, dec_p, "pred={pred:?} ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_mismatched_sample_count_is_rejected() {
         let planes = vec![vec![0i32; 15]];
         let source = ModularSource::direct(
@@ -3059,19 +4858,15 @@ mod tests {
     }
 
     #[test]
-    fn residual_lz77_lookback_stays_at_256() {
-        // Honest-negative: row-sized expansion was measured and rejected.
-        assert_eq!(residual_lz77_lookback(0), 256);
-        assert_eq!(residual_lz77_lookback(128), 256);
-        assert_eq!(residual_lz77_lookback(512), 256);
-        assert_eq!(residual_lz77_lookback(1024), 256);
+    fn residual_lz77_lookback_covers_four_rows_and_4k_floor() {
+        assert_eq!(residual_lz77_lookback(0), 4096);
+        assert_eq!(residual_lz77_lookback(128), 4096);
+        assert_eq!(residual_lz77_lookback(512), 4096);
+        assert_eq!(residual_lz77_lookback(2048), 2048 * 4 + 16);
     }
 
     #[test]
     fn greedy_lz77_can_use_explicit_lookback_for_vertical_matches() {
-        // Production lookback is 256, but the lookback-parameterized finder
-        // must still be able to take a vertical match when the window is
-        // widened (keeps the measurement path honest for a later revisit).
         let width = 400usize;
         let mut events = Vec::with_capacity(width * 2);
         for x in 0..width {
@@ -3091,20 +4886,22 @@ mod tests {
                 raw_distance,
                 ..
             } => {
-                let distance = u64::from(raw_distance).saturating_sub(119);
-                distance == width as u64 && length >= 3
+                let distance =
+                    jpxl_entropy::lz77::resolve_distance(raw_distance, width as u32).expect("res");
+                raw_distance == 0 && distance == width as u64 && length >= 3
             }
             LzEvent::Lit { .. } => false,
         });
         assert!(
             has_vertical,
-            "explicit lookback=width must find vertical copy; events={}",
+            "explicit lookback=width must find 2D SPECIAL_DISTANCES vertical copy; events={}",
             coded.len()
         );
         let small = greedy_lz77_events_lookback(&events, 3, 200, width as u32, 256);
         let small_vertical = small.iter().any(|e| match *e {
             LzEvent::Copy { raw_distance, .. } => {
-                u64::from(raw_distance).saturating_sub(119) == width as u64
+                jpxl_entropy::lz77::resolve_distance(raw_distance, width as u32).expect("res")
+                    == width as u64
             }
             LzEvent::Lit { .. } => false,
         });
@@ -3115,9 +4912,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_chain_lz77_matches_linear_scan_on_patterns() {
-        // Build a mixed residual stream and prove the production hash-chain
-        // finder agrees with a pure reverse linear scan at the same lookback.
+    fn hash_chain_lz77_expands_losslessly_and_uses_special_distances() {
         let mut events = Vec::new();
         for _ in 0..8 {
             for v in 0..64u32 {
@@ -3130,82 +4925,34 @@ mod tests {
         let width = 64u32;
         let lookback = residual_lz77_lookback(width);
         let chain = greedy_lz77_events_lookback(&events, 3, 34, width, lookback);
-        let linear = greedy_lz77_events_linear(&events, 3, 34, width, lookback);
-        assert_eq!(
-            format_lz_events(&chain),
-            format_lz_events(&linear),
-            "hash-chain must match reverse linear scan"
-        );
-    }
-
-    /// Pre-4D reverse linear scan (reference for hash-chain equivalence).
-    fn greedy_lz77_events_linear(
-        events: &[(usize, u32)],
-        min_length: u32,
-        max_length: u32,
-        dist_multiplier: u32,
-        lookback: usize,
-    ) -> Vec<LzEvent> {
-        let n = events.len();
-        let mut out = Vec::with_capacity(n);
-        let min_len = min_length as usize;
-        let max_len = max_length as usize;
-        let mut i = 0usize;
-        while i < n {
-            let mut best_len = 0usize;
-            let mut best_dist = 0usize;
-            let search_start = i.saturating_sub(lookback);
-            for start in (search_start..i).rev() {
-                if best_len == max_len {
-                    break;
-                }
-                if events.get(start).map(|e| e.1) != events.get(i).map(|e| e.1) {
-                    continue;
-                }
-                let mut len = 1usize;
-                while len < max_len
-                    && i + len < n
-                    && events.get(start + len).map(|e| e.1) == events.get(i + len).map(|e| e.1)
-                {
-                    len += 1;
-                }
-                if len >= min_len && len > best_len {
-                    best_len = len;
-                    best_dist = i - start;
-                }
-            }
-            if best_len >= min_len {
-                let ctx = events.get(i).map_or(0, |e| e.0);
-                if let Ok(raw_distance) = encode_raw_distance(best_dist as u64, dist_multiplier) {
-                    out.push(LzEvent::Copy {
-                        ctx,
-                        length: u32::try_from(best_len).unwrap_or(max_length),
-                        raw_distance,
-                    });
-                    i += best_len;
-                    continue;
-                }
-            }
-            let (ctx, value) = events.get(i).copied().unwrap_or((0, 0));
-            out.push(LzEvent::Lit { ctx, value });
-            i += 1;
-        }
-        out
-    }
-
-    fn format_lz_events(events: &[LzEvent]) -> String {
-        events
-            .iter()
-            .map(|e| match *e {
-                LzEvent::Lit { ctx, value } => format!("L{ctx}:{value}"),
+        let mut expanded = Vec::with_capacity(events.len());
+        let mut used_special = false;
+        for ev in &chain {
+            match *ev {
+                LzEvent::Lit { value, .. } => expanded.push(value),
                 LzEvent::Copy {
-                    ctx,
                     length,
                     raw_distance,
-                } => format!("C{ctx}:{length}@{raw_distance}"),
-            })
-            .collect::<Vec<_>>()
-            .join(",")
+                    ..
+                } => {
+                    if raw_distance < 120 {
+                        used_special = true;
+                    }
+                    let dist = jpxl_entropy::lz77::resolve_distance(raw_distance, width)
+                        .expect("res") as usize;
+                    for _ in 0..length {
+                        let v = expanded[expanded.len() - dist];
+                        expanded.push(v);
+                    }
+                }
+            }
+        }
+        let want: Vec<u32> = events.iter().map(|e| e.1).collect();
+        assert_eq!(expanded, want, "2D + lazy LZ77 must expand to exact input");
+        assert!(
+            used_special,
+            "period-width match must emit 2D special distance < 120"
+        );
     }
 
     #[test]

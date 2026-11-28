@@ -252,9 +252,10 @@ class CaseTableTest(unittest.TestCase):
         self.assertNotEqual(refit["scales"], frozen["scales"])
 
     def test_weighted_distance_and_adaptive_cut(self):
+        n_knots = len(qpv2.TARGET_KNOTS)
         cases = [
-            {"id": "near-in-x", "z": [0.1, 5.0], "ln_crossing": [1.0] * 7, "ln_beta": [0.0] * 7},
-            {"id": "near-in-y", "z": [5.0, 0.1], "ln_crossing": [3.0] * 7, "ln_beta": [0.0] * 7},
+            {"id": "near-in-x", "z": [0.1, 5.0], "ln_crossing": [1.0] * n_knots, "ln_beta": [0.0] * n_knots},
+            {"id": "near-in-y", "z": [5.0, 0.1], "ln_crossing": [3.0] * n_knots, "ln_beta": [0.0] * n_knots},
         ]
         z = [0.0, 0.0]
         # Unweighted: both at the same distance; the tie goes to table order and k=2 blends.
@@ -269,8 +270,9 @@ class CaseTableTest(unittest.TestCase):
         self.assertEqual(cut["ln_crossing"], 1.0)
 
     def test_generated_table_declares_its_geometry(self):
+        n_knots = len(qpv2.TARGET_KNOTS)
         table = {"centers": [0.0, 0.0], "scales": [1.0, 1.0], "z_range": [(-1.0, 1.0), (-1.0, 1.0)],
-                 "cases": [{"id": "a", "z": [0.0, 0.0], "ln_crossing": [1.0] * 7, "ln_beta": [0.0] * 7}],
+                 "cases": [{"id": "a", "z": [0.0, 0.0], "ln_crossing": [1.0] * n_knots, "ln_beta": [0.0] * n_knots}],
                  "feature_set": "source+transform+preanalysis"}
         prov = {"labels_sha256": "x", "generated_at": "now", "git": {"commit": "c", "dirty": False}}
         rust = qpv2.generate_cases_rust(table, prov, 2, 0.05, ["calibration"], [1.0, 0.5], 1.5, 0.6)

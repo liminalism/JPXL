@@ -106,17 +106,12 @@ pub fn read_u64(reader: &mut BitReader<'_>) -> Result<u64> {
     }
 }
 
-/// Reads an `F16()` field and converts it to `f32`.
+/// Converts a little-endian IEEE-754 binary16 word to `f32`.
 ///
-/// The 16 bits are read LSB-first, so they form a little-endian binary16:
-/// mantissa (10) | exponent (5) | sign (1). Conversion is done in software
-/// (bit manipulation only) so the result is bit-identical on every target.
-///
-/// An exponent field of 31 encodes an infinity or a NaN and is rejected with
-/// [`BitstreamError::InvalidF16`]. Subnormals, zero and negative zero are
-/// valid and round-trip exactly \[provisional: verify vs 18181-1 OCR\].
-pub fn read_f16_as_f32(reader: &mut BitReader<'_>) -> Result<f32> {
-    let raw = reader.read_bits(16)?;
+/// An exponent field of 31 encodes an infinity or NaN and is rejected with
+/// [`BitstreamError::InvalidF16`].
+pub fn f16_bits_to_f32(raw: u16) -> Result<f32> {
+    let raw = u32::from(raw);
     let sign = (raw & 0x8000) << 16;
     let exponent = (raw >> 10) & 0x1F;
     let mantissa = raw & 0x03FF;
@@ -127,21 +122,85 @@ pub fn read_f16_as_f32(reader: &mut BitReader<'_>) -> Result<f32> {
 
     let bits = if exponent == 0 {
         if mantissa == 0 {
-            // (Signed) zero.
             sign
         } else {
-            // Subnormal: value = mantissa * 2^-24. Normalize by finding the
-            // highest set bit k, so value = 2^(k-24) * (1 + r/2^k) with
-            // r = mantissa - 2^k. The f32 exponent field is k - 24 + 127 and
-            // the f32 mantissa field is r << (23 - k).
             let k = 31 - mantissa.leading_zeros();
             let exp_field = k + 103;
             let frac = (mantissa << (23 - k)) & 0x007F_FFFF;
             sign | (exp_field << 23) | frac
         }
     } else {
-        // Normal: half bias 15, single bias 127 => exponent field + 112.
         sign | ((exponent + 112) << 23) | (mantissa << 13)
     };
     Ok(f32::from_bits(bits))
+}
+
+/// Converts a finite `f32` to IEEE-754 binary16 bits using round-to-nearest,
+/// ties-to-even.
+///
+/// Non-finite inputs or values that overflow the finite binary16 range
+/// (`> 65504.0`) return [`BitstreamError::InvalidF16`], matching 18181-1 B.2.5.
+pub fn f32_to_f16_bits(value: f32) -> Result<u16> {
+    if !value.is_finite() {
+        return Err(BitstreamError::InvalidF16);
+    }
+    let bits = value.to_bits();
+    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap_or(0);
+    let exp = i32::try_from((bits >> 23) & 0xFF).unwrap_or(0);
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0 {
+        return Ok(sign);
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return Err(BitstreamError::InvalidF16);
+    }
+    if unbiased < -24 {
+        return Ok(sign);
+    }
+    if unbiased < -14 {
+        // Subnormal binary16: explicit 24-bit significand shifted into 10 bits.
+        let full = mant | 0x0080_0000;
+        let shift = u32::try_from(-14 - unbiased).unwrap_or(0) + 13;
+        let half_bit = 1u32 << (shift - 1);
+        let rem_mask = half_bit - 1;
+        let mut q = full >> shift;
+        let rem = full & (half_bit | rem_mask);
+        if rem > half_bit || (rem == half_bit && (q & 1) == 1) {
+            q += 1;
+        }
+        let q16 = u16::try_from(q).unwrap_or(0);
+        return Ok(sign | q16);
+    }
+
+    let mut f16_exp = u32::try_from(unbiased + 15).unwrap_or(1);
+    let mut q = mant >> 13;
+    let rem = mant & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (q & 1) == 1) {
+        q += 1;
+        if q == 0x0400 {
+            q = 0;
+            f16_exp += 1;
+            if f16_exp >= 31 {
+                return Err(BitstreamError::InvalidF16);
+            }
+        }
+    }
+    let packed = u16::try_from((f16_exp << 10) | q).unwrap_or(0);
+    Ok(sign | packed)
+}
+
+/// Reads an `F16()` field and converts it to `f32`.
+///
+/// The 16 bits are read LSB-first, so they form a little-endian binary16:
+/// mantissa (10) | exponent (5) | sign (1). Conversion is done in software
+/// (bit manipulation only) so the result is bit-identical on every target.
+///
+/// An exponent field of 31 encodes an infinity or a NaN and is rejected with
+/// [`BitstreamError::InvalidF16`]. Subnormals, zero and negative zero are
+/// valid and round-trip exactly \[provisional: verify vs 18181-1 OCR\].
+pub fn read_f16_as_f32(reader: &mut BitReader<'_>) -> Result<f32> {
+    let raw = u16::try_from(reader.read_bits(16)?).map_err(|_| BitstreamError::InvalidF16)?;
+    f16_bits_to_f32(raw)
 }

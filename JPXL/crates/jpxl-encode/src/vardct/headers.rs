@@ -100,6 +100,31 @@ const INT_BPS_SPEC: U32Spec = U32Spec::new([
     U32Dist::BitsOffset { bits: 6, offset: 1 },
 ]);
 
+/// 18181-1 D.7: `U32(32, 16, 24, 1 + u(6))`, the float-sample bit depth.
+const FLOAT_BPS_SPEC: U32Spec = U32Spec::new([
+    U32Dist::Val(32),
+    U32Dist::Val(16),
+    U32Dist::Val(24),
+    U32Dist::BitsOffset { bits: 6, offset: 1 },
+]);
+
+/// 18181-1 B.2.6: `Enum(x)` is `U32(0, 1, 2 + u(4), 18 + u(6))`.
+const ENUM_SPEC: U32Spec = U32Spec::new([
+    U32Dist::Val(0),
+    U32Dist::Val(1),
+    U32Dist::BitsOffset { bits: 4, offset: 2 },
+    U32Dist::BitsOffset {
+        bits: 6,
+        offset: 18,
+    },
+]);
+
+/// Sentinel `bits_per_sample` value selecting IEEE-754 binary32 linear-sRGB
+/// (`float_sample = true, bits_per_sample = 32, exp_bits = 8` and
+/// `TransferFunction::Linear`). Integer bit depths in 18181-1 D.3.5 are bounded
+/// to `1..=31`, so `32` is unambiguously binary32 float.
+pub const FLOAT32_LINEAR_BITS_PER_SAMPLE: u32 = 32;
+
 /// 18181-1 D.3: `U32(0, 1, 2 + u(4), 1 + u(12))` for `num_extra`.
 const NUM_EXTRA_SPEC: U32Spec = U32Spec::new([
     U32Dist::Val(0),
@@ -115,8 +140,22 @@ const NUM_EXTRA_SPEC: U32Spec = U32Spec::new([
 /// `ImageMetadata` bundle collapses to `all_default`.
 pub const DEFAULT_BITS_PER_SAMPLE: u32 = 8;
 
+/// Table F.5's `kNoise` bit.
+pub const FLAG_NOISE: u64 = 0x01;
+/// Table F.5's `kPatches` bit.
+pub const FLAG_PATCHES: u64 = 0x02;
+/// Table F.5's `kSplines` bit.
+pub const FLAG_SPLINES: u64 = 0x10;
 /// Table F.5's `kSkipAdaptiveLFSmoothing` bit.
 pub const FLAG_SKIP_ADAPTIVE_LF_SMOOTHING: u64 = 0x80;
+
+/// 18181-1 F.6: `U32(0, 1, 2, 3 + u(1))` for `num_ds`.
+const NUM_DS_SPEC: U32Spec = U32Spec::new([
+    U32Dist::Val(0),
+    U32Dist::Val(1),
+    U32Dist::Val(2),
+    U32Dist::BitsOffset { bits: 1, offset: 3 },
+]);
 
 /// The only `group_size_shift` a kVarDCT frame can have: F.2 does not read the
 /// field outside kModular, so `group_dim` is `128 << 1 == 256`.
@@ -181,7 +220,46 @@ pub fn write_image_headers_with_depth(
     height: u32,
     bits_per_sample: u32,
 ) -> Result<()> {
-    if bits_per_sample == 0 || bits_per_sample > crate::MAX_BITS_PER_SAMPLE {
+    write_image_headers_with_depth_and_buffers(w, width, height, bits_per_sample, true)
+}
+
+/// As [`write_image_headers_with_depth`], with explicit control over Table D.3's
+/// `modular_16bit_buffers` flag (`false` when extreme high-rate `LfQuant`
+/// samples require signed 32-bit Modular buffers under 18181-1 H.1).
+///
+/// # Errors
+///
+/// As [`write_image_headers_with_depth`].
+pub fn write_image_headers_with_depth_and_buffers(
+    w: &mut BitWriter,
+    width: u32,
+    height: u32,
+    bits_per_sample: u32,
+    modular_16bit_buffers: bool,
+) -> Result<()> {
+    write_image_headers_full(
+        w,
+        width,
+        height,
+        bits_per_sample,
+        modular_16bit_buffers,
+        &[],
+    )
+}
+
+/// Writes signature, `SizeHeader` and `ImageMetadata` for an XYB-encoded VarDCT
+/// image with optional §D.3.6 `kAlpha` extra channels.
+pub fn write_image_headers_full(
+    w: &mut BitWriter,
+    width: u32,
+    height: u32,
+    bits_per_sample: u32,
+    modular_16bit_buffers: bool,
+    extra_channels: &[crate::vardct::plan::ExtraChannelDecision],
+) -> Result<()> {
+    let is_float32_linear = bits_per_sample == FLOAT32_LINEAR_BITS_PER_SAMPLE;
+    if !is_float32_linear && (bits_per_sample == 0 || bits_per_sample > crate::MAX_BITS_PER_SAMPLE)
+    {
         return Err(EncodeError::ValueOutOfRange {
             what: "bits_per_sample",
             value: i64::from(bits_per_sample),
@@ -191,36 +269,62 @@ pub fn write_image_headers_with_depth(
     w.write_bits(16, SIGNATURE)?;
     write_size_header(w, width, height)?;
 
-    if bits_per_sample == DEFAULT_BITS_PER_SAMPLE {
+    if bits_per_sample == DEFAULT_BITS_PER_SAMPLE
+        && modular_16bit_buffers
+        && extra_channels.is_empty()
+    {
         w.write_bool(true); // ImageMetadata all_default — see the module docs
         w.write_bool(true); // default_m, read even under all_default
         return Ok(());
     }
 
-    w.write_bool(false); // all_default: the bit depth row is no longer default
+    w.write_bool(false); // all_default
     w.write_bool(false); // extra_fields: no orientation, preview or animation
 
-    // BitDepth (D.3.5, Table D.7): integer samples of the requested depth.
-    w.write_bool(false); // float_sample
-    w.write_u32(&INT_BPS_SPEC, bits_per_sample)?;
+    if is_float32_linear {
+        w.write_bool(true); // float_sample
+        w.write_u32(&FLOAT_BPS_SPEC, 32)?;
+        w.write_bits(4, 8 - 1)?; // 1 + u(4) -> 8 exponent bits
+    } else {
+        w.write_bool(false); // float_sample
+        w.write_u32(&INT_BPS_SPEC, bits_per_sample)?;
+    }
 
-    // D.3 defines this as a claim about the decoder's *modular* working
-    // buffers. A kVarDCT frame carries no modular colour data at all — only
-    // G.2.4's small per-block metadata planes (quant field, block types, CfL
-    // factors), every one of which stays far inside a signed 16-bit range
-    // whatever the colour bit depth is. So the table default holds here even
-    // though the modular track has to derive it from the sample depth.
-    w.write_bool(true);
-    w.write_u32(&NUM_EXTRA_SPEC, 0)?; // no extra channels
+    let ec_fits_16 = extra_channels
+        .iter()
+        .all(|ec| ec.bits_per_sample <= crate::headers::MAX_16BIT_BUFFER_BPS);
+    w.write_bool(modular_16bit_buffers && ec_fits_16);
+    let num_extra =
+        u32::try_from(extra_channels.len()).map_err(|_| EncodeError::ValueOutOfRange {
+            what: "num_extra",
+            value: i64::try_from(extra_channels.len()).unwrap_or(i64::MAX),
+        })?;
+    w.write_u32(&NUM_EXTRA_SPEC, num_extra)?;
+    for &ec in extra_channels {
+        crate::headers::write_extra_channel_info(
+            w,
+            crate::headers::ExtraChannelMeta {
+                bits_per_sample: ec.bits_per_sample,
+                alpha_associated: ec.alpha_associated,
+            },
+        )?;
+    }
     w.write_bool(true); // xyb_encoded: the point of a kVarDCT frame
 
-    // ColourEncoding (E.2, Table E.1): the defaults are exactly sRGB.
-    w.write_bool(true); // all_default
+    if is_float32_linear {
+        w.write_bool(false); // all_default
+        w.write_bool(false); // want_icc
+        w.write_u32(&ENUM_SPEC, 0)?; // kRGB
+        w.write_u32(&ENUM_SPEC, 1)?; // kD65
+        w.write_u32(&ENUM_SPEC, 1)?; // kSRGB primaries
+        w.write_bool(false); // have_gamma
+        w.write_u32(&ENUM_SPEC, 8)?; // TransferFunction::Linear
+        w.write_u32(&ENUM_SPEC, 1)?; // kRelative
+    } else {
+        w.write_bool(true); // ColourEncoding all_default (sRGB)
+    }
 
-    // tone_mapping is guarded by extra_fields, which is false.
     w.write_u64(0)?; // extensions (B.3)
-
-    // Blank condition in Table D.3: read even under all_default.
     w.write_bool(true); // default_m
     Ok(())
 }
@@ -244,7 +348,76 @@ pub fn write_frame_header(
     b_qm_scale: u32,
     restoration: RestorationDecision,
 ) -> Result<()> {
-    for (what, value) in [("x_qm_scale", x_qm_scale), ("b_qm_scale", b_qm_scale)] {
+    write_frame_header_with_flags(w, x_qm_scale, b_qm_scale, restoration, true)
+}
+
+/// Writes the `FrameHeader` of a single kVarDCT frame with explicit control over
+/// Table F.5's `kSkipAdaptiveLFSmoothing` flag (`true` sets `0x80`, `false`
+/// enables I.5.2 adaptive LF smoothing).
+///
+/// # Errors
+///
+/// [`EncodeError::ValueOutOfRange`] if a `qm_scale` exceeds `7` or
+/// `epf_iters > 3`.
+/// Full Table F.2 `FrameHeader` parameters for a `kVarDCT` regular frame.
+#[derive(Debug, Clone, Copy)]
+pub struct VardctFrameHeaderSpec<'a> {
+    /// I.5.3 X-channel matrix scale (`0..=7`).
+    pub x_qm_scale: u32,
+    /// I.5.3 B-channel matrix scale (`0..=7`).
+    pub b_qm_scale: u32,
+    /// Table J.1 restoration filter parameters.
+    pub restoration: RestorationDecision,
+    /// Table F.5 bitmask (`FLAG_SKIP_ADAPTIVE_LF_SMOOTHING | FLAG_PATCHES | ...`).
+    pub flags: u64,
+    /// §K.2 upsampling factor (`1, 2, 4, 8`).
+    pub upsampling: u32,
+    /// Number of declared extra channels (`ec_upsampling` and `ec_blending_info` count).
+    pub num_extra: usize,
+    /// §F.6 pass count (`1..=11`).
+    pub num_passes: u32,
+    /// §F.6 per-pass shifts (`len == num_passes - 1`).
+    pub pass_shifts: &'a [u8],
+}
+
+pub fn write_frame_header_with_flags(
+    w: &mut BitWriter,
+    x_qm_scale: u32,
+    b_qm_scale: u32,
+    restoration: RestorationDecision,
+    skip_adaptive_lf_smoothing: bool,
+) -> Result<()> {
+    let flags = if skip_adaptive_lf_smoothing {
+        FLAG_SKIP_ADAPTIVE_LF_SMOOTHING
+    } else {
+        0
+    };
+    write_vardct_frame_header(
+        w,
+        &VardctFrameHeaderSpec {
+            x_qm_scale,
+            b_qm_scale,
+            restoration,
+            flags,
+            upsampling: 1,
+            num_extra: 0,
+            num_passes: 1,
+            pass_shifts: &[],
+        },
+    )
+}
+
+/// Writes Table F.2 `FrameHeader` for a `kVarDCT` regular frame, including
+/// optional Annex K flags, §K.2 upsampling, §F.6 multi-pass progressive shifts,
+/// and extra-channel upsampling/blending entries.
+pub fn write_vardct_frame_header(
+    w: &mut BitWriter,
+    spec: &VardctFrameHeaderSpec<'_>,
+) -> Result<()> {
+    for (what, value) in [
+        ("x_qm_scale", spec.x_qm_scale),
+        ("b_qm_scale", spec.b_qm_scale),
+    ] {
         if value > MAX_QM_SCALE {
             return Err(EncodeError::ValueOutOfRange {
                 what,
@@ -252,42 +425,65 @@ pub fn write_frame_header(
             });
         }
     }
-    if restoration.epf_iters > 3 {
+    if spec.restoration.epf_iters > 3 {
         return Err(EncodeError::ValueOutOfRange {
             what: "epf_iters",
-            value: i64::from(restoration.epf_iters),
+            value: i64::from(spec.restoration.epf_iters),
+        });
+    }
+    if !matches!(spec.upsampling, 1 | 2 | 4 | 8) {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "upsampling",
+            value: i64::from(spec.upsampling),
+        });
+    }
+    if spec.num_passes == 0 || spec.num_passes > 11 {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "num_passes",
+            value: i64::from(spec.num_passes),
         });
     }
 
     w.write_bool(false); // all_default
     w.write_bits(2, 0)?; // frame_type = kRegularFrame (Table F.3)
     w.write_bits(1, 0)?; // encoding = kVarDCT (Table F.4)
-    w.write_u64(FLAG_SKIP_ADAPTIVE_LF_SMOOTHING)?; // flags (Table F.5)
+    w.write_u64(spec.flags)?; // flags (Table F.5)
 
-    // metadata.xyb_encoded is true, so do_YCbCr is absent, and so is
-    // jpeg_upsampling with it.
-    w.write_u32(&UPSAMPLING_SPEC, 1)?;
-    // num_extra is 0, so no ec_upsampling entries.
-    // encoding != kModular, so group_size_shift is absent: group_dim is 256.
+    // metadata.xyb_encoded is true, so do_YCbCr and jpeg_upsampling are absent.
+    w.write_u32(&UPSAMPLING_SPEC, spec.upsampling)?;
+    for _ in 0..spec.num_extra {
+        w.write_u32(&UPSAMPLING_SPEC, spec.upsampling)?;
+    }
 
-    w.write_bits(3, x_qm_scale)?;
-    w.write_bits(3, b_qm_scale)?;
+    w.write_bits(3, spec.x_qm_scale)?;
+    w.write_bits(3, spec.b_qm_scale)?;
 
-    w.write_u32(&NUM_PASSES_SPEC, 1)?; // Passes: one pass, nothing else stored
+    // Table F.6 `Passes` bundle.
+    w.write_u32(&NUM_PASSES_SPEC, spec.num_passes)?;
+    if spec.num_passes != 1 {
+        w.write_u32(&NUM_DS_SPEC, 0)?; // num_ds = 0 -> downsample/last_pass absent
+        for p in 0..(spec.num_passes - 1) as usize {
+            let s = spec.pass_shifts.get(p).copied().unwrap_or(2);
+            if s > 3 {
+                return Err(EncodeError::ValueOutOfRange {
+                    what: "pass shift",
+                    value: i64::from(s),
+                });
+            }
+            w.write_bits(2, u32::from(s))?;
+        }
+    }
     w.write_bool(false); // have_crop
 
-    // BlendingInfo (Table F.7): kReplace over a full frame, so resets_canvas is
-    // true and `source` is suppressed; num_extra is 0 so alpha and clamp are
-    // absent too.
+    // BlendingInfo (Table F.7): full frame kReplace -> resets_canvas = true.
     w.write_u32(&BLEND_MODE_SPEC, 0)?;
+    for _ in 0..spec.num_extra {
+        w.write_u32(&BLEND_MODE_SPEC, 0)?;
+    }
     w.write_bool(true); // is_last
-
-    // is_last, so no save_as_reference; can_reference is false, so no
-    // save_before_ct.
     w.write_u32(&NAME_LEN_SPEC, 0)?;
 
-    write_restoration_filter(w, restoration)?;
-
+    write_restoration_filter(w, spec.restoration)?;
     w.write_u64(0)?; // frame extensions
     Ok(())
 }

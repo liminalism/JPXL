@@ -316,6 +316,208 @@ fn sample_curve(curve: &[(f64, f64)], f: f64) -> f64 {
     last.1
 }
 
+/// Corner-normalised radial frequency for a general `rows x cols` DCT grid,
+/// mapping `(0, 0) -> 0.0` and `(rows - 1, cols - 1) -> 1.0` so larger and
+/// rectangular transforms share the full `[0, 1]` support without clamping at
+/// `7 / 8 = 0.875`. Also returns the oblique-effect factor (`1.0` on axes,
+/// `0.82` on pure diagonals).
+#[must_use]
+fn corner_radial_and_oblique(u: usize, v: usize, rows: usize, cols: usize) -> (f64, f64) {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "transform dimensions are at most 64; exact in f64"
+    )]
+    let (fu, fv) = (
+        u as f64 / (rows.saturating_sub(1).max(1)) as f64,
+        v as f64 / (cols.saturating_sub(1).max(1)) as f64,
+    );
+    let r2 = fu * fu + fv * fv;
+    let radial = (r2.sqrt() / std::f64::consts::SQRT_2).clamp(0.0, 1.0);
+    let oblique = if r2 > 1e-12 {
+        1.0 - 0.18 * (4.0 * fu * fu * fv * fv) / (r2 * r2)
+    } else {
+        1.0
+    };
+    (radial, oblique)
+}
+
+/// Per-channel `(corner-normalised radial frequency, 1 / step^2)` curve from
+/// the I.2.5 `DCT8x8` default dequantization matrix of `channel` (`0 = X`,
+/// `1 = Y`, `2 = B`).
+fn donor_curve_for_channel(channel: usize) -> Option<Vec<(f64, f64)>> {
+    let defaults = jpxl_core::dequant::DequantMatrices::all_default().ok()?;
+    let matrix = defaults
+        .for_transform(jpxl_core::varblock::TransformType::Dct8x8, channel)
+        .ok()?;
+    let mut points = Vec::with_capacity(DONOR_SIDE * DONOR_SIDE);
+    for cell in 0..DONOR_SIDE * DONOR_SIDE {
+        let (u, v) = (cell / DONOR_SIDE, cell % DONOR_SIDE);
+        if u < DONOR_LLF && v < DONOR_LLF {
+            continue;
+        }
+        let step = f64::from(matrix.at(v, u));
+        if step <= 0.0 {
+            return None;
+        }
+        let (r, _) = corner_radial_and_oblique(u, v, DONOR_SIDE, DONOR_SIDE);
+        points.push((r, 1.0 / (step * step)));
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (!points.is_empty()).then_some(points)
+}
+
+/// Mannos–Sakrison CSF weights for a general `rows x cols` coefficient grid
+/// with `llf_rows x llf_cols` LLF corner, normalised to mean `1.0` over
+/// non-LLF cells. Matches [`square_weights`] bit-for-bit when `rows == cols`
+/// and `llf_rows == llf_cols`.
+#[must_use]
+pub fn csf_weights_for_transform(transform: jpxl_core::varblock::TransformType) -> Vec<f32> {
+    let rows = transform.coeff_rows();
+    let cols = transform.coeff_cols();
+    let (llf_r, llf_c) = transform.block_dims();
+    if rows == cols && llf_r == llf_c {
+        return square_weights(cols, llf_r);
+    }
+    let cells = rows.saturating_mul(cols);
+    let mut weights = vec![1.0f32; cells];
+    if rows == 0 || cols == 0 {
+        return weights;
+    }
+    let mut raw = vec![0.0f64; cells];
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for (cell, slot) in raw.iter_mut().enumerate() {
+        let (u, v) = (cell / cols, cell % cols);
+        if u < llf_r && v < llf_c {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss, reason = "dimensions <= 64")]
+        let radial = ((u as f64 / rows as f64).powi(2) + (v as f64 / cols as f64).powi(2)).sqrt();
+        let a = mannos_sakrison(radial * PIXELS_PER_DEGREE / 2.0);
+        let w = a * a;
+        *slot = w;
+        sum += w;
+        count += 1;
+    }
+    if count == 0 || sum <= 0.0 {
+        return weights;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "cell counts <= 4096")]
+    let mean = sum / count as f64;
+    for (cell, (raw_w, weight)) in raw.iter().zip(weights.iter_mut()).enumerate() {
+        let (u, v) = (cell / cols, cell % cols);
+        if u < llf_r && v < llf_c {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "normalised ratio fits f32")]
+        {
+            *weight = (raw_w / mean) as f32;
+        }
+    }
+    weights
+}
+
+/// Per-channel frequency weights for `transform` and `channel` (`0 = X`,
+/// `1 = Y`, `2 = B`), normalised to mean `1.0` over the non-LLF cells so
+/// `lambda[channel]` remains calibrated while each channel follows its own
+/// I.2.5 frequency rolloff (fixing the 51x `B` and 8x `X` HF inversions).
+///
+/// Sub-8x8 composite transforms (`DCT4x4`, `DCT2x2`, `DCT4x8`, `DCT8x4`,
+/// `AFV0..3`, `Hornuss`) read `1 / step^2` directly from their own I.2.5
+/// channel matrix so multi-subblock layouts preserve their subblock DC/HF
+/// positions; single-block DCTs (`8x8` through `64x64`, square and
+/// rectangular) resample the channel's `DCT8x8` donor curve over `[0, 1]` with
+/// mild oblique-effect diagonal attenuation.
+#[must_use]
+pub fn quant_donor_for_transform(
+    transform: jpxl_core::varblock::TransformType,
+    channel: usize,
+) -> Vec<f32> {
+    use jpxl_core::varblock::TransformType;
+
+    let rows = transform.coeff_rows();
+    let cols = transform.coeff_cols();
+    let (b_rows, b_cols) = transform.block_dims();
+    // Canonical coefficient matrices in `jpxl-core` are landscape-normalised
+    // (`coeff_cols >= coeff_rows`), so LLF spans `llf_rows = min(b_rows, b_cols)`
+    // by `llf_cols = max(b_rows, b_cols)`.
+    let (llf_r, llf_c) = (b_rows.min(b_cols), b_rows.max(b_cols));
+    let cells = rows.saturating_mul(cols);
+    let mut weights = vec![1.0f32; cells];
+    if rows == 0 || cols == 0 {
+        return weights;
+    }
+
+    let sub_atom = matches!(
+        transform,
+        TransformType::Dct4x4
+            | TransformType::Dct2x2
+            | TransformType::Dct4x8
+            | TransformType::Dct8x4
+            | TransformType::Afv0
+            | TransformType::Afv1
+            | TransformType::Afv2
+            | TransformType::Afv3
+            | TransformType::Hornuss
+    );
+
+    let mut raw = vec![0.0f64; cells];
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+
+    if sub_atom {
+        let Some(defaults) = jpxl_core::dequant::DequantMatrices::all_default().ok() else {
+            return weights;
+        };
+        let Some(matrix) = defaults.for_transform(transform, channel).ok() else {
+            return weights;
+        };
+        for (cell, slot) in raw.iter_mut().enumerate() {
+            let (u, v) = (cell / cols, cell % cols);
+            if u < llf_r && v < llf_c {
+                continue;
+            }
+            let step = f64::from(matrix.at(v, u));
+            let w = if step > 0.0 { 1.0 / (step * step) } else { 1.0 };
+            *slot = w;
+            sum += w;
+            count += 1;
+        }
+    } else {
+        let Some(curve) = donor_curve_for_channel(channel) else {
+            return weights;
+        };
+        for (cell, slot) in raw.iter_mut().enumerate() {
+            let (u, v) = (cell / cols, cell % cols);
+            if u < llf_r && v < llf_c {
+                continue;
+            }
+            let (radial, oblique) = corner_radial_and_oblique(u, v, rows, cols);
+            let w = sample_curve(&curve, radial) * oblique;
+            *slot = w;
+            sum += w;
+            count += 1;
+        }
+    }
+
+    if count == 0 || sum <= 0.0 {
+        return weights;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "cell counts <= 4096")]
+    let mean = sum / count as f64;
+    for (cell, (raw_w, weight)) in raw.iter().zip(weights.iter_mut()).enumerate() {
+        let (u, v) = (cell / cols, cell % cols);
+        if u < llf_r && v < llf_c {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "normalised ratio fits f32")]
+        {
+            *weight = (raw_w / mean) as f32;
+        }
+    }
+    weights
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +662,55 @@ mod tests {
                 "DCT{side}x{side}: corner weight {corner} should be below the \
                  low-frequency weight {low}"
             );
+        }
+    }
+
+    #[test]
+    fn per_channel_donor_weights_are_channel_specific_and_mean_one() {
+        use jpxl_core::varblock::TransformType;
+
+        for transform in [
+            TransformType::Dct8x8,
+            TransformType::Dct16x16,
+            TransformType::Dct32x32,
+            TransformType::Dct16x8,
+            TransformType::Dct4x4,
+            TransformType::Afv0,
+        ] {
+            let cols = transform.coeff_cols();
+            let (br, bc) = transform.block_dims();
+            let (llf_r, llf_c) = (br.min(bc), br.max(bc));
+            let wx = quant_donor_for_transform(transform, 0);
+            let wy = quant_donor_for_transform(transform, 1);
+            let wb = quant_donor_for_transform(transform, 2);
+            for (ch, w) in [(0usize, &wx), (1, &wy), (2, &wb)] {
+                let mut sum = 0.0f64;
+                let mut count = 0usize;
+                for (cell, &val) in w.iter().enumerate() {
+                    let (u, v) = (cell / cols, cell % cols);
+                    if u < llf_r && v < llf_c {
+                        assert_eq!(val, 1.0);
+                        continue;
+                    }
+                    sum += f64::from(val);
+                    count += 1;
+                }
+                #[allow(clippy::cast_precision_loss, reason = "counts are small")]
+                let mean = sum / count as f64;
+                assert!(
+                    (mean - 1.0).abs() < 1e-5,
+                    "{transform:?} ch {ch} mean {mean} != 1.0"
+                );
+            }
+            if transform == TransformType::Dct8x8 {
+                let corner = 63;
+                assert!(
+                    wb.get(corner).copied().unwrap_or(1.0) < wy.get(corner).copied().unwrap_or(1.0),
+                    "B-channel Nyquist corner must attenuate harder than Y ({:?} vs {:?})",
+                    wb.get(corner),
+                    wy.get(corner)
+                );
+            }
         }
     }
 }

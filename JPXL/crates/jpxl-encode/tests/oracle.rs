@@ -25,7 +25,12 @@
 //! which for a `b`-bit image is `k / (2^b - 1)` for integer `k`; the check
 //! asserts that each value is *exactly* that ratio rather than close to it.
 
-#![allow(clippy::cast_possible_truncation, clippy::type_complexity)]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    clippy::needless_range_loop,
+    clippy::type_complexity
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -430,6 +435,226 @@ fn read_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(values)
 }
 
+#[test]
+fn wave7_both_oracles_decode_all_predictors_properties_multipliers_wp_rct_and_palette() {
+    use jpxl_core::limits::Limits;
+    use jpxl_core::modular_weighted::WpHeader;
+    use jpxl_encode::Effort;
+    use jpxl_encode::lossless::{LosslessPlan, validate, validate_with_rct_type};
+    use jpxl_encode::modular::{
+        MaNode, MaTree, Predictor, RCT_TYPE_SUBTRACT_GREEN, apply_rct_type, try_exact_palette_up_to,
+    };
+
+    let djxl = oracle::find(OracleKind::Djxl);
+    let oxide = oracle::find(OracleKind::JxlOxide);
+    let dir = scratch("wave7-modular-full");
+
+    let verify_all = |tag: &str, image: &Image, bytes: &[u8]| {
+        // 1. Self-decode (`jpxl-decode`) bit-exact check.
+        let ours = jpxl_decode::decode(bytes, &Limits::default())
+            .unwrap_or_else(|e| panic!("{tag}: jpxl-decode failed: {e}"));
+        assert_eq!((ours.width, ours.height), (image.width(), image.height()));
+        for (c, want_plane) in image.planes().iter().enumerate() {
+            assert_eq!(
+                ours.planes.get(c).map(|p| &p.samples),
+                Some(want_plane),
+                "{tag}: ours ch {c}"
+            );
+        }
+
+        let jxl = dir.join(format!("{tag}.jxl"));
+        std::fs::write(&jxl, bytes).expect("write jxl");
+        let want = interleaved(image);
+
+        // 2. External `djxl` bit-exact check.
+        if let Some(ref dj) = djxl {
+            let ppm = dir.join(format!("{tag}.ppm"));
+            match dj.decode(&jxl, &ppm, OutputFormat::Ppm) {
+                Ok(()) => {
+                    let ppm_bytes = std::fs::read(&ppm).expect("ppm");
+                    let dec = PnmImage::from_ppm(&ppm_bytes).expect("parse ppm");
+                    let repeat = 3 / image.num_channels();
+                    assert_eq!(dec.len(), want.len() * repeat, "{tag}: djxl len");
+                    for (i, &val) in want.iter().enumerate() {
+                        for r in 0..repeat {
+                            assert_eq!(
+                                dec.samples.get(i * repeat + r).copied(),
+                                Some(val),
+                                "{tag}: djxl sample {i}"
+                            );
+                        }
+                    }
+                }
+                Err(err) if err.is_unavailable() => {}
+                Err(err) => panic!("{tag}: djxl refused codestream: {err}"),
+            }
+        }
+
+        // 3. External `jxl-oxide` bit-exact check.
+        if let Some(ref ox) = oxide {
+            let npy = dir.join(format!("{tag}.npy"));
+            match ox.decode(&jxl, &npy, OutputFormat::Npy) {
+                Ok(()) => {
+                    let npy_bytes = std::fs::read(&npy).expect("npy");
+                    let vals = read_npy_f32(&npy_bytes).expect("parse npy");
+                    assert_eq!(vals.len(), want.len(), "{tag}: oxide len");
+                    let max = ((1u32 << image.bits_per_sample()) - 1) as f32;
+                    for (i, (&got, &val)) in vals.iter().zip(want.iter()).enumerate() {
+                        assert_eq!(got, f32::from(val) / max, "{tag}: oxide sample {i}");
+                    }
+                }
+                Err(err) if err.is_unavailable() => {}
+                Err(err) => panic!("{tag}: jxl-oxide refused codestream: {err}"),
+            }
+        }
+    };
+
+    // Multi-group >= 256x256 RGB fixture (`group_size_shift = 0`, 128x128 groups -> 3x2 grid).
+    let (w, h) = (280u32, 260u32);
+    let make_rgb = |c: u32| -> Vec<i32> {
+        (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let stripe = if (y / 8) % 2 == 0 {
+                        (x * 5 + c * 31) % 256
+                    } else {
+                        ((x * 3 + y * 7 + c * 19) ^ (x >> 2)) % 256
+                    };
+                    stripe as i32
+                })
+            })
+            .collect()
+    };
+    let rgb_planes = vec![make_rgb(0), make_rgb(1), make_rgb(2)];
+    let rgb_img = Image::new(w, h, 8, rgb_planes.clone()).expect("rgb_img");
+
+    // Case 1: Forced tree exercising ALL new predictors 7..=13 (`NorthEast..AverageAll`),
+    // new static properties `8, 12, 13, 14, 15`, AND custom Table H.5 `WpHeader`!
+    let custom_wp = WpHeader {
+        p1: 19,
+        p2: 11,
+        p3: [9, 8, 7, 1, 2],
+        w: [14, 11, 12, 13],
+    };
+    let leaf = |p: Predictor| {
+        Box::new(MaNode::Leaf {
+            predictor: p,
+            offset: 0,
+            multiplier: 1,
+            ctx_id: 0,
+        })
+    };
+    let rich_tree = MaTree::from_root(MaNode::Decision {
+        property: 15, // H.5 max_error!
+        value: 16,
+        left: Box::new(MaNode::Decision {
+            property: 8, // W - prop9(x-1, y)
+            value: 0,
+            left: Box::new(MaNode::Decision {
+                property: 12, // N - NE
+                value: 0,
+                left: leaf(Predictor::NorthEast),
+                right: leaf(Predictor::NorthWest),
+            }),
+            right: Box::new(MaNode::Decision {
+                property: 13, // N - NN
+                value: 0,
+                left: leaf(Predictor::WestWest),
+                right: leaf(Predictor::AverageWestNorthWest),
+            }),
+        }),
+        right: Box::new(MaNode::Decision {
+            property: 14, // W - WW
+            value: 0,
+            left: Box::new(MaNode::Decision {
+                property: 0, // channel index
+                value: 0,
+                left: leaf(Predictor::AverageNorthNorthWest),
+                right: leaf(Predictor::AverageNorthNorthEast),
+            }),
+            right: Box::new(MaNode::Decision {
+                property: 1, // stream_index
+                value: 20,
+                left: leaf(Predictor::AverageAll),
+                right: leaf(Predictor::Weighted),
+            }),
+        }),
+    })
+    .with_wp_header(custom_wp);
+
+    let mut sub_green_planes = rgb_planes.clone();
+    apply_rct_type(&mut sub_green_planes, RCT_TYPE_SUBTRACT_GREEN).expect("sub green");
+    let rich_plan = validate_with_rct_type(
+        LosslessPlan {
+            group_size_shift: 0,
+            rct: true,
+            palette: None,
+            squeeze: false,
+            tree: rich_tree,
+        },
+        RCT_TYPE_SUBTRACT_GREEN,
+    )
+    .expect("validate rich");
+    let rich_bytes =
+        jpxl_encode::encode_codestream_with_plan(&rgb_img, &sub_green_planes, &rich_plan)
+            .expect("encode rich");
+    verify_all(
+        "preds_7_13_props_8_15_custom_wp_subgreen",
+        &rgb_img,
+        &rich_bytes,
+    );
+
+    // Case 2: 16-bit multi-group (`>= 256x256`) stream with non-trivial leaf
+    // `multiplier = 257` and `offset = 0`!
+    let plane16: Vec<i32> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (((x * 11 + y * 23) % 256) * 257) as i32))
+        .collect();
+    let img16 = Image::new(w, h, 16, vec![plane16]).expect("img16");
+    let mul_tree = MaTree::single_leaf_scaled(Predictor::Gradient, 0, 257).expect("scaled");
+    let mul_plan = validate(LosslessPlan {
+        group_size_shift: 0,
+        rct: false,
+        palette: None,
+        squeeze: false,
+        tree: mul_tree,
+    })
+    .expect("validate mul");
+    let mul_bytes = jpxl_encode::encode_codestream_with_plan(&img16, img16.planes(), &mul_plan)
+        .expect("encode mul");
+    verify_all("leaf_multiplier_257_multigroup_16bit", &img16, &mul_bytes);
+
+    // Case 3: Extended sorted palette with `> 256` colours (`512` unique colours)
+    // and multi-context meta/index MA tree on a `256x256` multi-group frame!
+    let (pw, ph) = (256u32, 256u32);
+    let pal_r: Vec<i32> = (0..(pw * ph)).map(|i| ((i % 512) / 2) as i32).collect();
+    let pal_g: Vec<i32> = (0..(pw * ph))
+        .map(|i| (((i % 512) * 37) % 256) as i32)
+        .collect();
+    let pal_b: Vec<i32> = (0..(pw * ph))
+        .map(|i| (((i % 512) * 91) % 256) as i32)
+        .collect();
+    let pal_planes = vec![pal_r, pal_g, pal_b];
+    let pal_img = Image::new(pw, ph, 8, pal_planes.clone()).expect("pal_img");
+    let fwd = try_exact_palette_up_to(pw, ph, &pal_planes, 0, 3, 1024, true)
+        .expect("ok")
+        .expect("512 colours fits 1024 cap");
+    assert_eq!(fwd.params.nb_colours, 512);
+    let pal_bytes = encode(
+        &pal_img,
+        &EncodeOptions {
+            group_size_shift: Some(0),
+            effort: Effort::new(7).expect("7"),
+            ..EncodeOptions::default()
+        },
+    )
+    .expect("encode pal");
+    verify_all(
+        "palette_512_colours_effort7_multigroup",
+        &pal_img,
+        &pal_bytes,
+    );
+}
+
 /// Every artefact these tests write lands under one predictable root, so a
 /// failing run can be inspected and a passing one leaves nothing surprising.
 #[test]
@@ -437,4 +662,376 @@ fn scratch_directories_are_under_the_temp_dir() {
     let dir = scratch("probe");
     assert!(dir.starts_with(std::env::temp_dir()));
     assert!(Path::new(&dir).is_dir());
+}
+
+fn parse_npy_f32(bytes: &[u8]) -> Vec<f32> {
+    const MAGIC: &[u8] = b"\x93NUMPY";
+    assert_eq!(bytes.get(..MAGIC.len()), Some(MAGIC), "not a .npy file");
+    let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let body = &bytes[10 + hlen..];
+    body.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Wave 8A + Modular RGBA multi-decoder proof (`jpxl-decode`, `djxl`, `jxl-oxide`):
+/// 1. Near-lossless Modular (`modular_max_error = 1` and `3`) on `264x260` multi-group;
+/// 2. `DeltaPalette` (`nb_deltas > 0`) exact lossless on `256x256` multi-group;
+/// 3. Lossy Squeeze (`default_lossy_squeeze_tree` + `allow_lossy = true`) on `264x260`;
+/// 4. 4-channel `RGBA8` (straight + premultiplied) and `RGBA16` on `264x260` multi-group.
+#[test]
+fn wave8_modular_near_lossless_delta_palette_lossy_squeeze_and_rgba_oracles_agree() {
+    use jpxl_core::limits::Limits;
+    use jpxl_decode::decode::decode;
+    use jpxl_encode::Effort;
+    use jpxl_encode::headers::ExtraChannelMeta;
+    use jpxl_encode::modular::{
+        Predictor, RCT_TYPE_SUBTRACT_GREEN, default_lossy_squeeze_tree, try_delta_palette,
+    };
+
+    let dir = scratch("wave8-modular");
+    let (w, h) = (264u32, 260u32);
+
+    // --- 1. Near-lossless Modular (`max_error = 0, 1, 3`) ---
+    let nl_planes: Vec<Vec<i32>> = (0..3usize)
+        .map(|c| {
+            (0..h)
+                .flat_map(|y| {
+                    (0..w).map(move |x| {
+                        let base = (x * 180 / w + y * 50 / h) as i32 + 12;
+                        let mut z = u64::from(y) * 1009 + u64::from(x) * 313 + (c as u64) * 7919;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        z ^= z >> 31;
+                        let grain = ((z & 0x1F) as i32) - 15;
+                        (base + grain).clamp(0, 255)
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let nl_img = Image::new(w, h, 8, nl_planes.clone()).expect("nl_img");
+    let bytes_e0 = encode(
+        &nl_img,
+        &EncodeOptions {
+            group_size_shift: Some(0),
+            effort: Effort::new(5).expect("5"),
+            modular_max_error: 0,
+            ..EncodeOptions::default()
+        },
+    )
+    .expect("e0");
+    let bytes_e1 = encode(
+        &nl_img,
+        &EncodeOptions {
+            group_size_shift: Some(0),
+            effort: Effort::new(5).expect("5"),
+            modular_max_error: 1,
+            ..EncodeOptions::default()
+        },
+    )
+    .expect("e1");
+    let bytes_e3 = encode(
+        &nl_img,
+        &EncodeOptions {
+            group_size_shift: Some(0),
+            effort: Effort::new(5).expect("5"),
+            modular_max_error: 3,
+            ..EncodeOptions::default()
+        },
+    )
+    .expect("e3");
+    assert!(
+        bytes_e3.len() < bytes_e1.len() && bytes_e1.len() < bytes_e0.len(),
+        "near-lossless must strictly shrink stream: e0={} e1={} e3={}",
+        bytes_e0.len(),
+        bytes_e1.len(),
+        bytes_e3.len()
+    );
+
+    for (max_err, cs) in [(1i32, &bytes_e1), (3i32, &bytes_e3)] {
+        let jxl = dir.join(format!("nl_e{max_err}.jxl"));
+        std::fs::write(&jxl, cs).expect("write nl");
+        let ours_dec = decode(cs, &Limits::default()).expect("ours nl");
+        assert_eq!(ours_dec.planes.len(), 3);
+        for c in 0..3 {
+            for (&got, &src) in ours_dec.planes[c].samples.iter().zip(&nl_planes[c]) {
+                assert!(
+                    (got - src).abs() <= max_err,
+                    "jpxl-decode near-lossless L_inf exceeded {max_err}: got {got} vs {src}"
+                );
+            }
+        }
+        for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+            let Some(orc) = oracle::find(kind) else {
+                continue;
+            };
+            let npy = dir.join(format!("nl_e{max_err}_{kind}.npy"));
+            match orc.decode(&jxl, &npy, OutputFormat::Npy) {
+                Ok(()) => {}
+                Err(e) if e.is_unavailable() => continue,
+                Err(e) => panic!("{kind:?} failed near-lossless e={max_err}: {e}"),
+            }
+            let floats = parse_npy_f32(&std::fs::read(&npy).expect("read npy"));
+            assert_eq!(floats.len(), (w * h * 3) as usize);
+            for (i, px) in floats.chunks_exact(3).enumerate() {
+                for c in 0..3 {
+                    let q = (px[c] * 255.0).round() as i32;
+                    assert_eq!(
+                        q, ours_dec.planes[c].samples[i],
+                        "{kind:?} disagreed with jpxl-decode on near-lossless e={max_err} at px {i} ch {c}"
+                    );
+                }
+            }
+        }
+    }
+
+    // --- 2. DeltaPalette (`nb_deltas > 0`) on `256x256` multi-group ---
+    let (dw, dh) = (256u32, 256u32);
+    let mut dp_planes = vec![vec![0i32; (dw * dh) as usize]; 3];
+    for y in 0..dh {
+        let mut cur = [40i32, 80, 120];
+        for x in 0..dw {
+            let idx = (y * dw + x) as usize;
+            if x % 8 == 0 && y % 8 == 0 {
+                // Static UI accent colour.
+                cur = [200, 30, 90];
+            } else {
+                // Step by (+4, +4, +4) or (-4, -4, -4), matching DELTA_PALETTE_72 entries!
+                let step = if ((x + y) % 4) < 2 { 4 } else { -4 };
+                cur = [
+                    (cur[0] + step).clamp(0, 255),
+                    (cur[1] + step).clamp(0, 255),
+                    (cur[2] + step).clamp(0, 255),
+                ];
+            }
+            for c in 0..3 {
+                dp_planes[c][idx] = cur[c];
+            }
+        }
+    }
+    let dp_fwd = try_delta_palette(dw, dh, &dp_planes, 0, 3, 8, 64)
+        .expect("delta palette ok")
+        .expect("delta palette fits");
+    assert_eq!(
+        dp_fwd.params.nb_deltas, 0,
+        "nb_deltas=0 avoids 2022/2024 edition mismatch"
+    );
+    assert_eq!(dp_fwd.params.d_pred, Predictor::Gradient.index());
+    assert!(
+        dp_fwd.index.iter().any(|&i| i < -1),
+        "must exercise signed kDeltaPalette indices < -1"
+    );
+    let dp_img = Image::new(dw, dh, 8, dp_planes.clone()).expect("dp_img");
+    let dp_plan = jpxl_encode::lossless::validate(jpxl_encode::lossless::LosslessPlan {
+        group_size_shift: 0,
+        rct: false,
+        palette: Some(dp_fwd),
+        squeeze: false,
+        tree: jpxl_encode::modular::MaTree::single_leaf(Predictor::Gradient),
+    })
+    .expect("validate dp");
+    let dp_bytes = jpxl_encode::encode_codestream_with_plan(&dp_img, dp_img.planes(), &dp_plan)
+        .expect("dp encode");
+    let dp_jxl = dir.join("delta_palette.jxl");
+    std::fs::write(&dp_jxl, &dp_bytes).expect("write dp");
+    let dp_ours = decode(&dp_bytes, &Limits::default()).expect("decode dp");
+    for c in 0..3 {
+        assert_eq!(
+            dp_ours.planes[c].samples, dp_planes[c],
+            "DeltaPalette lossless mismatch"
+        );
+    }
+    for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+        let Some(orc) = oracle::find(kind) else {
+            continue;
+        };
+        let npy = dir.join(format!("delta_palette_{kind}.npy"));
+        match orc.decode(&dp_jxl, &npy, OutputFormat::Npy) {
+            Ok(()) => {}
+            Err(e) if e.is_unavailable() => continue,
+            Err(e) => panic!("{kind:?} refused DeltaPalette stream: {e}"),
+        }
+        let floats = parse_npy_f32(&std::fs::read(&npy).expect("read dp npy"));
+        for (i, px) in floats.chunks_exact(3).enumerate() {
+            for c in 0..3 {
+                let q = (px[c] * 255.0).round() as i32;
+                assert_eq!(
+                    q, dp_planes[c][i],
+                    "{kind:?} DeltaPalette mismatch at px {i} ch {c}"
+                );
+            }
+        }
+    }
+
+    // --- 3. Lossy Squeeze (`default_lossy_squeeze_tree`, `allow_lossy = true`) on `264x260` ---
+    let mut sq_planes = nl_planes.clone();
+    jpxl_encode::modular::apply_rct_type(&mut sq_planes, RCT_TYPE_SUBTRACT_GREEN).expect("rct");
+    let sq_tree = default_lossy_squeeze_tree(3, Predictor::Gradient, 3);
+    let sq_plan = jpxl_encode::lossless::validate_with_rct_type(
+        jpxl_encode::lossless::LosslessPlan {
+            group_size_shift: 0,
+            rct: true,
+            palette: None,
+            squeeze: true,
+            tree: sq_tree,
+        },
+        RCT_TYPE_SUBTRACT_GREEN,
+    )
+    .expect("sq plan");
+    let sq_bytes = jpxl_encode::encode_codestream_with_plan_options(
+        &nl_img,
+        &sq_planes,
+        &sq_plan,
+        &EncodeOptions {
+            modular_max_error: 1,
+            ..EncodeOptions::default()
+        },
+    )
+    .expect("encode sq");
+    assert!(
+        sq_bytes.len() < bytes_e0.len(),
+        "lossy squeeze ({}) must compress smaller than lossless ({})",
+        sq_bytes.len(),
+        bytes_e0.len()
+    );
+    let sq_jxl = dir.join("lossy_squeeze.jxl");
+    std::fs::write(&sq_jxl, &sq_bytes).expect("write sq");
+    let sq_ours = decode(&sq_bytes, &Limits::default()).expect("ours sq");
+    for c in 0..3 {
+        for (&got, &src) in sq_ours.planes[c].samples.iter().zip(&nl_planes[c]) {
+            assert!(
+                (got - src).abs() <= 16,
+                "lossy squeeze error too high: {got} vs {src}"
+            );
+        }
+    }
+    for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+        let Some(orc) = oracle::find(kind) else {
+            continue;
+        };
+        let npy = dir.join(format!("lossy_squeeze_{kind}.npy"));
+        match orc.decode(&sq_jxl, &npy, OutputFormat::Npy) {
+            Ok(()) => {}
+            Err(e) if e.is_unavailable() => continue,
+            Err(e) => panic!("{kind:?} refused lossy squeeze stream: {e}"),
+        }
+        let floats = parse_npy_f32(&std::fs::read(&npy).expect("read sq npy"));
+        for (i, px) in floats.chunks_exact(3).enumerate() {
+            for c in 0..3 {
+                let q = (px[c] * 255.0).round() as i32;
+                assert_eq!(
+                    q, sq_ours.planes[c].samples[i],
+                    "{kind:?} disagreed with jpxl-decode on lossy squeeze at px {i} ch {c}"
+                );
+            }
+        }
+    }
+
+    // --- 4. Modular 4-channel `RGBA8` (straight & premultiplied) and `RGBA16` on `264x260` ---
+    let mut rgba8_planes = nl_planes;
+    let alpha8: Vec<i32> = (0..(w * h))
+        .map(|i| ((i * 19 + (i / w) * 7) % 256) as i32)
+        .collect();
+    rgba8_planes.push(alpha8);
+    let rgba8_img = Image::new(w, h, 8, rgba8_planes.clone()).expect("rgba8");
+    for premul in [false, true] {
+        let cs = encode(
+            &rgba8_img,
+            &EncodeOptions {
+                group_size_shift: Some(0),
+                effort: Effort::new(5).expect("5"),
+                premultiplied_alpha: premul,
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("encode rgba8");
+        let jxl = dir.join(format!("rgba8_premul_{premul}.jxl"));
+        std::fs::write(&jxl, &cs).expect("write rgba8");
+        let ours_dec = decode(&cs, &Limits::default()).expect("ours rgba8");
+        assert_eq!(ours_dec.planes.len(), 4);
+        let hdrs = jpxl_decode::decode_image_headers(
+            &mut jpxl_bitstream::BitReader::new(&cs),
+            &Limits::default(),
+        )
+        .expect("hdrs");
+        assert_eq!(hdrs.metadata.ec_info.len(), 1);
+        assert_eq!(hdrs.metadata.ec_info[0].alpha_associated, premul);
+        for c in 0..4 {
+            assert_eq!(ours_dec.planes[c].samples, rgba8_planes[c]);
+        }
+        for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+            let Some(orc) = oracle::find(kind) else {
+                continue;
+            };
+            let npy = dir.join(format!("rgba8_premul_{premul}_{kind}.npy"));
+            match orc.decode(&jxl, &npy, OutputFormat::Npy) {
+                Ok(()) => {}
+                Err(e) if e.is_unavailable() => continue,
+                Err(e) => panic!("{kind:?} refused RGBA8 premul={premul}: {e}"),
+            }
+            let floats = parse_npy_f32(&std::fs::read(&npy).expect("read rgba8 npy"));
+            assert_eq!(floats.len(), (w * h * 4) as usize);
+            for (i, px) in floats.chunks_exact(4).enumerate() {
+                for c in 0..4 {
+                    let q = (px[c] * 255.0).round() as i32;
+                    assert_eq!(
+                        q, rgba8_planes[c][i],
+                        "{kind:?} RGBA8 mismatch at px {i} ch {c}"
+                    );
+                }
+            }
+        }
+    }
+
+    let rgba16_planes: Vec<Vec<i32>> = (0..4usize)
+        .map(|c| {
+            (0..(w * h))
+                .map(|i| ((i * 257 + c as u32 * 4099) % 65_536) as i32)
+                .collect()
+        })
+        .collect();
+    let rgba16_img = Image::new(w, h, 16, rgba16_planes.clone()).expect("rgba16");
+    let rgba16_cs = encode(
+        &rgba16_img,
+        &EncodeOptions {
+            group_size_shift: Some(0),
+            effort: Effort::new(4).expect("4"),
+            ..EncodeOptions::default()
+        },
+    )
+    .expect("encode rgba16");
+    let rgba16_jxl = dir.join("rgba16.jxl");
+    std::fs::write(&rgba16_jxl, &rgba16_cs).expect("write rgba16");
+    let ours16 = decode(&rgba16_cs, &Limits::default()).expect("ours rgba16");
+    assert_eq!(ours16.planes.len(), 4);
+    for c in 0..4 {
+        assert_eq!(ours16.planes[c].samples, rgba16_planes[c]);
+    }
+    let _ = ExtraChannelMeta {
+        bits_per_sample: 16,
+        alpha_associated: false,
+    };
+    for kind in [OracleKind::Djxl, OracleKind::JxlOxide] {
+        let Some(orc) = oracle::find(kind) else {
+            continue;
+        };
+        let npy = dir.join(format!("rgba16_{kind}.npy"));
+        match orc.decode(&rgba16_jxl, &npy, OutputFormat::Npy) {
+            Ok(()) => {}
+            Err(e) if e.is_unavailable() => continue,
+            Err(e) => panic!("{kind:?} refused RGBA16: {e}"),
+        }
+        let floats = parse_npy_f32(&std::fs::read(&npy).expect("read rgba16 npy"));
+        assert_eq!(floats.len(), (w * h * 4) as usize);
+        for (i, px) in floats.chunks_exact(4).enumerate() {
+            for c in 0..4 {
+                let q = (px[c] * 65535.0).round() as i32;
+                assert_eq!(
+                    q, rgba16_planes[c][i],
+                    "{kind:?} RGBA16 mismatch at px {i} ch {c}"
+                );
+            }
+        }
+    }
 }

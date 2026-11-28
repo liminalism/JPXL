@@ -415,6 +415,9 @@ pub struct SpatialPlan {
     pub lf: LfDecision,
     /// The restoration-filter decisions.
     pub restoration: RestorationDecision,
+    /// Optional custom I.2.4 dequantization matrices (`None` selects the
+    /// one-bit Table I.6 `all_default` table).
+    pub dequant_matrices: Option<std::sync::Arc<jpxl_core::dequant::DequantMatrices>>,
     /// One entry per LF group, in raster order.
     pub lf_groups: Box<[LfGroupPlan]>,
 }
@@ -887,15 +890,61 @@ impl SectionLayout {
     }
 }
 
+/// §D.3.6 `kAlpha` extra-channel parameters on a VarDCT frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraChannelDecision {
+    /// Precision of the stored Modular extra channel (`1..=16`).
+    pub bits_per_sample: u32,
+    /// Whether RGB colour is premultiplied by this alpha (`alpha_associated`).
+    pub alpha_associated: bool,
+}
+
+/// Optional Annex F/G/K/D.3.6 normative frame features attached to a VarDCT plan.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FrameExtensions {
+    /// Full-resolution image dimensions `(image_width, image_height)` when
+    /// `upsampling > 1`; `None` means `upsampling == 1` (`stored == output`).
+    pub upsampled_size: Option<(u32, u32)>,
+    /// §K.2 `frame_header.upsampling` (`1, 2, 4, 8`; `0` or `1` means `1`).
+    pub upsampling: u32,
+    /// §F.6 per-pass right-shifts (`len == num_passes - 1`; empty when `num_passes == 1`).
+    pub pass_shifts: Vec<u8>,
+    /// §D.3.6 extra-channel descriptors (`kAlpha`).
+    pub extra_channels: Vec<ExtraChannelDecision>,
+    /// Stored extra-channel integer planes (`geometry.width() * geometry.height()` each).
+    pub extra_planes: Vec<Vec<i32>>,
+    /// §K.3 `PatchReference` atlases emitted as preceding `kReferenceOnly` Modular frames.
+    pub patch_references: Vec<jpxl_core::patches::PatchReference>,
+    /// §K.3.1 `PatchEntry` placements on the upsampled frame.
+    pub patches: Vec<jpxl_core::patches::PatchEntry>,
+    /// §K.4 `SplinesBundle` rendered after patches.
+    pub splines: jpxl_core::splines::SplinesBundle,
+    /// §K.5 `NoiseParams` LUT synthesized after splines (`upsampling == 1` only).
+    pub noise: Option<jpxl_core::noise::NoiseParams>,
+}
+
+impl FrameExtensions {
+    /// Effective §K.2 upsampling factor (`1` when unset or `<= 1`).
+    #[must_use]
+    pub const fn effective_upsampling(&self) -> u32 {
+        if self.upsampling <= 1 {
+            1
+        } else {
+            self.upsampling
+        }
+    }
+
+    /// Declared `SizeHeader` `(width, height)` for a stored `(stored_w, stored_h)` grid.
+    #[must_use]
+    pub const fn image_dimensions(&self, stored_w: u32, stored_h: u32) -> (u32, u32) {
+        match self.upsampled_size {
+            Some(dims) => dims,
+            None => (stored_w, stored_h),
+        }
+    }
+}
+
 /// The last IR before bits: everything the writer needs, nothing it does not.
-///
-/// **Deviation from `Encoder-plan1.md` §2.5,** which lists
-/// `image_header`/`frame_header` syntax types here. Those types belong to the
-/// VarDCT header writer, which is milestone 2; until it exists an
-/// `EmissionPlan` carrying half-invented header structs would be validated
-/// against nothing. What it carries instead is the lowered plan itself — the
-/// three stages the writer reads — plus the section layout, and the header
-/// fields it needs are already in [`FrameDecision`]/[`SpatialPlan`].
 ///
 /// `spatial` and `quantized` are shared via [`Arc`] so entropy alternatives
 /// (natural vs custom order, default vs custom block context, multi-preset)
@@ -910,22 +959,19 @@ pub struct EmissionPlan {
     pub entropy: EntropyPlan,
     /// The TOC layout.
     pub sections: SectionLayout,
+    /// Optional Annex F/G/K/D.3.6 frame extensions (`None` on ordinary frames).
+    pub extensions: Option<std::sync::Arc<FrameExtensions>>,
 }
 
 /// The plan before entropy: the spatial decisions and the exact integers.
-///
-/// This is everything a decoder's *pixels* depend on. Histograms, coefficient
-/// orders, presets and the section layout change how many bytes those pixels
-/// cost, never what they are, so a quality probe that only needs
-/// reconstructed samples stops here and pays for none of them. The two parts
-/// are shared via [`Arc`] exactly as in [`EmissionPlan`], so attaching entropy
-/// later (`EmissionPlan::from_pixels`) copies nothing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PixelPlan {
     /// The spatial decisions.
     pub spatial: std::sync::Arc<SpatialPlan>,
     /// The exact integers.
     pub quantized: std::sync::Arc<QuantizedFrameIr>,
+    /// Optional Annex F/G/K/D.3.6 frame extensions (`None` on ordinary frames).
+    pub extensions: Option<std::sync::Arc<FrameExtensions>>,
 }
 
 impl PixelPlan {
@@ -935,6 +981,7 @@ impl PixelPlan {
         Self {
             spatial: std::sync::Arc::new(spatial),
             quantized: std::sync::Arc::new(quantized),
+            extensions: None,
         }
     }
 
@@ -944,7 +991,26 @@ impl PixelPlan {
         spatial: std::sync::Arc<SpatialPlan>,
         quantized: std::sync::Arc<QuantizedFrameIr>,
     ) -> Self {
-        Self { spatial, quantized }
+        Self {
+            spatial,
+            quantized,
+            extensions: None,
+        }
+    }
+
+    /// Attaches [`FrameExtensions`] to this pixel plan.
+    #[must_use]
+    pub fn with_extensions(mut self, ext: FrameExtensions) -> Self {
+        self.extensions = Some(std::sync::Arc::new(ext));
+        self
+    }
+
+    /// Exclusive access to [`FrameExtensions`] (initializing default if `None`).
+    pub fn extensions_mut(&mut self) -> &mut FrameExtensions {
+        let arc = self
+            .extensions
+            .get_or_insert_with(|| std::sync::Arc::new(FrameExtensions::default()));
+        std::sync::Arc::make_mut(arc)
     }
 }
 
@@ -963,6 +1029,7 @@ impl EmissionPlan {
             quantized: std::sync::Arc::new(quantized),
             entropy,
             sections,
+            extensions: None,
         }
     }
 
@@ -974,16 +1041,33 @@ impl EmissionPlan {
             quantized: std::sync::Arc::clone(&pixels.quantized),
             entropy,
             sections,
+            extensions: pixels.extensions.clone(),
         }
     }
 
     /// The pre-entropy part of this plan, sharing its payloads.
     #[must_use]
     pub fn pixels(&self) -> PixelPlan {
-        PixelPlan::from_shared(
-            std::sync::Arc::clone(&self.spatial),
-            std::sync::Arc::clone(&self.quantized),
-        )
+        PixelPlan {
+            spatial: std::sync::Arc::clone(&self.spatial),
+            quantized: std::sync::Arc::clone(&self.quantized),
+            extensions: self.extensions.clone(),
+        }
+    }
+
+    /// Attaches [`FrameExtensions`] to this emission plan.
+    #[must_use]
+    pub fn with_extensions(mut self, ext: FrameExtensions) -> Self {
+        self.extensions = Some(std::sync::Arc::new(ext));
+        self
+    }
+
+    /// Exclusive access to [`FrameExtensions`] (initializing default if `None`).
+    pub fn extensions_mut(&mut self) -> &mut FrameExtensions {
+        let arc = self
+            .extensions
+            .get_or_insert_with(|| std::sync::Arc::new(FrameExtensions::default()));
+        std::sync::Arc::make_mut(arc)
     }
 
     /// Exclusive access to the spatial stage (COW via [`Arc::make_mut`]).

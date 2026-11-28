@@ -14,9 +14,7 @@
 use crate::EncodeOptions;
 use crate::error::{EncodeError, Result};
 use crate::frame::{DEFAULT_GROUP_SIZE_SHIFT, MAX_GROUP_SIZE_SHIFT};
-use crate::modular::{
-    self, MaTree, PaletteForward, Plane, Predictor, Rect, squeeze, try_exact_palette,
-};
+use crate::modular::{self, MaTree, PaletteForward, Plane, Predictor, squeeze};
 
 /// Every choice the lossless modular path makes before emission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,47 +35,87 @@ pub struct LosslessPlan {
     pub tree: MaTree,
 }
 
-/// A [`LosslessPlan`] that has passed validation.
+/// A [`LosslessPlan`] that has passed validation, carrying the active H.6.3
+/// `rct_type` (`0..42`) when `plan.rct` is true.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedLosslessPlan(LosslessPlan);
+pub struct ValidatedLosslessPlan {
+    plan: LosslessPlan,
+    rct_type: Option<u32>,
+}
 
 impl ValidatedLosslessPlan {
     /// The plan.
     #[must_use]
     pub const fn plan(&self) -> &LosslessPlan {
-        &self.0
+        &self.plan
+    }
+
+    /// The H.6.3 `rct_type` (`1..42`) when `plan.rct` is true, or `None`.
+    #[must_use]
+    pub const fn rct_type(&self) -> Option<u32> {
+        self.rct_type
     }
 }
 
-/// Checks a lossless plan.
+/// Checks a lossless plan (defaulting `rct_type` to [`modular::RCT_TYPE_YCOCG`]).
 ///
 /// # Errors
 ///
 /// [`EncodeError::ValueOutOfRange`] if `group_size_shift` is above
 /// [`MAX_GROUP_SIZE_SHIFT`].
 pub fn validate(plan: LosslessPlan) -> Result<ValidatedLosslessPlan> {
+    validate_with_rct_type(plan, modular::RCT_TYPE_YCOCG)
+}
+
+/// Checks a lossless plan with an explicit H.6.3 `rct_type` (`0..42`).
+///
+/// # Errors
+///
+/// [`EncodeError::ValueOutOfRange`] if `group_size_shift > MAX_GROUP_SIZE_SHIFT`
+/// or `rct_type >= 42`.
+pub fn validate_with_rct_type(
+    mut plan: LosslessPlan,
+    rct_type: u32,
+) -> Result<ValidatedLosslessPlan> {
     if plan.group_size_shift > MAX_GROUP_SIZE_SHIFT {
         return Err(EncodeError::ValueOutOfRange {
             what: "group_size_shift",
             value: i64::from(plan.group_size_shift),
         });
     }
-    Ok(ValidatedLosslessPlan(plan))
+    if rct_type >= modular::NUM_RCT_TYPES {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "rct_type",
+            value: i64::from(rct_type),
+        });
+    }
+    if plan.rct && rct_type == 0 {
+        plan.rct = false;
+    }
+    if plan.palette.is_some() && (plan.rct || plan.squeeze) {
+        return Err(EncodeError::unsupported(
+            "combining exact palette with RCT or Squeeze in the same LosslessPlan",
+            "H.6",
+        ));
+    }
+    if let Some(ref pal) = plan.palette {
+        let expected_meta = u64::from(pal.params.nb_colours) * u64::from(pal.params.num_c);
+        let expected_idx = u64::from(pal.width) * u64::from(pal.height);
+        if pal.meta.len() as u64 != expected_meta || pal.index.len() as u64 != expected_idx {
+            return Err(EncodeError::SampleCountMismatch {
+                expected: expected_idx,
+                found: pal.index.len() as u64,
+            });
+        }
+    }
+    let resolved_rct = plan.rct.then_some(rct_type);
+    Ok(ValidatedLosslessPlan {
+        plan,
+        rct_type: resolved_rct,
+    })
 }
 
-/// Table H.3 predictors this track will consider (slice 19; Phase 4A added
-/// Weighted).
-///
-/// Weighted (6) is tried in the single-leaf sweep and per-leaf refinement
-/// (both loop over this list already) but deliberately NOT reachable from
-/// inside the greedy split search: `split_leaf` always carries the parent
-/// leaf's already-chosen predictor forward unchanged ("same predictor both
-/// sides first" below), so a Weighted-winning leaf from the sweep propagates
-/// into splits for free without the split loop needing its own Weighted
-/// branch. Every Weighted-containing candidate is priced by a full
-/// sequential scan (`modular::collect_plane_residuals_weighted`), not
-/// Phase 4B's sampled scorer -- see `estimate_residual_bits_sampled`'s
-/// Weighted fallback.
+/// All 14 Table H.3 predictors considered by the full search (level 7+).
 const PREDICTOR_CANDIDATES: &[Predictor] = &[
     Predictor::Zero,
     Predictor::West,
@@ -86,33 +124,29 @@ const PREDICTOR_CANDIDATES: &[Predictor] = &[
     Predictor::Select,
     Predictor::Gradient,
     Predictor::Weighted,
+    Predictor::NorthEast,
+    Predictor::NorthWest,
+    Predictor::WestWest,
+    Predictor::AverageWestNorthWest,
+    Predictor::AverageNorthNorthWest,
+    Predictor::AverageNorthNorthEast,
+    Predictor::AverageAll,
 ];
 
-/// Property indices tried for splits (Table H.4 static rows).
-///
-/// Deliberately excludes 15 (`max_error`, H.5's output): the encoder does
-/// not run the Weighted state machine for trees that never select predictor
-/// 6, so property 15 would read as a constant 0 for them, and computing it
-/// unconditionally would mean paying Weighted's full-sequential-scan cost on
-/// every split trial regardless of whether any leaf uses Weighted. Splitting
-/// on `max_error` is a possible later increment, not required for Weighted
-/// itself: predictor selection and property splitting are independent axes
-/// (H.4.1), and the decoder's behaviour is unaffected by which trees the
-/// encoder's search considers -- see jpegxl-rs.work.arch-phase4a-weighted-
-/// predictor-scoped.
-const SPLIT_PROPERTIES: &[u32] = &[4, 5, 6, 7, 9, 10, 11];
+/// Static Table H.4 property indices tried for splits (`0` channel index plus
+/// `4..=15` neighbourhood magnitudes, signed gradients, and H.5 `max_error`).
+const SPLIT_PROPERTIES: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// Thresholds tried for `property > value` decisions.
-const SPLIT_THRESHOLDS: &[i32] = &[0, 1, 2, 4, 8, 16, 32, 64];
+/// Signed and magnitude thresholds tried for `property > value` decisions.
+const SPLIT_THRESHOLDS: &[i32] = &[-64, -16, -4, -1, 0, 1, 2, 4, 8, 16, 32, 64, 128, 256];
 
-/// Cap on MA tree depth (root = 0) for small frames.
-const MAX_TREE_DEPTH: u32 = 4;
-/// Cap on residual contexts / leaves for small frames.
-const MAX_TREE_LEAVES: usize = 8;
-/// Above this sample count, tree search is capped to one split (two leaves).
-/// Full multi-split search is O(candidates × sections × residual cost) and
-/// dominates multi-group planning time.
-const DEEP_SEARCH_SAMPLE_CAP: u64 = 64 * 64;
+/// Cap on MA tree depth (root = 0) at level 7.
+const MAX_TREE_DEPTH: u32 = 6;
+/// Cap on residual contexts / leaves at level 7.
+const MAX_TREE_LEAVES: usize = 24;
+/// Unbounded sample cap: the binned single-pass learner scales in milliseconds
+/// at any resolution, retiring the historical `64 * 64` 2-leaf collapse.
+const DEEP_SEARCH_SAMPLE_CAP: u64 = u64::MAX;
 
 /// The lossless-modular encoder's **effort** budget: how hard the planner
 /// searches for a small file, from `1` (fastest, largest) to `9` (slowest,
@@ -226,14 +260,17 @@ struct ModularSearchBudget {
     cheap_sample_budget: u64,
     /// Whether to exact-price a single-leaf [`Predictor::Weighted`] tree
     /// against the searched finalist (see [`weighted_challenger`]).
-    ///
-    /// For the levels whose sweep is stateless (2-6). Their cheap tier cannot
-    /// rank Weighted fairly: its estimate must be a full sequential scan
-    /// while the stateless candidates are row-sampled, and on a smooth 16-bit
-    /// ramp that mismatch picked a Weighted root 43% larger than Gradient.
-    /// Exact-pricing the one challenger instead can only keep a plan whose
-    /// exact price is lower.
     weighted_challenger: bool,
+    /// Multi-RCT candidate list (`H.6.3`) screened on 3-channel RGB inputs.
+    rct_candidates: &'static [u32],
+    /// Whether to detect exact integer GCD lattice multipliers (`H.4.2`).
+    try_gcd_multiplier: bool,
+    /// Maximum unique-colour count for the exact-palette candidate (`H.6.4`).
+    max_palette_colours: u32,
+    /// Whether to sort exact-palette entries by luminance/component proximity.
+    sort_palette: bool,
+    /// Whether to coordinate-tune Table H.5 `WpHeader` parameters when Weighted wins.
+    tune_wp: bool,
 }
 
 /// The row stride the cheap tier actually uses: [`ModularSearchBudget::cheap_row_stride`]
@@ -292,39 +329,40 @@ const PREDS_STATELESS: &[Predictor] = &[
     Predictor::Gradient,
 ];
 
-const PROPS_E2: &[u32] = &[6, 7];
-const PROPS_E3: &[u32] = &[4, 6, 7];
-const PROPS_E4: &[u32] = &[4, 5, 6, 7];
-const PROPS_E5: &[u32] = &[4, 5, 6, 7, 9];
+const PROPS_E2: &[u32] = &[0, 6, 7];
+const PROPS_E3: &[u32] = &[0, 4, 5, 6, 7];
+const PROPS_E4: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 11];
+const PROPS_E5: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 const THRESH_E2: &[i32] = &[0, 4];
-const THRESH_E3: &[i32] = &[0, 2, 8];
-const THRESH_E4: &[i32] = &[0, 1, 4, 16];
-const THRESH_E5: &[i32] = &[0, 1, 2, 8, 32];
-/// Finer threshold grid for efforts 8-9. The *property* axis is already maxed
-/// at level 7 — the encoder computes only properties {4,5,6,7,9,10,11}
-/// (`modular::property_value`; every other index reads as a constant 0), so a
-/// higher rung earns density from finer thresholds, deeper trees, a larger
-/// deep-search cap, and a finer sampling stride, not from new properties.
-const THRESH_FINE: &[i32] = &[0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+const THRESH_E3: &[i32] = &[-4, 0, 2, 8];
+const THRESH_E4: &[i32] = &[-16, -2, 0, 1, 4, 16, 64];
+const THRESH_E5: &[i32] = &[-32, -8, -1, 0, 1, 2, 8, 32, 128];
+const THRESH_FINE: &[i32] = &[
+    -128, -64, -32, -16, -8, -4, -2, -1, 0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 256,
+];
+
+const RCTS_SINGLE_YCOCG: &[u32] = &[modular::RCT_TYPE_YCOCG];
+const RCTS_MULTI: &[u32] = &[
+    modular::RCT_TYPE_YCOCG,
+    modular::RCT_TYPE_SUBTRACT_GREEN,
+    0,
+    9,
+    20,
+];
+const RCTS_FINE: &[u32] = &[
+    modular::RCT_TYPE_YCOCG,
+    modular::RCT_TYPE_SUBTRACT_GREEN,
+    0,
+    9,
+    20,
+    13,
+    27,
+];
 
 impl ModularSearchBudget {
     /// Expands an [`Effort`] level into concrete search levers.
-    ///
-    /// Level 7's *levers* are the pre-ramp search, field for field, and
-    /// `effort_7_budget_is_the_pre_ramp_search` pins them. Its *output* is
-    /// deliberately no longer byte-identical to the pre-ramp encoder: the
-    /// cheap tier used to compare a `1/row_stride` residual estimate against
-    /// an unscaled whole-frame tree cost, which over-priced every extra
-    /// context by the sampling ratio and hid the winning split at any stride
-    /// above 1. `modular::estimate_residual_bits_sampled` now extrapolates to
-    /// whole-frame bits, so level 7 finds the tree only level 9 could reach
-    /// before (measured -3.5% at 0.8 MP, -4.2% at 4 MP, unchanged at 12 MP).
-    /// Levels 1-6 trade density for speed; 8-9 currently find nothing level 7
-    /// does not.
     fn for_effort(effort: Effort) -> Self {
-        // The default/level-7 search, reused for level 7 and as a defensive
-        // fallback. Every other arm is a deliberate deviation from it.
         let default = Self {
             predictors: PREDICTOR_CANDIDATES,
             split_properties: SPLIT_PROPERTIES,
@@ -336,14 +374,13 @@ impl ModularSearchBudget {
             try_palette: true,
             try_squeeze: true,
             cheap_row_stride: SAMPLED_GATHER_ROW_STRIDE,
-            // Unbounded for now at every level: the sample-budget plumbing
-            // lands as a provable no-op, and the finite per-level budgets are
-            // set only once the depth measurement says depth is worth paying
-            // for. Level 7 must stay `MAX` permanently — it is the
-            // byte-identical density anchor.
             cheap_sample_budget: u64::MAX,
-            // Level 7 sweeps Weighted itself.
             weighted_challenger: false,
+            rct_candidates: RCTS_MULTI,
+            try_gcd_multiplier: true,
+            max_palette_colours: 4096,
+            sort_palette: true,
+            tune_wp: false,
         };
         match effort.level() {
             1 => Self {
@@ -356,6 +393,10 @@ impl ModularSearchBudget {
                 try_palette: false,
                 try_squeeze: false,
                 cheap_row_stride: 8,
+                rct_candidates: RCTS_SINGLE_YCOCG,
+                try_gcd_multiplier: false,
+                max_palette_colours: modular::MAX_PALETTE_COLOURS,
+                sort_palette: false,
                 ..default
             },
             2 => Self {
@@ -369,6 +410,10 @@ impl ModularSearchBudget {
                 try_palette: true,
                 try_squeeze: false,
                 cheap_row_stride: 8,
+                rct_candidates: RCTS_SINGLE_YCOCG,
+                try_gcd_multiplier: false,
+                max_palette_colours: modular::MAX_PALETTE_COLOURS,
+                sort_palette: false,
                 ..default
             },
             3 => Self {
@@ -396,27 +441,36 @@ impl ModularSearchBudget {
                 predictors: PREDS_STATELESS,
                 split_properties: PROPS_E5,
                 split_thresholds: THRESH_E5,
+                max_tree_depth: 4,
+                max_tree_leaves: 12,
                 ..default
             },
             6 => Self {
                 weighted_challenger: true,
                 predictors: PREDS_STATELESS,
+                split_properties: PROPS_E5,
+                max_tree_depth: 5,
+                max_tree_leaves: 16,
                 ..default
             },
             8 => Self {
                 split_thresholds: THRESH_FINE,
-                max_tree_depth: 5,
-                max_tree_leaves: 10,
-                deep_search_sample_cap: 1 << 16,
+                max_tree_depth: 7,
+                max_tree_leaves: 36,
+                deep_search_sample_cap: u64::MAX,
                 cheap_row_stride: 2,
+                rct_candidates: RCTS_FINE,
+                tune_wp: true,
                 ..default
             },
             9 => Self {
                 split_thresholds: THRESH_FINE,
-                max_tree_depth: 6,
-                max_tree_leaves: 12,
-                deep_search_sample_cap: 1 << 18,
+                max_tree_depth: 8,
+                max_tree_leaves: 48,
+                deep_search_sample_cap: u64::MAX,
                 cheap_row_stride: 1,
+                rct_candidates: RCTS_FINE,
+                tune_wp: true,
                 ..default
             },
             // 7 (and any out-of-range level a caller forced past `Effort::new`).
@@ -464,25 +518,13 @@ impl ModularSearchBudget {
             && !self.try_palette
             && !self.try_squeeze
             && !self.weighted_challenger
+            && self.rct_candidates.len() <= 1
+            && !self.try_gcd_multiplier
+            && !self.tune_wp
     }
 }
 
 /// Chooses a plan for already-transformed `planes`.
-///
-/// Policy (slice 19d + Opt-M tiered scoring):
-/// 1. Score each predictor as a single-leaf tree with a **cheap** residual
-///    estimate (collect + Shannon hybrid cost, no ANS emit).
-/// 2. Greedy recursive splitting with the same cheap ranker.
-/// 3. Per-leaf predictor refinement (cheap).
-/// 4. **Exact** residual ANS price of the MA winner, then exact palette and
-///    squeeze trials against that baseline.
-///
-/// Frames larger than [`DEEP_SEARCH_SAMPLE_CAP`] samples use at most one
-/// binary split (depth 1, two leaves) so multi-group planning stays usable.
-///
-/// # Errors
-///
-/// Any error from residual collection, ANS table build, or [`validate`].
 pub fn plan_for(
     width: u32,
     height: u32,
@@ -493,15 +535,139 @@ pub fn plan_for(
     reset_multiplicity();
     let budget = ModularSearchBudget::for_effort(options.effort)
         .with_overrides(&options.modular_search_overrides);
-    let group_size_shift = options.group_size_shift.unwrap_or(DEFAULT_GROUP_SIZE_SHIFT);
+    let group_size_shift = options.group_size_shift.unwrap_or_else(|| {
+        if options.effort.level() >= 2
+            && width <= 1024
+            && height <= 1024
+            && (width > 512 || height > 512)
+        {
+            MAX_GROUP_SIZE_SHIFT
+        } else {
+            DEFAULT_GROUP_SIZE_SHIFT
+        }
+    });
 
-    // Nothing in the search can move the answer at this budget, so skip
-    // straight to it: the RCT scoring copy, the Arc wrap of every plane, and
-    // the cheap residual scan are all pure overhead on the way to a plan the
-    // budget has already determined. This is the *whole* cost of planning at
-    // the leanest effort — at 12 MP two full 144 MB plane copies plus a
-    // strided residual scan of the frame — and none of it changes a byte of
-    // output.
+    // Near-lossless Modular (`options.modular_max_error > 0`): quantizes
+    // residuals in closed-loop DPCM with mathematical `L_inf <= max_error`
+    // bound per channel! For `E == 1`, direct planes (`rct = false`) with
+    // `multiplier = 3` guarantee `|Δc| <= 1`; for `E >= 2` on RGB/RGBA,
+    // `SubtractGreen` (`rct_type = 10`) with luma `m_g = 2*(E/2)+1` and chroma
+    // `m_c = 2*(E - E/2)+1` decorrelates colour while strictly guaranteeing
+    // `|ΔG| <= E/2` and `|ΔR|, |ΔB| <= (E - E/2) + E/2 = E`!
+    if options.modular_max_error > 0 {
+        let e = options.modular_max_error.min(8192);
+        let pred = if options.effort.level() >= 3 {
+            Predictor::Weighted
+        } else {
+            Predictor::Gradient
+        };
+        let split_prop = if pred == Predictor::Weighted { 15 } else { 5 };
+        let split_thr = if pred == Predictor::Weighted { 16 } else { 8 };
+        let make_band = |mul: u32| -> Box<modular::MaNode> {
+            let thr_scaled = split_thr / i32::try_from(mul.max(1)).unwrap_or(1).max(1);
+            Box::new(modular::MaNode::Decision {
+                property: split_prop,
+                value: thr_scaled,
+                left: Box::new(modular::MaNode::Leaf {
+                    predictor: pred,
+                    offset: 0,
+                    multiplier: mul,
+                    ctx_id: 0,
+                }),
+                right: Box::new(modular::MaNode::Leaf {
+                    predictor: pred,
+                    offset: 0,
+                    multiplier: mul,
+                    ctx_id: 0,
+                }),
+            })
+        };
+
+        let m_direct = 2 * e + 1;
+        let direct_tree = MaTree::from_root(if planes.len() >= 2 {
+            modular::MaNode::Decision {
+                property: 0,
+                value: 0,
+                left: make_band(m_direct),
+                right: make_band(m_direct),
+            }
+        } else {
+            *make_band(m_direct)
+        });
+
+        let (nl_rct, tree) = if rct && planes.len() >= 3 && options.effort.level() >= 2 {
+            let eg = e / 2;
+            let ec = e - eg;
+            let mg = 2 * eg + 1;
+            let mc = 2 * ec + 1;
+            let sg_root = if planes.len() == 4 {
+                modular::MaNode::Decision {
+                    property: 0,
+                    value: 2,
+                    left: make_band(m_direct),
+                    right: Box::new(modular::MaNode::Decision {
+                        property: 0,
+                        value: 0,
+                        left: make_band(mc),
+                        right: make_band(mg),
+                    }),
+                }
+            } else {
+                modular::MaNode::Decision {
+                    property: 0,
+                    value: 0,
+                    left: make_band(mc),
+                    right: make_band(mg),
+                }
+            };
+            let sg_tree = MaTree::from_root(sg_root);
+
+            let direct_src = modular::ModularSource::direct_with_rct(
+                width,
+                height,
+                planes,
+                None,
+                direct_tree.clone(),
+                false,
+            )
+            .with_allow_lossy(true);
+            let mut sg_planes = planes.to_vec();
+            modular::apply_rct_type(&mut sg_planes, modular::RCT_TYPE_SUBTRACT_GREEN)?;
+            let sg_src = modular::ModularSource::direct_with_rct(
+                width,
+                height,
+                &sg_planes,
+                Some(modular::RCT_TYPE_SUBTRACT_GREEN),
+                sg_tree.clone(),
+                false,
+            )
+            .with_allow_lossy(true);
+
+            let workers = options.resources.workers_for(planes.len());
+            let direct_bits =
+                modular::estimate_residual_bits_full_with(&direct_src, workers).unwrap_or(u64::MAX);
+            let sg_bits =
+                modular::estimate_residual_bits_full_with(&sg_src, workers).unwrap_or(u64::MAX);
+            if sg_bits < direct_bits {
+                (Some(modular::RCT_TYPE_SUBTRACT_GREEN), sg_tree)
+            } else {
+                (None, direct_tree)
+            }
+        } else {
+            (None, direct_tree)
+        };
+        return validate_with_rct_type(
+            LosslessPlan {
+                group_size_shift,
+                rct: nl_rct.is_some(),
+                palette: None,
+                squeeze: false,
+                tree,
+            },
+            nl_rct.unwrap_or(modular::RCT_TYPE_YCOCG),
+        );
+    }
+
     if budget.search_is_a_foregone_conclusion() {
         let predictor = budget
             .predictors
@@ -540,23 +706,9 @@ enum FullSearchProbe {
     ForegoneBudget,
 }
 
-/// The full tiered search: predictor sweep, greedy splits, leaf refinement,
-/// then the exact-priced palette and squeeze trials.
-///
-/// Split out from [`plan_for`] so that the short-circuit above can be *proved*
-/// equivalent on the budgets it claims rather than merely argued: the test
-/// `degenerate_budget_plans_what_the_full_search_would_have` calls both and
-/// compares the resulting plans.
-///
-/// # Errors
-///
-/// Any error from residual collection, ANS table build, or [`validate`].
-#[cfg_attr(
-    test,
-    allow(
-        clippy::too_many_arguments,
-        reason = "the test-only probe is the eighth; release builds take seven"
-    )
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal stage-boundary search entry point"
 )]
 fn plan_by_full_search(
     width: u32,
@@ -585,19 +737,57 @@ fn plan_by_full_search(
         budget.max_tree_depth
     };
 
-    let mut best: Option<(u64, MaTree)> = None;
-
-    // When RCT is desired, score MA trees on RCT-transformed samples.
-    let rct_planes_storage: Option<Vec<Plane>> = if rct && planes.len() == 3 {
-        let mut p = planes.to_vec();
-        modular::apply_rct(&mut p)?;
-        Some(p)
+    // Multi-RCT screening (H.6.3): screen the budget's candidate RCTs on a
+    // strided `Gradient` pass (crediting any preserved integer lattice GCD step,
+    // since YCoCg's `>> 1` destroys odd steps like `257` whereas SubtractGreen
+    // preserves them!).
+    let mut chosen_rct_type: Option<u32> = rct.then_some(modular::RCT_TYPE_YCOCG);
+    let rct_planes_storage: Option<Vec<Plane>> = if rct && planes.len() >= 3 {
+        if budget.rct_candidates.len() > 1 {
+            let screen_stride = effective_cheap_stride(65_536, 4, width, height, planes.len());
+            let sampled_count = modular::sampled_rows(height, screen_stride).len() as f64
+                * f64::from(width)
+                * planes.len() as f64;
+            let mut best_rct: Option<(f64, u32, Option<Vec<Plane>>)> = None;
+            for &rt in budget.rct_candidates {
+                let transformed = if rt == 0 {
+                    None
+                } else {
+                    let mut copy = planes.to_vec();
+                    modular::apply_rct_type(&mut copy, rt)?;
+                    Some(copy)
+                };
+                let view: &[Plane] = transformed.as_deref().unwrap_or(planes);
+                let mut cost = quick_gradient_entropy(width, height, view, screen_stride);
+                if budget.try_gcd_multiplier
+                    && let Some(step) = exact_planes_gcd(view)
+                    && step > 1
+                {
+                    cost = (cost - sampled_count * f64::from(step).log2()).max(0.0);
+                }
+                bump_cheap();
+                if best_rct.as_ref().is_none_or(|(b, _, _)| cost < *b) {
+                    best_rct = Some((cost, rt, transformed));
+                }
+            }
+            if let Some((_, rt, storage)) = best_rct {
+                chosen_rct_type = (rt != 0).then_some(rt);
+                storage
+            } else {
+                let mut p = planes.to_vec();
+                modular::apply_rct(&mut p)?;
+                Some(p)
+            }
+        } else {
+            let mut p = planes.to_vec();
+            modular::apply_rct(&mut p)?;
+            Some(p)
+        }
     } else {
         None
     };
     let score_planes: &[Plane] = rct_planes_storage.as_deref().unwrap_or(planes);
 
-    // Phase-1: wrap score planes once; every trial Arc-clones only.
     let shared_score: Vec<modular::SharedPlane> = score_planes
         .iter()
         .map(|p| {
@@ -607,10 +797,6 @@ fn plan_by_full_search(
         })
         .collect();
 
-    // The one place the sample budget becomes a concrete stride: dimensions
-    // and plane count are both known here for the first time, and every cheap
-    // price below reads this single value. Per `docs/Encoder-plan1.md` §12 the
-    // budget is expanded at a stage boundary, never re-derived in a kernel.
     let cheap_row_stride = effective_cheap_stride(
         budget.cheap_sample_budget,
         budget.cheap_row_stride,
@@ -619,139 +805,129 @@ fn plan_by_full_search(
         shared_score.len(),
     );
 
-    for &predictor in budget.predictors {
-        let tree = MaTree::single_leaf(predictor);
-        let cost = total_cost_shared(
-            width,
-            height,
-            &shared_score,
-            &tree,
-            group_size_shift,
-            PriceTier::Cheap {
-                row_stride: cheap_row_stride,
-                workers,
-            },
-        )?;
-        if best.as_ref().is_none_or(|(c, _)| cost < *c) {
-            best = Some((cost, tree));
-        }
+    let mut best_tree = learn_ma_tree_fast(
+        width,
+        height,
+        score_planes,
+        &budget,
+        max_depth,
+        max_leaves,
+        cheap_row_stride,
+        workers,
+    )?;
+
+    // Effort 8-9 custom `WpHeader` search (Table H.5) when Weighted is active.
+    if budget.tune_wp && best_tree.uses_weighted_state() {
+        best_tree = tune_wp_header(width, height, &shared_score, best_tree, workers)?;
     }
 
-    let (mut best_cost, mut best_tree) =
-        best.unwrap_or_else(|| (u64::MAX, MaTree::single_leaf(Predictor::Gradient)));
-
-    // Greedy splits: repeatedly try to split every current leaf (cheap rank).
-    loop {
-        if best_tree.num_contexts() >= max_leaves || best_tree.depth() >= max_depth {
-            break;
-        }
-        let mut improved = false;
-        let leaf_count = best_tree.num_contexts();
-        let leaf_preds = best_tree.leaf_predictors();
-        let mut round_best: Option<(u64, MaTree)> = None;
-
-        for ctx in 0..leaf_count {
-            let parent_pred = leaf_preds.get(ctx).copied().unwrap_or(Predictor::Gradient);
-            for &property in budget.split_properties {
-                for &value in budget.split_thresholds {
-                    // Same predictor both sides first (cheap topology search).
-                    let Ok(candidate) =
-                        best_tree.split_leaf(ctx, property, value, parent_pred, parent_pred)
-                    else {
-                        continue;
-                    };
-                    if candidate.depth() > max_depth || candidate.num_contexts() > max_leaves {
-                        continue;
-                    }
-                    let cost = total_cost_shared(
-                        width,
-                        height,
-                        &shared_score,
-                        &candidate,
-                        group_size_shift,
-                        PriceTier::Cheap {
-                            row_stride: cheap_row_stride,
-                            workers,
-                        },
-                    )?;
-                    if cost < best_cost && round_best.as_ref().is_none_or(|(c, _)| cost < *c) {
-                        round_best = Some((cost, candidate));
-                    }
-                }
-            }
-        }
-
-        if let Some((cost, tree)) = round_best {
-            best_cost = cost;
-            best_tree = tree;
-            improved = true;
-        }
-        if !improved {
-            break;
-        }
-    }
-
-    // Per-leaf predictor refinement on the settled topology (cheap).
-    if budget.refine_leaves {
-        let leaf_count = best_tree.num_contexts();
-        for ctx in 0..leaf_count {
-            let current = best_tree
-                .leaf_predictors()
-                .get(ctx)
-                .copied()
-                .unwrap_or(Predictor::Gradient);
-            for &predictor in budget.predictors {
-                if predictor == current {
-                    continue;
-                }
-                let Ok(candidate) = best_tree.with_leaf_predictor(ctx, predictor) else {
-                    continue;
-                };
-                let cost = total_cost_shared(
-                    width,
-                    height,
-                    &shared_score,
-                    &candidate,
-                    group_size_shift,
-                    PriceTier::Cheap {
-                        row_stride: cheap_row_stride,
-                        workers,
-                    },
-                )?;
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_tree = candidate;
-                }
-            }
-        }
-    }
-
-    // Stage C: exact residual price of the MA finalist, the baseline the
-    // palette/squeeze trials compare against. Skipped when neither trial will
-    // run (effort 1 drops both; effort 2 keeps only palette), because the
-    // exact re-price is then pure overhead — the emitted tree is `best_tree`
-    // regardless of this number.
-    //
-    // Phase 4D: Exact finalists use allow_lz77=true so ranking sees the same
-    // residual LZ77 gate as final emission (`encode_codestream_with_plan`).
-    // Cheap-tier trials stay LZ77-free via `total_cost_shared` (Shannon residual
-    // estimate only).
-    if budget.try_palette || budget.try_squeeze || budget.weighted_challenger {
-        let ma_source = modular::ModularSource::direct_shared(
+    // Effort 7-9 ramp/smoothness guard: if the cheap search swept Weighted
+    // directly and selected Weighted (or property 15), verify on the full
+    // unsampled planes that it actually beats a stateless `Gradient` root!
+    if budget.predictors.contains(&Predictor::Weighted) && best_tree.uses_weighted_state() {
+        let cur_src = modular::ModularSource::direct_shared(
             width,
             height,
             &shared_score,
             false,
             best_tree.clone(),
+            false,
+        );
+        let grad_tree = MaTree::single_leaf(Predictor::Gradient);
+        let grad_src = modular::ModularSource::direct_shared(
+            width,
+            height,
+            &shared_score,
+            false,
+            grad_tree.clone(),
+            false,
+        );
+        bump_cheap();
+        bump_cheap();
+        let cur_est = modular::estimate_residual_bits_full_with(&cur_src, workers)?
+            .saturating_add(modular::ma_tree_bit_cost(&best_tree)?);
+        let grad_est = modular::estimate_residual_bits_full_with(&grad_src, workers)?
+            .saturating_add(modular::ma_tree_bit_cost(&grad_tree)?);
+        if grad_est < cur_est {
+            best_tree = grad_tree;
+        }
+    }
+
+    // Exact GCD step multiplier detection (H.3 / H.4.2): on upscaled or
+    // bit-shifted sources where every post-transform sample is an exact multiple
+    // of `g > 1` (e.g. `257` for 8->16 bit), trial dividing residuals by `g`!
+    if budget.try_gcd_multiplier
+        && let Some(gcd_step) = exact_planes_gcd(score_planes)
+        && gcd_step > 1
+        && let Ok(scaled_tree) = best_tree.with_lattice_multipliers(0, gcd_step)
+    {
+        let cur_src = modular::ModularSource::direct_shared(
+            width,
+            height,
+            &shared_score,
+            false,
+            best_tree.clone(),
+            false,
+        );
+        let sc_src = modular::ModularSource::direct_shared(
+            width,
+            height,
+            &shared_score,
+            false,
+            scaled_tree.clone(),
+            false,
+        );
+        bump_cheap();
+        let cur_est =
+            modular::estimate_residual_bits_sampled_with(&cur_src, cheap_row_stride, workers)?
+                .saturating_add(modular::ma_tree_bit_cost(&best_tree)?);
+        let sc_est =
+            modular::estimate_residual_bits_sampled_with(&sc_src, cheap_row_stride, workers)?
+                .saturating_add(modular::ma_tree_bit_cost(&scaled_tree)?);
+        if sc_est < cur_est {
+            best_tree = scaled_tree;
+        }
+    }
+
+    let mut best_cost = u64::MAX;
+    if budget.try_palette || budget.try_squeeze || budget.weighted_challenger {
+        let ma_source = modular::ModularSource::direct_shared_with_rct(
+            width,
+            height,
+            &shared_score,
+            chosen_rct_type,
+            best_tree.clone(),
             true,
         );
         best_cost = total_cost_source(&ma_source, group_size_shift, PriceTier::Exact { workers })?;
+        let high_depth = score_planes
+            .iter()
+            .flat_map(|p| p.iter().step_by(32))
+            .any(|&v| i64::from(v).abs() > 512);
+        if high_depth && budget.refine_leaves && best_tree.num_contexts() > 1 {
+            let grad_tree = MaTree::single_leaf(Predictor::Gradient);
+            let grad_src = modular::ModularSource::direct_shared_with_rct(
+                width,
+                height,
+                &shared_score,
+                chosen_rct_type,
+                grad_tree.clone(),
+                true,
+            );
+            let grad_cost =
+                total_cost_source(&grad_src, group_size_shift, PriceTier::Exact { workers })?;
+            if grad_cost < best_cost {
+                best_cost = grad_cost;
+                best_tree = grad_tree;
+            }
+        }
     }
     if budget.weighted_challenger
         && let Some((cost, tree)) = weighted_challenger(
             width,
             height,
             &shared_score,
+            chosen_rct_type,
             &best_tree,
             best_cost,
             group_size_shift,
@@ -762,87 +938,946 @@ fn plan_by_full_search(
         best_tree = tree;
     }
 
-    // Nested palette trial on *source* samples (not RCT). Exact-price gate.
+    // Exact-colour palette trial on *source* samples (sorted tuples + universal
+    // meta/index MA tree separating `meta` from `index`).
     let mut palette: Option<PaletteForward> = None;
-    let mut use_rct = rct;
     let mut use_squeeze = false;
     let num_c = planes.len();
-    if budget.try_palette
-        && (num_c == 1 || num_c == 3)
-        && let Some(fwd) = try_exact_palette(width, height, planes, 0, num_c)?
-    {
-        let tree = MaTree::single_leaf(Predictor::Zero);
-        let cost = total_cost_source(
-            &modular::ModularSource::from_palette(fwd.clone(), tree.clone(), true),
-            group_size_shift,
-            PriceTier::Exact { workers },
-        )?;
-        if cost < best_cost {
-            best_cost = cost;
-            best_tree = tree;
-            palette = Some(fwd);
-            use_rct = false;
+    let max_pal_colours = if budget.sort_palette {
+        u32::try_from((samples / 2).clamp(2, u64::from(budget.max_palette_colours)))
+            .unwrap_or(budget.max_palette_colours)
+    } else {
+        budget.max_palette_colours
+    };
+    if budget.try_palette && (num_c == 1 || num_c == 3 || num_c == 4) {
+        let exact_cand = modular::try_exact_palette_up_to(
+            width,
+            height,
+            planes,
+            0,
+            num_c,
+            max_pal_colours,
+            budget.sort_palette,
+        )?
+        .map(|fwd| {
+            let tree = build_palette_ma_tree(&fwd);
+            (fwd, tree)
+        });
+
+        // §H.6.4 `DeltaPalette` (`nb_deltas = 0`, `d_pred = Gradient`, negative
+        // `kDeltaPalette` indices `-1..=-143` + static fallback colours) trial at
+        // effort >= 5 (`budget.sort_palette`) on 3+ channel images where the
+        // 142-entry 3-channel `kDeltaPalette` table is active.
+        let delta_cand = if budget.sort_palette && num_c >= 3 {
+            let inferred_bps = if planes
+                .iter()
+                .flat_map(|p| p.iter().step_by(16))
+                .any(|&v| v > 255)
+            {
+                16
+            } else {
+                8
+            };
+            modular::try_delta_palette(
+                width,
+                height,
+                planes,
+                0,
+                num_c,
+                inferred_bps,
+                max_pal_colours.min(1024),
+            )?
+            .map(|dfwd| {
+                let dtree = build_palette_ma_tree(&dfwd);
+                (dfwd, dtree)
+            })
+        } else {
+            None
+        };
+
+        // Screen exact vs delta palette cheaply when both fit so at most ONE
+        // palette finalist pays for Stage-C `PriceTier::Exact` pricing!
+        let winning_pal = match (exact_cand, delta_cand) {
+            (Some((ef, et)), Some((df, dt))) => {
+                let esrc = modular::ModularSource::from_palette(ef.clone(), et.clone(), false);
+                let dsrc = modular::ModularSource::from_palette(df.clone(), dt.clone(), false);
+                bump_cheap();
+                bump_cheap();
+                let e_est =
+                    modular::estimate_residual_bits_sampled_with(&esrc, cheap_row_stride, workers)?;
+                let d_est =
+                    modular::estimate_residual_bits_sampled_with(&dsrc, cheap_row_stride, workers)?;
+                if d_est < e_est {
+                    Some((df, dt))
+                } else {
+                    Some((ef, et))
+                }
+            }
+            (Some(e), None) => Some(e),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
+
+        if let Some((fwd, tree)) = winning_pal {
+            let cost = total_cost_source(
+                &modular::ModularSource::from_palette(fwd.clone(), tree.clone(), true),
+                group_size_shift,
+                PriceTier::Exact { workers },
+            )?;
+            if cost < best_cost {
+                best_cost = cost;
+                best_tree = tree;
+                palette = Some(fwd);
+                chosen_rct_type = None;
+            }
         }
     }
 
-    // Default squeeze on MA-scored planes. Skip when palette won. Exact gate.
+    // Default squeeze with a multi-context low-pass/HF-band MA tree.
     if budget.try_squeeze
         && palette.is_none()
         && squeeze::default_would_run(width, height, score_planes.len())
     {
-        let tree = MaTree::single_leaf(Predictor::Gradient);
-        let source = modular::ModularSource::with_default_squeeze(
+        let tree = modular::default_squeeze_tree(score_planes.len(), Predictor::Gradient);
+        let source = modular::ModularSource::with_default_squeeze_rct(
             width,
             height,
             score_planes,
-            false, // RCT already in score_planes samples
+            chosen_rct_type,
             tree.clone(),
             true,
         )?;
-        let source = if use_rct {
-            let mut s = source;
-            s.transforms.insert(
-                0,
-                modular::ModularTransform::Rct {
-                    rct_type: modular::RCT_TYPE_YCOCG,
-                },
-            );
-            s
-        } else {
-            source
-        };
         let cost = total_cost_source(&source, group_size_shift, PriceTier::Exact { workers })?;
         if cost < best_cost {
-            best_cost = cost;
             best_tree = tree;
             use_squeeze = true;
         }
     }
-    let _ = best_cost;
 
     let no_palette = palette.is_none();
-    validate(LosslessPlan {
-        group_size_shift,
-        rct: use_rct && no_palette,
-        palette,
-        squeeze: use_squeeze && no_palette,
-        tree: best_tree,
+    let active_rct = if no_palette { chosen_rct_type } else { None };
+    validate_with_rct_type(
+        LosslessPlan {
+            group_size_shift,
+            rct: active_rct.is_some(),
+            palette,
+            squeeze: use_squeeze && no_palette,
+            tree: best_tree,
+        },
+        active_rct.unwrap_or(modular::RCT_TYPE_YCOCG),
+    )
+}
+
+/// Fast strided `Gradient` order-0 token-entropy estimate for screening RCTs.
+#[allow(clippy::cast_precision_loss, reason = "entropy ranking only")]
+fn quick_gradient_entropy(width: u32, height: u32, planes: &[Plane], row_stride: u32) -> f64 {
+    let rows = modular::sampled_rows(height, row_stride);
+    let stride = usize::try_from(width).unwrap_or(0);
+    let mut total_bits = 0.0f64;
+    for plane in planes {
+        let mut bins = [0u64; 32];
+        let mut extra = 0.0f64;
+        let mut total = 0u64;
+        let at = |x: u32, y: u32| -> i64 {
+            let idx = (y as usize)
+                .saturating_mul(stride)
+                .saturating_add(x as usize);
+            plane.get(idx).map_or(0, |&v| i64::from(v))
+        };
+        for &y in &rows {
+            for x in 0..width {
+                let pred = modular::predict_at(&at, x, y, width, Predictor::Gradient);
+                let res = i32::try_from(at(x, y) - pred).unwrap_or(0);
+                let (tb, eb) = token_bin_and_extra(crate::entropy::pack_signed(res));
+                if let Some(slot) = bins.get_mut(tb as usize) {
+                    *slot += 1;
+                }
+                extra += f64::from(eb);
+                total += 1;
+            }
+        }
+        total_bits += shannon_bins_bits(&bins, total) + extra;
+    }
+    total_bits
+}
+
+#[inline]
+fn token_bin_and_extra(packed: u32) -> (u8, u8) {
+    if packed < 16 {
+        #[allow(clippy::cast_possible_truncation, reason = "packed < 16")]
+        (packed as u8, 0)
+    } else {
+        let exp = (31 - packed.leading_zeros()).min(30);
+        let extra = exp.saturating_sub(3);
+        let msb = (packed >> extra) & 1;
+        let tok = (16 + ((exp - 4) * 2 + msb)).min(31);
+        #[allow(clippy::cast_possible_truncation, reason = "bounded <= 31")]
+        (tok as u8, extra as u8)
+    }
+}
+
+#[allow(clippy::cast_precision_loss, reason = "entropy pricing only")]
+fn shannon_bins_bits(bins: &[u64; 32], total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let tf = total as f64;
+    let mut sum = 0.0f64;
+    for &c in bins {
+        if c != 0 {
+            let p = c as f64 / tf;
+            sum += -(c as f64) * p.log2();
+        }
+    }
+    sum
+}
+
+/// Fast single-pass binned MA-tree learner over all active predictors and
+/// static Table H.4 properties.
+///
+/// Precomputes `WeightedState` (`(pred, max_error)`) **once** per channel, bins
+/// every active property against the sorted threshold ladder once, and scores
+/// each greedy split round in a single linear pass over the sampled table!
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded histogram counts and feature indices inside cheap ranker"
+)]
+fn learn_ma_tree_fast(
+    width: u32,
+    height: u32,
+    score_planes: &[Plane],
+    budget: &ModularSearchBudget,
+    max_depth: u32,
+    max_leaves: usize,
+    cheap_row_stride: u32,
+    workers: usize,
+) -> Result<MaTree> {
+    if budget.predictors.is_empty() {
+        return Ok(MaTree::single_leaf(Predictor::Gradient));
+    }
+    if budget.predictors.len() == 1
+        && (budget.split_properties.is_empty()
+            || budget.split_thresholds.is_empty()
+            || max_leaves <= 1
+            || max_depth == 0)
+    {
+        bump_cheap();
+        return Ok(MaTree::single_leaf(
+            budget
+                .predictors
+                .first()
+                .copied()
+                .unwrap_or(Predictor::Gradient),
+        ));
+    }
+
+    // Cap the in-memory learner table at 131,072 samples across planes so high-MP
+    // frames run in single-digit milliseconds with bounded memory.
+    let table_stride =
+        effective_cheap_stride(131_072, cheap_row_stride, width, height, score_planes.len());
+    let rows = modular::sampled_rows(height, table_stride);
+    if rows.is_empty() || width == 0 || score_planes.is_empty() {
+        bump_cheap();
+        return Ok(MaTree::single_leaf(
+            budget
+                .predictors
+                .first()
+                .copied()
+                .unwrap_or(Predictor::Gradient),
+        ));
+    }
+
+    let need_wp =
+        budget.predictors.contains(&Predictor::Weighted) || budget.split_properties.contains(&15);
+
+    // Precompute Weighted `(pred, max_err)` on `rows` in at most ONE sequential
+    // pass per channel (parallelized across channels).
+    let wp_per_plane: Vec<Vec<(i64, i32)>> = if need_wp {
+        let ch_workers = workers.min(score_planes.len()).max(1);
+        crate::resources::ordered_map(score_planes.len(), ch_workers, |ch_idx| {
+            use jpxl_core::limits::{AllocGuard, Limits};
+            use jpxl_core::modular_weighted::{SelfCorrectingNeighbours, WeightedState, WpHeader};
+            let Some(plane) = score_planes.get(ch_idx) else {
+                return Ok::<_, EncodeError>(Vec::new());
+            };
+            let stride = usize::try_from(width).unwrap_or(0);
+            let at = |x: u32, y: u32| -> i64 {
+                plane
+                    .get(
+                        (y as usize)
+                            .saturating_mul(stride)
+                            .saturating_add(x as usize),
+                    )
+                    .map_or(0, |&v| i64::from(v))
+            };
+            let header = WpHeader::default_wp();
+            let mut guard = AllocGuard::new(&Limits::relaxed());
+            let mut wp_state = WeightedState::new(width, &mut guard)?;
+            let mut row_cursor = 0usize;
+            let mut captured = Vec::with_capacity(rows.len() * stride);
+            for y in 0..height {
+                let keep = rows.get(row_cursor).copied() == Some(y);
+                for x in 0..width {
+                    let w = if x > 0 {
+                        at(x - 1, y)
+                    } else if y > 0 {
+                        at(x, y - 1)
+                    } else {
+                        0
+                    };
+                    let n = if y > 0 { at(x, y - 1) } else { w };
+                    let nw = if x > 0 && y > 0 { at(x - 1, y - 1) } else { w };
+                    let ne = if x + 1 < width && y > 0 {
+                        at(x + 1, y - 1)
+                    } else {
+                        n
+                    };
+                    let nn = if y > 1 { at(x, y - 2) } else { n };
+                    let nee = if x + 2 < width && y > 0 {
+                        at(x + 2, y - 1)
+                    } else {
+                        ne
+                    };
+                    let ww = if x > 1 { at(x - 2, y) } else { w };
+                    let nb = SelfCorrectingNeighbours {
+                        w,
+                        n,
+                        nw,
+                        ne,
+                        nn,
+                        nee,
+                        ww,
+                    };
+                    let wp = wp_state.predict(&header, &nb, x);
+                    if keep {
+                        captured.push(((wp.prediction + 3) >> 3, wp.max_error));
+                    }
+                    let sample_i32 = i32::try_from(at(x, y)).unwrap_or(0);
+                    wp_state.update(x, &wp, sample_i32);
+                }
+                if keep {
+                    row_cursor += 1;
+                }
+                wp_state.advance_row();
+            }
+            Ok(captured)
+        })?
+    } else {
+        Vec::new()
+    };
+
+    // Determine active sorted thresholds, extending with bit-depth-scaled rungs
+    // when high-bit-depth planes exceed 8-bit dynamic range (`> 512`).
+    let max_abs = score_planes
+        .iter()
+        .flat_map(|p| p.iter().step_by(16))
+        .map(|&v| i64::from(v).abs())
+        .max()
+        .unwrap_or(0);
+    let mut thresholds: Vec<i32> = budget.split_thresholds.to_vec();
+    if max_abs > 512 && !thresholds.is_empty() {
+        for shift in [6u32, 4, 2] {
+            let scaled =
+                i32::try_from((max_abs >> shift).clamp(1, i64::from(i32::MAX / 2))).unwrap_or(1024);
+            thresholds.push(scaled);
+            thresholds.push(-scaled);
+        }
+    }
+    thresholds.sort_unstable();
+    thresholds.dedup();
+
+    let num_preds = budget.predictors.len();
+    let active_props: Vec<u32> = budget
+        .split_properties
+        .iter()
+        .copied()
+        .filter(|&p| !(p == 0 && score_planes.len() <= 1))
+        .collect();
+    let num_props = active_props.len();
+    let num_t_bins = thresholds.len() + 1;
+
+    let samples_per_plane = rows.len().saturating_mul(width as usize);
+    let total_sampled = samples_per_plane.saturating_mul(score_planes.len());
+    let total_frame_samples = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(score_planes.len() as u64);
+
+    // Flattened per-sample arrays:
+    // - `prop_bins[s * num_props + p_idx]`: u8 threshold interval `0..=T`
+    // - `pred_toks[s * num_preds + pred_idx]`: `(tok_bin, extra_bits)`
+    let mut prop_bins: Vec<u8> = vec![0u8; total_sampled.saturating_mul(num_props)];
+    let mut pred_toks: Vec<(u8, u8)> = vec![(0, 0); total_sampled.saturating_mul(num_preds)];
+
+    let stride_usize = usize::try_from(width).unwrap_or(0);
+    let mut s_idx = 0usize;
+    for (ch_idx, plane) in score_planes.iter().enumerate() {
+        let at = |x: u32, y: u32| -> i64 {
+            plane
+                .get(
+                    (y as usize)
+                        .saturating_mul(stride_usize)
+                        .saturating_add(x as usize),
+                )
+                .map_or(0, |&v| i64::from(v))
+        };
+        let wp_slice = wp_per_plane.get(ch_idx).map_or(&[][..], Vec::as_slice);
+        let mut wp_cursor = 0usize;
+        for &y in &rows {
+            for x in 0..width {
+                let (wp_pred, wp_max_err) = wp_slice.get(wp_cursor).copied().unwrap_or((0, 0));
+                wp_cursor += 1;
+                let env = modular::PropertyEnv {
+                    local_channel: ch_idx as u32,
+                    stream_index: 0,
+                    width,
+                    max_error: wp_max_err,
+                };
+                let props16 = modular::static_properties_at(&at, x, y, env);
+                let pb_base = s_idx * num_props;
+                for (k, &prop_id) in active_props.iter().enumerate() {
+                    let val = props16.get(prop_id as usize).copied().unwrap_or(0);
+                    let bin = thresholds.partition_point(|&t| t < val);
+                    if let Some(slot) = prop_bins.get_mut(pb_base + k) {
+                        *slot = bin as u8;
+                    }
+                }
+                let sample = at(x, y);
+                let pt_base = s_idx * num_preds;
+                for (pi, &pred) in budget.predictors.iter().enumerate() {
+                    let prediction = if pred == Predictor::Weighted {
+                        wp_pred
+                    } else {
+                        modular::predict_at(&at, x, y, width, pred)
+                    };
+                    let res = i32::try_from(sample - prediction).unwrap_or(0);
+                    if let Some(slot) = pred_toks.get_mut(pt_base + pi) {
+                        *slot = token_bin_and_extra(crate::entropy::pack_signed(res));
+                    }
+                }
+                s_idx += 1;
+            }
+        }
+    }
+
+    let best_pred_on_subset = |indices: &[u32]| -> (usize, f64) {
+        let mut best_pi = 0usize;
+        let mut best_bits = f64::INFINITY;
+        for pi in 0..num_preds {
+            let mut bins = [0u64; 32];
+            let mut extra = 0.0f64;
+            for &si in indices {
+                let (tb, eb) = pred_toks
+                    .get((si as usize) * num_preds + pi)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if let Some(slot) = bins.get_mut(tb as usize) {
+                    *slot += 1;
+                }
+                extra += f64::from(eb);
+            }
+            let cost = shannon_bins_bits(&bins, indices.len() as u64) + extra;
+            bump_cheap();
+            if cost < best_bits {
+                best_bits = cost;
+                best_pi = pi;
+            }
+        }
+        (best_pi, best_bits)
+    };
+
+    let all_indices: Vec<u32> = (0..total_sampled as u32).collect();
+    let (root_pi, root_bits) = best_pred_on_subset(&all_indices);
+    let root_pred = budget
+        .predictors
+        .get(root_pi)
+        .copied()
+        .unwrap_or(Predictor::Gradient);
+
+    if num_props == 0 || thresholds.is_empty() || max_leaves <= 1 || max_depth == 0 {
+        return Ok(MaTree::single_leaf(root_pred));
+    }
+
+    // MDL split threshold scaled from whole-frame bits (`128` bits per extra leaf)
+    // into sampled-table bits so strided sampling never penalizes true splits!
+    let sample_ratio = if total_frame_samples > 0 {
+        (total_sampled as f64 / total_frame_samples as f64).clamp(1e-4, 1.0)
+    } else {
+        1.0
+    };
+    let mdl_split_bits = 128.0 * sample_ratio;
+    let min_leaf_samples = (64.0 * sample_ratio).ceil().max(16.0) as usize;
+
+    #[derive(Clone)]
+    struct LeafWork {
+        samples: Vec<u32>,
+        pred_idx: usize,
+        cost: f64,
+        depth: u32,
+        best_split: Option<(f64, usize, usize)>, // (gain, prop_slot, thresh_idx)
+    }
+
+    enum BuildNode {
+        Leaf(usize), // index into `leaves`
+        Decision {
+            property: u32,
+            value: i32,
+            left: Box<BuildNode>,
+            right: Box<BuildNode>,
+        },
+    }
+
+    let eval_leaf_best_split = |leaf: &mut LeafWork| {
+        leaf.best_split = None;
+        if leaf.depth >= max_depth || leaf.samples.len() < min_leaf_samples * 2 {
+            return;
+        }
+        // Accumulate `[num_props][num_t_bins]` token histograms + extra bits for
+        // `leaf.pred_idx` in ONE linear pass over `leaf.samples`!
+        let stride_t = num_t_bins;
+        let total_cells = num_props * stride_t;
+        let mut cell_bins = vec![[0u32; 32]; total_cells];
+        let mut cell_extra = vec![0u64; total_cells];
+        let mut cell_count = vec![0u32; total_cells];
+        let pi = leaf.pred_idx;
+        for &si in &leaf.samples {
+            let su = si as usize;
+            let (tb, eb) = pred_toks
+                .get(su * num_preds + pi)
+                .copied()
+                .unwrap_or((0, 0));
+            let pb_base = su * num_props;
+            for k in 0..num_props {
+                let t_bin = usize::from(prop_bins.get(pb_base + k).copied().unwrap_or(0));
+                let cell = k * stride_t + t_bin;
+                if let Some(hist) = cell_bins.get_mut(cell)
+                    && let Some(slot) = hist.get_mut(tb as usize)
+                {
+                    *slot += 1;
+                }
+                if let Some(ex) = cell_extra.get_mut(cell) {
+                    *ex += u64::from(eb);
+                }
+                if let Some(cnt) = cell_count.get_mut(cell) {
+                    *cnt += 1;
+                }
+            }
+        }
+
+        let mut best: Option<(f64, usize, usize)> = None;
+        for k in 0..num_props {
+            bump_cheap();
+            let base = k * stride_t;
+            let mut total_hist = [0u64; 32];
+            let mut total_extra = 0u64;
+            let mut total_n = 0u64;
+            for b in 0..stride_t {
+                if let Some(h) = cell_bins.get(base + b) {
+                    for (dst, &src) in total_hist.iter_mut().zip(h.iter()) {
+                        *dst += u64::from(src);
+                    }
+                }
+                total_extra += cell_extra.get(base + b).copied().unwrap_or(0);
+                total_n += u64::from(cell_count.get(base + b).copied().unwrap_or(0));
+            }
+            // Do not split a nearly-exact leaf (`>= 95%` zero residuals): its
+            // `< 5%` wraparound/boundary seam compresses better via LZ77 in one
+            // context than paying an extra MA node and breaking runs.
+            if total_n > 0 && total_hist[0].saturating_mul(100) >= total_n.saturating_mul(95) {
+                return;
+            }
+            // Prefix = `right` (`prop <= thresholds[m]` <=> `bin <= m`);
+            // Complement = `left` (`prop > thresholds[m]` <=> `bin > m`).
+            let mut right_hist = [0u64; 32];
+            let mut right_extra = 0u64;
+            let mut right_n = 0u64;
+            for m in 0..thresholds.len() {
+                if let Some(h) = cell_bins.get(base + m) {
+                    for (dst, &src) in right_hist.iter_mut().zip(h.iter()) {
+                        *dst += u64::from(src);
+                    }
+                }
+                right_extra += cell_extra.get(base + m).copied().unwrap_or(0);
+                right_n += u64::from(cell_count.get(base + m).copied().unwrap_or(0));
+                let left_n = total_n.saturating_sub(right_n);
+                if (right_n as usize) < min_leaf_samples || (left_n as usize) < min_leaf_samples {
+                    continue;
+                }
+                let mut left_hist = [0u64; 32];
+                for ((lh, &th), &rh) in left_hist
+                    .iter_mut()
+                    .zip(total_hist.iter())
+                    .zip(right_hist.iter())
+                {
+                    *lh = th.saturating_sub(rh);
+                }
+                let left_extra = total_extra.saturating_sub(right_extra);
+                let split_cost = shannon_bins_bits(&left_hist, left_n)
+                    + (left_extra as f64)
+                    + shannon_bins_bits(&right_hist, right_n)
+                    + (right_extra as f64);
+                let gain = leaf.cost - split_cost - mdl_split_bits;
+                if gain > 0.0 && best.is_none_or(|(bg, _, _)| gain > bg) {
+                    best = Some((gain, k, m));
+                }
+            }
+        }
+        leaf.best_split = best;
+    };
+
+    let mut leaves: Vec<LeafWork> = vec![LeafWork {
+        samples: all_indices,
+        pred_idx: root_pi,
+        cost: root_bits,
+        depth: 0,
+        best_split: None,
+    }];
+    if let Some(first) = leaves.first_mut() {
+        eval_leaf_best_split(first);
+    }
+    let mut build_root = BuildNode::Leaf(0);
+
+    fn replace_build_leaf(
+        node: &mut BuildNode,
+        target: usize,
+        property: u32,
+        value: i32,
+        left_id: usize,
+        right_id: usize,
+    ) -> bool {
+        match node {
+            BuildNode::Leaf(id) if *id == target => {
+                *node = BuildNode::Decision {
+                    property,
+                    value,
+                    left: Box::new(BuildNode::Leaf(left_id)),
+                    right: Box::new(BuildNode::Leaf(right_id)),
+                };
+                true
+            }
+            BuildNode::Leaf(_) => false,
+            BuildNode::Decision { left, right, .. } => {
+                replace_build_leaf(left, target, property, value, left_id, right_id)
+                    || replace_build_leaf(right, target, property, value, left_id, right_id)
+            }
+        }
+    }
+
+    let mut active_leaf_count = 1usize;
+    while active_leaf_count < max_leaves {
+        let mut best_leaf: Option<(usize, f64, usize, usize)> = None;
+        for (li, lw) in leaves.iter().enumerate() {
+            if let Some((gain, k, m)) = lw.best_split
+                && best_leaf.is_none_or(|(_, bg, _, _)| gain > bg)
+            {
+                best_leaf = Some((li, gain, k, m));
+            }
+        }
+        let Some((target_li, _, prop_slot, thresh_idx)) = best_leaf else {
+            break;
+        };
+        let property = active_props.get(prop_slot).copied().unwrap_or(4);
+        let value = thresholds.get(thresh_idx).copied().unwrap_or(0);
+        let (parent_samples, parent_pi, parent_depth) = match leaves.get_mut(target_li) {
+            Some(lw) => {
+                lw.best_split = None;
+                (std::mem::take(&mut lw.samples), lw.pred_idx, lw.depth)
+            }
+            None => break,
+        };
+        let mut left_samples = Vec::new();
+        let mut right_samples = Vec::new();
+        for si in parent_samples {
+            let bin = usize::from(
+                prop_bins
+                    .get((si as usize) * num_props + prop_slot)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            if bin > thresh_idx {
+                left_samples.push(si);
+            } else {
+                right_samples.push(si);
+            }
+        }
+        let (left_pi, left_cost) = if budget.refine_leaves {
+            best_pred_on_subset(&left_samples)
+        } else {
+            let mut bins = [0u64; 32];
+            let mut extra = 0.0f64;
+            for &si in &left_samples {
+                let (tb, eb) = pred_toks
+                    .get((si as usize) * num_preds + parent_pi)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if let Some(slot) = bins.get_mut(tb as usize) {
+                    *slot += 1;
+                }
+                extra += f64::from(eb);
+            }
+            (
+                parent_pi,
+                shannon_bins_bits(&bins, left_samples.len() as u64) + extra,
+            )
+        };
+        let (right_pi, right_cost) = if budget.refine_leaves {
+            best_pred_on_subset(&right_samples)
+        } else {
+            let mut bins = [0u64; 32];
+            let mut extra = 0.0f64;
+            for &si in &right_samples {
+                let (tb, eb) = pred_toks
+                    .get((si as usize) * num_preds + parent_pi)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if let Some(slot) = bins.get_mut(tb as usize) {
+                    *slot += 1;
+                }
+                extra += f64::from(eb);
+            }
+            (
+                parent_pi,
+                shannon_bins_bits(&bins, right_samples.len() as u64) + extra,
+            )
+        };
+
+        let mut left_lw = LeafWork {
+            samples: left_samples,
+            pred_idx: left_pi,
+            cost: left_cost,
+            depth: parent_depth + 1,
+            best_split: None,
+        };
+        let mut right_lw = LeafWork {
+            samples: right_samples,
+            pred_idx: right_pi,
+            cost: right_cost,
+            depth: parent_depth + 1,
+            best_split: None,
+        };
+        eval_leaf_best_split(&mut left_lw);
+        eval_leaf_best_split(&mut right_lw);
+        let left_id = leaves.len();
+        leaves.push(left_lw);
+        let right_id = leaves.len();
+        leaves.push(right_lw);
+        replace_build_leaf(
+            &mut build_root,
+            target_li,
+            property,
+            value,
+            left_id,
+            right_id,
+        );
+        active_leaf_count += 1;
+    }
+
+    fn lower_node(node: &BuildNode, leaves: &[LeafWork], preds: &[Predictor]) -> modular::MaNode {
+        match *node {
+            BuildNode::Leaf(id) => {
+                let pi = leaves.get(id).map_or(0, |lw| lw.pred_idx);
+                let pred = preds.get(pi).copied().unwrap_or(Predictor::Gradient);
+                modular::MaNode::Leaf {
+                    predictor: pred,
+                    offset: 0,
+                    multiplier: 1,
+                    ctx_id: 0,
+                }
+            }
+            BuildNode::Decision {
+                property,
+                value,
+                ref left,
+                ref right,
+            } => modular::MaNode::Decision {
+                property,
+                value,
+                left: Box::new(lower_node(left, leaves, preds)),
+                right: Box::new(lower_node(right, leaves, preds)),
+            },
+        }
+    }
+
+    Ok(MaTree::from_root(lower_node(
+        &build_root,
+        &leaves,
+        budget.predictors,
+    )))
+}
+
+/// Screens custom Table H.5 `WpHeader` presets against `default_wp` at Effort 8-9.
+fn tune_wp_header(
+    width: u32,
+    height: u32,
+    shared_score: &[modular::SharedPlane],
+    tree: MaTree,
+    workers: usize,
+) -> Result<MaTree> {
+    use jpxl_core::modular_weighted::WpHeader;
+    let sharp_wp = WpHeader {
+        p1: 20,
+        p2: 12,
+        p3: [10, 10, 10, 0, 0],
+        w: [14, 12, 12, 11],
+    };
+    let smooth_wp = WpHeader {
+        p1: 12,
+        p2: 8,
+        p3: [5, 5, 5, 1, 1],
+        w: [12, 13, 13, 13],
+    };
+    let base_src = modular::ModularSource::direct_shared(
+        width,
+        height,
+        shared_score,
+        false,
+        tree.clone(),
+        false,
+    );
+    bump_cheap();
+    let mut best_bits = modular::estimate_residual_bits_full_with(&base_src, workers)?;
+    let mut best_tree = tree;
+    for cand_wp in [sharp_wp, smooth_wp] {
+        let cand_tree = best_tree.clone().with_wp_header(cand_wp);
+        let src = modular::ModularSource::direct_shared(
+            width,
+            height,
+            shared_score,
+            false,
+            cand_tree.clone(),
+            false,
+        );
+        bump_cheap();
+        // Custom `WpHeader` costs 51 extra bits per Modular header.
+        let bits = modular::estimate_residual_bits_full_with(&src, workers)?.saturating_add(52);
+        if bits < best_bits {
+            best_bits = bits;
+            best_tree = cand_tree;
+        }
+    }
+    Ok(best_tree)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Detects an exact integer lattice step `g > 1` shared by every sample across
+/// `planes` (fast-pathing `None` in ~16 operations on ordinary 1-step images).
+fn exact_planes_gcd(planes: &[Plane]) -> Option<u32> {
+    let mut g = 0u64;
+    for plane in planes {
+        for &v in plane.iter().step_by(32) {
+            let av = i64::from(v).unsigned_abs();
+            if av != 0 {
+                g = gcd_u64(g, av);
+                if g == 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    if g <= 1 {
+        return None;
+    }
+    for plane in planes {
+        for &v in plane {
+            let av = i64::from(v).unsigned_abs();
+            if av % g != 0 {
+                return None;
+            }
+        }
+    }
+    u32::try_from(g).ok().filter(|&step| step > 1)
+}
+
+/// Builds a universal single/multi-section Palette MA tree separating `meta`
+/// (`stream_index == 0 && local_channel == 0`) from `index` (`stream_index > 0`
+/// or `local_channel > 0`), choosing the best index predictor cheaply on `fwd.index`.
+fn build_palette_ma_tree(fwd: &PaletteForward) -> MaTree {
+    let stride = usize::try_from(fwd.width).unwrap_or(0);
+    let rows = modular::sampled_rows(fwd.height, 4);
+    let at = |x: u32, y: u32| -> i64 {
+        fwd.index
+            .get(
+                (y as usize)
+                    .saturating_mul(stride)
+                    .saturating_add(x as usize),
+            )
+            .map_or(0, |&v| i64::from(v))
+    };
+    let mut best_idx_pred = Predictor::Zero;
+    let mut best_bits = f64::INFINITY;
+    for &pred in &[Predictor::Zero, Predictor::Select, Predictor::West] {
+        let mut bins = [0u64; 32];
+        let mut extra = 0.0f64;
+        let mut total = 0u64;
+        for &y in &rows {
+            for x in 0..fwd.width {
+                let p = modular::predict_at(&at, x, y, fwd.width, pred);
+                let res = i32::try_from(at(x, y) - p).unwrap_or(0);
+                let (tb, eb) = token_bin_and_extra(crate::entropy::pack_signed(res));
+                if let Some(slot) = bins.get_mut(tb as usize) {
+                    *slot += 1;
+                }
+                extra += f64::from(eb);
+                total += 1;
+            }
+        }
+        let bits = shannon_bins_bits(&bins, total) + extra;
+        if bits < best_bits {
+            best_bits = bits;
+            best_idx_pred = pred;
+        }
+    }
+    if fwd.params.nb_colours <= 8 && best_idx_pred == Predictor::Zero {
+        return MaTree::single_leaf(Predictor::Zero);
+    }
+    let meta_pred = if fwd.params.nb_colours <= 4 {
+        Predictor::Zero
+    } else {
+        Predictor::West
+    };
+    let idx_leaf = || {
+        Box::new(modular::MaNode::Leaf {
+            predictor: best_idx_pred,
+            offset: 0,
+            multiplier: 1,
+            ctx_id: 0,
+        })
+    };
+    MaTree::from_root(modular::MaNode::Decision {
+        property: 1, // stream_index > 0 -> PassGroup index channel
+        value: 0,
+        left: idx_leaf(),
+        right: Box::new(modular::MaNode::Decision {
+            property: 0, // local_channel > 0 -> single-section GlobalModular index channel
+            value: 0,
+            left: idx_leaf(),
+            right: Box::new(modular::MaNode::Leaf {
+                predictor: meta_pred,
+                offset: 0,
+                multiplier: 1,
+                ctx_id: 0,
+            }),
+        }),
     })
 }
 
 /// The exact-priced Weighted challenger of efforts 2-6.
-///
-/// Prices a single-leaf [`Predictor::Weighted`] tree on the MA score planes
-/// with the same Stage-C exact tier as the finalist (`finalist_cost`), and
-/// returns it only when it is strictly cheaper. Efforts 7+ already found
-/// that a photograph's winning tree is usually exactly this one — a split
-/// buys nothing on top of it — so one exact price recovers most of their
-/// density at a fraction of their search. Returns `None` when the finalist
-/// already uses Weighted.
+#[allow(clippy::too_many_arguments, reason = "internal finalist challenger")]
 fn weighted_challenger(
     width: u32,
     height: u32,
     shared_score: &[modular::SharedPlane],
+    rct_type: Option<u32>,
     finalist: &MaTree,
     finalist_cost: u64,
     group_size_shift: u32,
@@ -852,11 +1887,11 @@ fn weighted_challenger(
         return Ok(None);
     }
     let tree = MaTree::single_leaf(Predictor::Weighted);
-    let source = modular::ModularSource::direct_shared(
+    let source = modular::ModularSource::direct_shared_with_rct(
         width,
         height,
         shared_score,
-        false,
+        rct_type,
         tree.clone(),
         true,
     );
@@ -864,12 +1899,9 @@ fn weighted_challenger(
     Ok((cost < finalist_cost).then_some((cost, tree)))
 }
 
-/// How residual candidates are priced (Opt-M tiered planner).
+/// How residual candidates are priced (Stage-C exact finalist pricing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PriceTier {
-    /// Collect residuals + Shannon hybrid estimate (no ANS emit). `row_stride`
-    /// is the sampled-gather stride the effort budget chose (`1` = every row).
-    Cheap { row_stride: u32, workers: usize },
     /// Full residual ANS write path (count-only BitWriter).
     Exact { workers: usize },
 }
@@ -1045,7 +2077,7 @@ fn bump_cheap() {
     });
 }
 
-/// Residual-section bits for shared plane Arcs (Phase-1 plan trials).
+#[cfg(test)]
 fn total_cost_shared(
     width: u32,
     height: u32,
@@ -1080,21 +2112,6 @@ fn residual_stream_cost_source(
     tier: PriceTier,
 ) -> Result<u64> {
     match tier {
-        PriceTier::Cheap {
-            row_stride,
-            workers,
-        } => {
-            bump_cheap();
-            #[cfg(feature = "phase4b-sampled-gather")]
-            {
-                modular::estimate_residual_bits_sampled_with(source, row_stride, workers)
-            }
-            #[cfg(not(feature = "phase4b-sampled-gather"))]
-            {
-                let _ = row_stride;
-                cheap_residual_bits(source, group_size_shift, workers)
-            }
-        }
         PriceTier::Exact { workers } => {
             bump_exact();
             exact_residual_bits(source, group_size_shift, workers)
@@ -1163,61 +2180,14 @@ fn exact_residual_bits(
         modular::write_residual_payload_full(&mut w, source)?;
         return Ok(w.bit_len());
     }
-    let part = modular::partition_channels(source, geometry.group_dim());
-    let price = |indices: &[usize], rect: Option<Rect>| -> Result<u64> {
-        let mut w = BitWriter::counting();
-        modular::write_residual_payload_indices(&mut w, source, indices, rect)?;
-        Ok(w.bit_len())
-    };
-    let mut bits = 0u64;
-    if !part.lf_global.is_empty() {
-        bits = bits.saturating_add(price(&part.lf_global, None)?);
-    }
-    if !part.lf_group.is_empty() {
-        let n = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
-        let sections = crate::resources::ordered_map(n, workers, |index| {
-            let (x0, y0, width, height) = geometry
-                .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
-                .ok_or_else(|| {
-                    EncodeError::unsupported("an LF group index past the grid", "G.2")
-                })?;
-            price(
-                &part.lf_group,
-                Some(Rect {
-                    x0,
-                    y0,
-                    width,
-                    height,
-                }),
-            )
-        })?;
-        bits = sections.into_iter().fold(bits, u64::saturating_add);
-    }
-    if !part.pass_group.is_empty() {
-        let n = usize::try_from(geometry.num_groups()).unwrap_or(0);
-        let sections = crate::resources::ordered_map(n, workers, |index| {
-            let (x0, y0, width, height) = geometry
-                .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
-                .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
-            price(
-                &part.pass_group,
-                Some(Rect {
-                    x0,
-                    y0,
-                    width,
-                    height,
-                }),
-            )
-        })?;
-        bits = sections.into_iter().fold(bits, u64::saturating_add);
-    }
-    Ok(bits)
+    modular::exact_multi_section_residual_bits(source, &geometry, workers)
 }
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
+    use crate::modular::try_exact_palette;
 
     #[test]
     fn disabled_plan_diagnostics_do_not_accumulate() {
@@ -2260,6 +3230,156 @@ mod tests {
 
     /// Same source + same effort + same options is byte-identical: the search
     /// is a pure function of its budget.
+    #[test]
+    fn wave7_effort_7_to_9_never_regresses_16bit_ramp_above_effort_2() {
+        use jpxl_core::limits::Limits;
+
+        let (w, h) = (256u32, 256u32);
+        let ramp: Plane = (0..h)
+            .flat_map(|y| (0..w).map(move |x| ((x * 200 + y * 55) & 0xffff) as i32))
+            .collect();
+        let image = crate::Image::new(w, h, 16, vec![ramp.clone()]).expect("image");
+        let e2_bytes = crate::encode(
+            &image,
+            &EncodeOptions {
+                effort: Effort::new(2).expect("2"),
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("e2");
+
+        for level in 7..=9u8 {
+            let bytes = crate::encode(
+                &image,
+                &EncodeOptions {
+                    effort: Effort::new(level).expect("level"),
+                    ..EncodeOptions::default()
+                },
+            )
+            .expect("encode");
+            assert!(
+                bytes.len() <= e2_bytes.len(),
+                "effort {level} ({} bytes) regressed 16-bit 2D ramp above effort 2 ({} bytes)",
+                bytes.len(),
+                e2_bytes.len()
+            );
+            let dec = jpxl_decode::decode(&bytes, &Limits::default()).expect("decode");
+            assert_eq!(dec.planes[0].samples, ramp);
+        }
+    }
+
+    #[test]
+    fn wave7_mixed_256x256_learns_multi_context_ma_tree_and_shrinks_stream() {
+        use jpxl_core::limits::Limits;
+
+        // 256x256 (> old 64x64 collapse cap!) combining smooth ramp quadrant,
+        // sharp horizontal stripes, sharp vertical stripes, and noisy texture:
+        // single-leaf prediction loses badly to a >= 3-leaf context-split tree!
+        let (w, h) = (256u32, 256u32);
+        let make = |c: u32| -> Plane {
+            (0..h)
+                .flat_map(|y| {
+                    (0..w).map(move |x| {
+                        let v = if x < 128 && y < 128 {
+                            (x * 2 + y + c * 11) % 256
+                        } else if x >= 128 && y < 128 {
+                            if (y % 4) < 2 {
+                                220 - c * 20
+                            } else {
+                                20 + c * 15
+                            }
+                        } else if x < 128 {
+                            if (x % 4) < 2 {
+                                240 - c * 10
+                            } else {
+                                15 + c * 25
+                            }
+                        } else {
+                            let hash = x
+                                .wrapping_mul(0x9e37_79b9)
+                                .wrapping_add(y.wrapping_mul(0x85eb_ca6b))
+                                .wrapping_add(c.wrapping_mul(0xc2b2_ae35));
+                            100 + ((hash >> 26) & 63)
+                        };
+                        v as i32
+                    })
+                })
+                .collect()
+        };
+        let planes = vec![make(0), make(1), make(2)];
+        let image = crate::Image::new(w, h, 8, planes.clone()).expect("image");
+        let opts = EncodeOptions {
+            effort: Effort::new(7).expect("7"),
+            ..EncodeOptions::default()
+        };
+        let plan = plan_for(w, h, &planes, true, &opts).expect("plan");
+        assert!(
+            plan.plan().tree.num_contexts() >= 3,
+            "256x256 mixed frame must learn >= 3 MA leaves (retired 64x64 cap), got {}",
+            plan.plan().tree.num_contexts()
+        );
+        let multi_bytes = crate::encode(&image, &opts).expect("encode multi");
+        let e1_bytes = crate::encode(&image, &EncodeOptions::default()).expect("encode e1");
+        assert!(
+            multi_bytes.len() < e1_bytes.len(),
+            "learned multi-context tree ({} B) must beat single-leaf Gradient ({} B)",
+            multi_bytes.len(),
+            e1_bytes.len()
+        );
+        let decoded = jpxl_decode::decode(&multi_bytes, &Limits::default()).expect("decode");
+        for (c, want_plane) in planes.iter().enumerate() {
+            assert_eq!(&decoded.planes[c].samples, want_plane);
+        }
+    }
+
+    #[test]
+    fn wave7_upscaled_8_to_16_bit_uses_leaf_multiplier_257() {
+        use jpxl_core::limits::Limits;
+
+        // 96x96 3-channel RGB image promoted from 8-bit to 16-bit (`* 257`),
+        // with > 5000 distinct RGB tuples so exact Palette does not apply and
+        // RCT screening must pick a lattice-preserving RCT (SubtractGreen/Identity
+        // rather than YCoCg's `>> 1`) paired with MA leaf `multiplier = 257`!
+        let (w, h) = (96u32, 96u32);
+        let make = |c: u32| -> Plane {
+            (0..h)
+                .flat_map(|y| {
+                    (0..w).map(move |x| {
+                        let hash = x
+                            .wrapping_mul(17 + c * 13)
+                            .wrapping_add(y.wrapping_mul(31 + c * 7))
+                            .wrapping_add((x ^ y).wrapping_mul(5 + c * 3));
+                        let v8 = (hash % 256) as i32;
+                        v8 * 257
+                    })
+                })
+                .collect()
+        };
+        let planes = vec![make(0), make(1), make(2)];
+        let image = crate::Image::new(w, h, 16, planes.clone()).expect("image");
+        let opts = EncodeOptions {
+            effort: Effort::new(7).expect("7"),
+            ..EncodeOptions::default()
+        };
+        let plan = plan_for(w, h, &planes, true, &opts).expect("plan");
+        assert!(
+            plan.plan().tree.has_scaled_leaf(),
+            "8->16 bit upscaled RGB (`* 257`) should adopt exact GCD leaf multiplier > 1"
+        );
+        let bytes = crate::encode(&image, &opts).expect("encode");
+        let e1_bytes = crate::encode(&image, &EncodeOptions::default()).expect("encode e1");
+        assert!(
+            bytes.len() * 3 < e1_bytes.len() * 2,
+            "multiplier = 257 stream ({} B) should be substantially smaller than E1 ({} B)",
+            bytes.len(),
+            e1_bytes.len()
+        );
+        let decoded = jpxl_decode::decode(&bytes, &Limits::default()).expect("decode");
+        for (c, want) in planes.iter().enumerate() {
+            assert_eq!(&decoded.planes[c].samples, want);
+        }
+    }
+
     #[test]
     fn same_effort_is_deterministic() {
         let image = effort_fixture();

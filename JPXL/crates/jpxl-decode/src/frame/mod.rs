@@ -42,6 +42,7 @@ pub mod noise;
 pub mod passes;
 pub mod patches;
 pub mod restoration;
+pub mod splines;
 pub mod stream_index;
 pub mod toc;
 pub mod upsampling;
@@ -66,6 +67,7 @@ pub use patches::{
     read_patches,
 };
 pub use restoration::{EpfParams, GaborWeights, RestorationFilter, read_restoration_filter};
+pub use splines::{max_num_splines, max_total_control_points, read_splines};
 pub use toc::{Toc, get_context, lehmer_to_permutation, read_permutation, read_toc};
 pub use upsampling::{
     UpsamplingKernel, UpsamplingWeightSet, upsample_plane, upsample_step, weight_index,

@@ -96,6 +96,21 @@ pub struct PreparedFrame {
     /// Structure statistics attached at preparation by callers that read
     /// the 8-bit samples (see [`crate::preanalysis`]); `None` otherwise.
     preanalysis: Option<crate::preanalysis::PreanalysisFeatures>,
+    /// Optional stored integer alpha plane and its §D.3.6 descriptor.
+    extra_alpha: Option<(Vec<i32>, jpxl_encode::vardct::plan::ExtraChannelDecision)>,
+    /// Declared full-resolution `(width, height)` when `upsampling > 1`.
+    upsampled_size: Option<(u32, u32)>,
+    /// §K.2 `frame_header.upsampling` (`1, 2, 4, 8`).
+    upsampling: u32,
+    /// §K.3 extracted patch dictionary and placements.
+    patch_bundle: Option<(
+        Vec<jpxl_core::patches::PatchReference>,
+        Vec<jpxl_core::patches::PatchEntry>,
+    )>,
+    /// §K.4 extracted splines bundle.
+    splines_bundle: jpxl_core::splines::SplinesBundle,
+    /// §K.5 photon-noise synthesis parameters.
+    noise_params: Option<jpxl_core::noise::NoiseParams>,
 }
 
 impl PreparedFrame {
@@ -134,6 +149,26 @@ impl PreparedFrame {
             .zip(&g)
             .zip(&b)
             .all(|((&red, &green), &blue)| red == green && green == blue);
+        let preanalysis = if usize::try_from(width).unwrap_or(0) >= crate::preanalysis::CELL
+            && usize::try_from(height).unwrap_or(0) >= crate::preanalysis::CELL
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "linear_to_srgb is clamped to [0, 255] before narrowing to u8"
+            )]
+            let to_u8 =
+                |v: f32| (jpxl_core::color::linear_to_srgb(v).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            crate::preanalysis::preanalysis_features(width, height, |i| {
+                [
+                    to_u8(r.get(i).copied().unwrap_or(0.0)),
+                    to_u8(g.get(i).copied().unwrap_or(0.0)),
+                    to_u8(b.get(i).copied().unwrap_or(0.0)),
+                ]
+            })
+        } else {
+            None
+        };
         linear_srgb_to_xyb_planes(&mut r, &mut g, &mut b);
         Ok(Self {
             width,
@@ -145,7 +180,13 @@ impl PreparedFrame {
             },
             intensity_target: jpxl_core::color::NOMINAL_INTENSITY_TARGET,
             grayscale,
-            preanalysis: None,
+            preanalysis,
+            extra_alpha: None,
+            upsampled_size: None,
+            upsampling: 1,
+            patch_bundle: None,
+            splines_bundle: jpxl_core::splines::SplinesBundle::default(),
+            noise_params: None,
         })
     }
 
@@ -191,6 +232,12 @@ impl PreparedFrame {
             intensity_target: jpxl_core::color::NOMINAL_INTENSITY_TARGET,
             grayscale,
             preanalysis: None,
+            extra_alpha: None,
+            upsampled_size: None,
+            upsampling: 1,
+            patch_bundle: None,
+            splines_bundle: jpxl_core::splines::SplinesBundle::default(),
+            noise_params: None,
         })
     }
 
@@ -311,7 +358,11 @@ impl PreparedFrame {
             }
             _ => convert_band(rgb, &mut r, &mut g, &mut b),
         };
-        Self::from_xyb_planes(width, height, r, g, b, grayscale)
+        let preanalysis = match executor {
+            Some(exec) => crate::preanalysis_srgb8_with(width, height, rgb, exec),
+            None => crate::preanalysis_srgb8(width, height, rgb),
+        };
+        Ok(Self::from_xyb_planes(width, height, r, g, b, grayscale)?.with_preanalysis(preanalysis))
     }
 
     /// Converts a high-precision sRGB image, interleaved RGB, to XYB.
@@ -453,7 +504,11 @@ impl PreparedFrame {
             }
             _ => convert_band(rgb, &mut r, &mut g, &mut b),
         };
-        Self::from_xyb_planes(width, height, r, g, b, grayscale)
+        let preanalysis = match executor {
+            Some(exec) => crate::preanalysis_srgb16_with(width, height, rgb, bits_per_sample, exec),
+            None => crate::preanalysis_srgb16(width, height, rgb, bits_per_sample),
+        };
+        Ok(Self::from_xyb_planes(width, height, r, g, b, grayscale)?.with_preanalysis(preanalysis))
     }
 
     /// Wraps freshly converted XYB planes with a source-domain grayscale flag.
@@ -483,6 +538,12 @@ impl PreparedFrame {
             intensity_target: jpxl_core::color::NOMINAL_INTENSITY_TARGET,
             grayscale,
             preanalysis: None,
+            extra_alpha: None,
+            upsampled_size: None,
+            upsampling: 1,
+            patch_bundle: None,
+            splines_bundle: jpxl_core::splines::SplinesBundle::default(),
+            noise_params: None,
         })
     }
 
@@ -538,6 +599,289 @@ impl PreparedFrame {
     ) -> Self {
         self.preanalysis = features;
         self
+    }
+
+    /// Replaces the three XYB planes with new samples of identical dimensions,
+    /// preserving `grayscale`, `preanalysis`, and all Annex K / alpha extensions.
+    pub fn replace_xyb(&self, x: Vec<f32>, y: Vec<f32>, b: Vec<f32>) -> Result<Self> {
+        let expected = u64::from(self.width) * u64::from(self.height);
+        for plane in [&x, &y, &b] {
+            let found = plane.len() as u64;
+            if found != expected {
+                return Err(PolicyError::SampleCountMismatch { expected, found });
+            }
+        }
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            xyb: XybPlanes {
+                x: PlaneStore::resident(x),
+                y: PlaneStore::resident(y),
+                b: PlaneStore::resident(b),
+            },
+            intensity_target: self.intensity_target,
+            grayscale: self.grayscale,
+            preanalysis: self.preanalysis,
+            extra_alpha: self.extra_alpha.clone(),
+            upsampled_size: self.upsampled_size,
+            upsampling: self.upsampling,
+            patch_bundle: self.patch_bundle.clone(),
+            splines_bundle: self.splines_bundle.clone(),
+            noise_params: self.noise_params,
+        })
+    }
+
+    /// Converts interleaved 8-bit sRGBA samples to XYB plus a stored integer alpha plane.
+    pub fn from_rgba8(width: u32, height: u32, rgba: &[u8], premultiplied: bool) -> Result<Self> {
+        Self::from_rgba8_with(width, height, rgba, premultiplied, None)
+    }
+
+    /// [`Self::from_rgba8`], spreading colour conversion over `executor`.
+    pub fn from_rgba8_with(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        premultiplied: bool,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(PolicyError::Unsupported {
+                what: "a zero frame dimension",
+            });
+        }
+        let expected = u64::from(width) * u64::from(height) * 4;
+        let found = rgba.len() as u64;
+        if found != expected {
+            return Err(PolicyError::SampleCountMismatch { expected, found });
+        }
+        let pixels = rgba.len() / 4;
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        let mut alpha = Vec::with_capacity(pixels);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px.first().copied().unwrap_or(0));
+            rgb.push(px.get(1).copied().unwrap_or(0));
+            rgb.push(px.get(2).copied().unwrap_or(0));
+            alpha.push(i32::from(px.get(3).copied().unwrap_or(255)));
+        }
+        let mut frame = Self::from_srgb8_with(width, height, &rgb, executor)?;
+        frame.extra_alpha = Some((
+            alpha,
+            jpxl_encode::vardct::plan::ExtraChannelDecision {
+                bits_per_sample: 8,
+                alpha_associated: premultiplied,
+            },
+        ));
+        Ok(frame)
+    }
+
+    /// Converts interleaved `1..=16`-bit sRGBA samples to XYB plus a stored integer alpha plane.
+    pub fn from_rgba16(
+        width: u32,
+        height: u32,
+        rgba: &[u16],
+        bits_per_sample: u32,
+        premultiplied: bool,
+    ) -> Result<Self> {
+        Self::from_rgba16_with(width, height, rgba, bits_per_sample, premultiplied, None)
+    }
+
+    /// [`Self::from_rgba16`], spreading colour conversion over `executor`.
+    pub fn from_rgba16_with(
+        width: u32,
+        height: u32,
+        rgba: &[u16],
+        bits_per_sample: u32,
+        premultiplied: bool,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(PolicyError::Unsupported {
+                what: "a zero frame dimension",
+            });
+        }
+        if bits_per_sample == 0 || bits_per_sample > 16 {
+            return Err(PolicyError::Unsupported {
+                what: "a source bit depth outside 1..=16",
+            });
+        }
+        let expected = u64::from(width) * u64::from(height) * 4;
+        let found = rgba.len() as u64;
+        if found != expected {
+            return Err(PolicyError::SampleCountMismatch { expected, found });
+        }
+        let max_val = i32::try_from((1u32 << bits_per_sample) - 1).unwrap_or(65_535);
+        let pixels = rgba.len() / 4;
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        let mut alpha = Vec::with_capacity(pixels);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px.first().copied().unwrap_or(0));
+            rgb.push(px.get(1).copied().unwrap_or(0));
+            rgb.push(px.get(2).copied().unwrap_or(0));
+            alpha.push(i32::from(px.get(3).copied().unwrap_or(0)).clamp(0, max_val));
+        }
+        let mut frame = Self::from_srgb16_with(width, height, &rgb, bits_per_sample, executor)?;
+        frame.extra_alpha = Some((
+            alpha,
+            jpxl_encode::vardct::plan::ExtraChannelDecision {
+                bits_per_sample,
+                alpha_associated: premultiplied,
+            },
+        ));
+        Ok(frame)
+    }
+
+    /// Box-downsamples this frame by `factor` (`2, 4, 8`) for §K.2 `upsampling`.
+    pub fn downsample_for_upsampling(&self, factor: u32) -> Result<Self> {
+        if !matches!(factor, 1 | 2 | 4 | 8) {
+            return Err(PolicyError::Unsupported {
+                what: "upsampling factor outside {1, 2, 4, 8}",
+            });
+        }
+        if factor == 1 {
+            return Ok(self.clone());
+        }
+        let (full_w, full_h) = self.upsampled_size.unwrap_or((self.width, self.height));
+        let (stored_w, stored_h, dx) = jpxl_core::upsampling::downsample_plane_box(
+            self.xyb.x.samples(),
+            self.width,
+            self.height,
+            factor,
+        );
+        let (_, _, dy) = jpxl_core::upsampling::downsample_plane_box(
+            self.xyb.y.samples(),
+            self.width,
+            self.height,
+            factor,
+        );
+        let (_, _, db) = jpxl_core::upsampling::downsample_plane_box(
+            self.xyb.b.samples(),
+            self.width,
+            self.height,
+            factor,
+        );
+
+        let ds_alpha = self.extra_alpha.as_ref().map(|(alpha, ec)| {
+            let mut out = vec![0i32; (stored_w as usize) * (stored_h as usize)];
+            let k = factor as usize;
+            let sw = self.width as usize;
+            let sh = self.height as usize;
+            let dw = stored_w as usize;
+            for oy in 0..(stored_h as usize) {
+                for ox in 0..(stored_w as usize) {
+                    let mut sum = 0i64;
+                    for ry in 0..k {
+                        let sy = (oy * k + ry).min(sh.saturating_sub(1));
+                        for rx in 0..k {
+                            let sx = (ox * k + rx).min(sw.saturating_sub(1));
+                            sum += i64::from(alpha.get(sy * sw + sx).copied().unwrap_or(0));
+                        }
+                    }
+                    let denom = (k * k) as i64;
+                    if let Some(slot) = out.get_mut(oy * dw + ox) {
+                        *slot = i32::try_from((sum + denom / 2) / denom).unwrap_or(0);
+                    }
+                }
+            }
+            (out, *ec)
+        });
+
+        Ok(Self {
+            width: stored_w,
+            height: stored_h,
+            xyb: XybPlanes {
+                x: PlaneStore::resident(dx),
+                y: PlaneStore::resident(dy),
+                b: PlaneStore::resident(db),
+            },
+            intensity_target: self.intensity_target,
+            grayscale: self.grayscale,
+            preanalysis: None,
+            extra_alpha: ds_alpha,
+            upsampled_size: Some((full_w, full_h)),
+            upsampling: factor,
+            patch_bundle: self.patch_bundle.clone(),
+            splines_bundle: self.splines_bundle.clone(),
+            noise_params: None,
+        })
+    }
+
+    /// Attaches §K.3 patch references and placements to this frame.
+    #[must_use]
+    pub fn with_patches(
+        mut self,
+        refs: Vec<jpxl_core::patches::PatchReference>,
+        patches: Vec<jpxl_core::patches::PatchEntry>,
+    ) -> Self {
+        self.patch_bundle = Some((refs, patches));
+        self
+    }
+
+    /// Attaches a §K.4 splines bundle to this frame.
+    #[must_use]
+    pub fn with_splines(mut self, splines: jpxl_core::splines::SplinesBundle) -> Self {
+        self.splines_bundle = splines;
+        self
+    }
+
+    /// Attaches §K.5 photon-noise synthesis parameters to this frame.
+    #[must_use]
+    pub const fn with_noise(mut self, noise: Option<jpxl_core::noise::NoiseParams>) -> Self {
+        self.noise_params = noise;
+        self
+    }
+
+    /// Stored integer alpha plane and §D.3.6 descriptor, if RGBA.
+    #[must_use]
+    pub fn extra_alpha(&self) -> Option<(&[i32], jpxl_encode::vardct::plan::ExtraChannelDecision)> {
+        self.extra_alpha.as_ref().map(|(p, ec)| (p.as_slice(), *ec))
+    }
+
+    /// Declared full-resolution dimensions when `upsampling > 1`.
+    #[must_use]
+    pub const fn upsampled_size(&self) -> Option<(u32, u32)> {
+        self.upsampled_size
+    }
+
+    /// §K.2 upsampling factor (`1, 2, 4, 8`).
+    #[must_use]
+    pub const fn upsampling(&self) -> u32 {
+        self.upsampling
+    }
+
+    /// Attached §K.3 patch references and entries, if any.
+    #[must_use]
+    pub fn patch_bundle(
+        &self,
+    ) -> Option<(
+        &[jpxl_core::patches::PatchReference],
+        &[jpxl_core::patches::PatchEntry],
+    )> {
+        self.patch_bundle
+            .as_ref()
+            .map(|(r, p)| (r.as_slice(), p.as_slice()))
+    }
+
+    /// Attached §K.4 splines bundle.
+    #[must_use]
+    pub const fn splines_bundle(&self) -> &jpxl_core::splines::SplinesBundle {
+        &self.splines_bundle
+    }
+
+    /// Attached §K.5 noise LUT, if any.
+    #[must_use]
+    pub const fn noise_params(&self) -> Option<jpxl_core::noise::NoiseParams> {
+        self.noise_params
+    }
+
+    /// Whether any Annex K / extra-channel extension is active on this frame.
+    #[must_use]
+    pub fn has_extensions(&self) -> bool {
+        self.upsampling > 1
+            || self.upsampled_size.is_some()
+            || self.extra_alpha.is_some()
+            || self.patch_bundle.is_some()
+            || !self.splines_bundle.is_empty()
+            || self.noise_params.is_some()
     }
 }
 

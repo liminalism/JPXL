@@ -411,6 +411,13 @@ pub struct Encoder {
     colour_space: ColourSpace,
     exif: Option<Vec<u8>>,
     text_routing: bool,
+    modular_max_error: u32,
+    premultiplied_alpha: bool,
+    progressive: bool,
+    enable_patches: bool,
+    enable_splines: bool,
+    enable_noise: bool,
+    upsampling: u32,
 }
 
 impl Default for Encoder {
@@ -426,6 +433,13 @@ impl Default for Encoder {
             colour_space: ColourSpace::Srgb,
             exif: None,
             text_routing: false,
+            modular_max_error: 0,
+            premultiplied_alpha: false,
+            progressive: false,
+            enable_patches: false,
+            enable_splines: false,
+            enable_noise: false,
+            upsampling: 1,
         }
     }
 }
@@ -453,19 +467,61 @@ enum PerceptualSource<'a> {
         /// Bits per sample, `1..=16`.
         bits_per_sample: u32,
     },
+    /// Interleaved 8-bit sRGBA.
+    Rgba8 {
+        /// Width in samples.
+        width: u32,
+        /// Height in samples.
+        height: u32,
+        /// Interleaved RGBA8 samples.
+        rgba: &'a [u8],
+    },
+    /// Interleaved high-precision sRGBA.
+    Rgba16 {
+        /// Width in samples.
+        width: u32,
+        /// Height in samples.
+        height: u32,
+        /// Interleaved RGBA16 samples.
+        rgba: &'a [u16],
+        /// Bits per sample, `1..=16`.
+        bits_per_sample: u32,
+    },
+    /// Interleaved 32-bit linear-light sRGB (`[0.0, 1.0]` nominal).
+    LinearRgbF32 {
+        /// Width in samples.
+        width: u32,
+        /// Height in samples.
+        height: u32,
+        /// Linear-light RGB samples.
+        rgb: &'a [f32],
+    },
 }
 
 impl PerceptualSource<'_> {
     /// `(width, height, bits_per_sample)`.
     const fn dimensions(&self) -> (u32, u32, u32) {
         match *self {
-            Self::Rgb8 { width, height, .. } => (width, height, 8),
+            Self::Rgb8 { width, height, .. } | Self::Rgba8 { width, height, .. } => {
+                (width, height, 8)
+            }
             Self::Rgb16 {
                 width,
                 height,
                 bits_per_sample,
                 ..
+            }
+            | Self::Rgba16 {
+                width,
+                height,
+                bits_per_sample,
+                ..
             } => (width, height, bits_per_sample),
+            Self::LinearRgbF32 { width, height, .. } => (
+                width,
+                height,
+                jpxl_encode::vardct::headers::FLOAT32_LINEAR_BITS_PER_SAMPLE,
+            ),
         }
     }
 }
@@ -507,6 +563,16 @@ impl Encoder {
     pub fn with_ssimulacra2_score(self, score: f64) -> Result<Self> {
         let target = PerceptualTarget::new(PerceptualMetric::Ssimulacra2, score)
             .map_err(|_| Error::InvalidOption("ssimulacra2 score must be finite and in 0..=100"))?;
+        self.set_lossy(LossyTarget::Perceptual(target))
+    }
+
+    /// Select lossy VarDCT to a minimum clean-room hybrid perceptual score
+    /// (`"jpxl-hybrid-perceptual-1"`, combining canonical SSIMULACRA2 with
+    /// full-resolution locally-masked $L_8$ edge-ringing pooling).
+    pub fn with_hybrid_perceptual_score(self, score: f64) -> Result<Self> {
+        let target = PerceptualTarget::new(PerceptualMetric::Hybrid, score).map_err(|_| {
+            Error::InvalidOption("hybrid perceptual score must be finite and in 0..=100")
+        })?;
         self.set_lossy(LossyTarget::Perceptual(target))
     }
 
@@ -600,6 +666,63 @@ impl Encoder {
     pub const fn with_text_routing(mut self, enabled: bool) -> Self {
         self.text_routing = enabled;
         self
+    }
+
+    /// Set the bounded `L_inf` per-sample error ceiling (`0` = exact lossless)
+    /// for Modular mode (`Encoder::lossless()`).
+    #[must_use]
+    pub const fn with_modular_max_error(mut self, max_error: u32) -> Self {
+        self.modular_max_error = max_error;
+        self
+    }
+
+    /// Declare whether 4-channel RGBA input carries premultiplied (`alpha_associated`)
+    /// or unassociated straight alpha (`false` default).
+    #[must_use]
+    pub const fn with_premultiplied_alpha(mut self, premultiplied: bool) -> Self {
+        self.premultiplied_alpha = premultiplied;
+        self
+    }
+
+    /// Enable §F.6 2-pass progressive HF coefficient bit-plane splitting (`shift = [2]`)
+    /// on lossy VarDCT encodes.
+    #[must_use]
+    pub const fn with_progressive(mut self, progressive: bool) -> Self {
+        self.progressive = progressive;
+        self
+    }
+
+    /// Enable §K.3 recurring high-contrast tile dictionary (`Patches`) extraction
+    /// on lossy VarDCT encodes.
+    #[must_use]
+    pub const fn with_patches(mut self, enabled: bool) -> Self {
+        self.enable_patches = enabled;
+        self
+    }
+
+    /// Enable §K.4 isolated thin-stroke `Splines` extraction on lossy VarDCT encodes.
+    #[must_use]
+    pub const fn with_splines(mut self, enabled: bool) -> Self {
+        self.enable_splines = enabled;
+        self
+    }
+
+    /// Enable §K.5 flat-region `NoiseParams` photon-noise synthesis on lossy VarDCT encodes.
+    #[must_use]
+    pub const fn with_photon_noise(mut self, enabled: bool) -> Self {
+        self.enable_noise = enabled;
+        self
+    }
+
+    /// Set §K.2 VarDCT frame upsampling (`1, 2, 4, 8`).
+    pub fn with_upsampling(mut self, factor: u32) -> Result<Self> {
+        if !matches!(factor, 1 | 2 | 4 | 8) {
+            return Err(Error::InvalidOption(
+                "upsampling factor must be 1, 2, 4, or 8",
+            ));
+        }
+        self.upsampling = factor;
+        Ok(self)
     }
 
     /// Choose the lossless Modular search effort, from 1 (fastest) to 9
@@ -715,9 +838,69 @@ impl Encoder {
             ),
             Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
                 let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
-                request.resources = self.resources;
+                self.apply_lossy_options(&mut request);
                 request.bits_per_sample = 8;
                 let bytes = jpxl_encode_policy::encode_srgb8_vardct(width, height, rgb, &request)?;
+                let wrapped = self.finish(bytes, 8);
+                let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
+                Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
+            }
+        }
+    }
+
+    /// Encode interleaved 8-bit sRGBA samples.
+    pub fn encode_rgba8(&self, width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+        Ok(self.encode_rgba8_reported(width, height, rgba)?.0)
+    }
+
+    /// Encode interleaved 8-bit sRGBA samples, reporting how the encode resolved.
+    pub fn encode_rgba8_reported(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(Vec<u8>, EncodeReport)> {
+        self.require_srgb_for_lossy()?;
+        match self.mode {
+            Mode::Lossless => {
+                let bytes = self.encode_lossless(width, height, 4, 8, rgba)?;
+                Ok((bytes, EncodeReport::Lossless))
+            }
+            Mode::Lossy(LossyTarget::Rate(target)) => {
+                let mut request = self.lossy_request(target);
+                request.bits_per_sample = 8;
+                let outcome = jpxl_encode_policy::encode_rgba8_to_target(
+                    width,
+                    height,
+                    rgba,
+                    self.premultiplied_alpha,
+                    &request,
+                    target,
+                )?;
+                let report = EncodeReport::Rate(rate_summary(&outcome));
+                let bytes = self.finish(outcome.codestream, 8);
+                Ok((bytes, report))
+            }
+            Mode::Lossy(LossyTarget::Perceptual(target)) => self.perceptual_encode(
+                target,
+                PerceptualSource::Rgba8 {
+                    width,
+                    height,
+                    rgba,
+                },
+                || self.encode_lossless(width, height, 4, 8, rgba),
+            ),
+            Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
+                let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
+                self.apply_lossy_options(&mut request);
+                request.bits_per_sample = 8;
+                let bytes = jpxl_encode_policy::encode_rgba8_vardct(
+                    width,
+                    height,
+                    rgba,
+                    self.premultiplied_alpha,
+                    &request,
+                )?;
                 let wrapped = self.finish(bytes, 8);
                 let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
                 Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
@@ -778,7 +961,7 @@ impl Encoder {
             ),
             Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
                 let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
-                request.resources = self.resources;
+                self.apply_lossy_options(&mut request);
                 let bytes = jpxl_encode_policy::encode_srgb16_vardct(
                     width,
                     height,
@@ -787,6 +970,151 @@ impl Encoder {
                     &request,
                 )?;
                 let wrapped = self.finish(bytes, bits_per_sample);
+                let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
+                Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
+            }
+        }
+    }
+
+    /// Encode interleaved high-precision sRGBA samples (`1..=16` bits each).
+    pub fn encode_rgba16(
+        &self,
+        width: u32,
+        height: u32,
+        bits_per_sample: u32,
+        rgba: &[u16],
+    ) -> Result<Vec<u8>> {
+        Ok(self
+            .encode_rgba16_reported(width, height, bits_per_sample, rgba)?
+            .0)
+    }
+
+    /// Encode high-precision sRGBA samples, reporting how the encode resolved.
+    pub fn encode_rgba16_reported(
+        &self,
+        width: u32,
+        height: u32,
+        bits_per_sample: u32,
+        rgba: &[u16],
+    ) -> Result<(Vec<u8>, EncodeReport)> {
+        self.require_srgb_for_lossy()?;
+        match self.mode {
+            Mode::Lossless => {
+                let bytes = self.encode_lossless(width, height, 4, bits_per_sample, rgba)?;
+                Ok((bytes, EncodeReport::Lossless))
+            }
+            Mode::Lossy(LossyTarget::Rate(target)) => {
+                let request = self.lossy_request(target);
+                let outcome = jpxl_encode_policy::encode_rgba16_to_target(
+                    width,
+                    height,
+                    rgba,
+                    bits_per_sample,
+                    self.premultiplied_alpha,
+                    &request,
+                    target,
+                )?;
+                let report = EncodeReport::Rate(rate_summary(&outcome));
+                let bytes = self.finish(outcome.codestream, bits_per_sample);
+                Ok((bytes, report))
+            }
+            Mode::Lossy(LossyTarget::Perceptual(target)) => self.perceptual_encode(
+                target,
+                PerceptualSource::Rgba16 {
+                    width,
+                    height,
+                    rgba,
+                    bits_per_sample,
+                },
+                || self.encode_lossless(width, height, 4, bits_per_sample, rgba),
+            ),
+            Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
+                let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
+                self.apply_lossy_options(&mut request);
+                let bytes = jpxl_encode_policy::encode_rgba16_vardct(
+                    width,
+                    height,
+                    rgba,
+                    bits_per_sample,
+                    self.premultiplied_alpha,
+                    &request,
+                )?;
+                let wrapped = self.finish(bytes, bits_per_sample);
+                let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
+                Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
+            }
+        }
+    }
+
+    /// Encode interleaved 32-bit linear-light sRGB (`[0.0, 1.0]` nominal) in
+    /// lossy VarDCT mode (`TransferFunction::Linear`, binary32 `BitDepth`).
+    pub fn encode_rgb_f32_linear(
+        &self,
+        width: u32,
+        height: u32,
+        rgb_linear: &[f32],
+    ) -> Result<Vec<u8>> {
+        Ok(self
+            .encode_rgb_f32_linear_reported(width, height, rgb_linear)?
+            .0)
+    }
+
+    /// Encode interleaved 32-bit linear-light sRGB, reporting how the encode resolved.
+    pub fn encode_rgb_f32_linear_reported(
+        &self,
+        width: u32,
+        height: u32,
+        rgb_linear: &[f32],
+    ) -> Result<(Vec<u8>, EncodeReport)> {
+        if !matches!(
+            self.colour_space,
+            ColourSpace::Srgb | ColourSpace::LinearSrgb
+        ) {
+            return Err(Error::Unsupported(
+                "linear-f32 VarDCT requires sRGB primaries (Srgb or LinearSrgb)",
+            ));
+        }
+        let bps = jpxl_encode::vardct::headers::FLOAT32_LINEAR_BITS_PER_SAMPLE;
+        match self.mode {
+            Mode::Lossless => Err(Error::Unsupported(
+                "lossless float32 Modular encoding is not yet supported; choose a lossy target",
+            )),
+            Mode::Lossy(LossyTarget::Rate(target)) => {
+                let request = self.lossy_request(target);
+                let outcome = jpxl_encode_policy::encode_linear_srgb_to_target(
+                    width, height, rgb_linear, &request, target,
+                )?;
+                let report = EncodeReport::Rate(rate_summary(&outcome));
+                let bytes = self.finish(outcome.codestream, bps);
+                Ok((bytes, report))
+            }
+            Mode::Lossy(LossyTarget::Perceptual(target)) => {
+                if target.minimum_score >= 100.0 {
+                    return Err(Error::Unsupported(
+                        "exact-lossless score 100.0 is not supported for linear-f32 input",
+                    ));
+                }
+                self.perceptual_encode(
+                    target,
+                    PerceptualSource::LinearRgbF32 {
+                        width,
+                        height,
+                        rgb: rgb_linear,
+                    },
+                    || {
+                        Err(Error::Unsupported(
+                            "lossless fallback is not supported for linear-f32 input",
+                        ))
+                    },
+                )
+            }
+            Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
+                let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
+                self.apply_lossy_options(&mut request);
+                let bytes = jpxl_encode_policy::encode_linear_srgb_vardct(
+                    width, height, rgb_linear, &request,
+                )?;
+                let wrapped = self.finish(bytes, bps);
                 let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
                 Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
             }
@@ -880,7 +1208,7 @@ impl Encoder {
         }
 
         let mut request = jpxl_encode_policy::EncodeRequest::for_quality(self.effort.into());
-        request.resources = self.resources;
+        self.apply_lossy_options(&mut request);
         request.bits_per_sample = bits;
         // Shadow content classification (text/UI-aware routing, stage B1):
         // computed from the source alone and recorded in the trace. It does
@@ -888,6 +1216,23 @@ impl Encoder {
         let content_hint = match source {
             PerceptualSource::Rgb8 { width, height, rgb } => {
                 jpxl_encode_policy::content_class::classify_srgb8(width, height, rgb)
+            }
+            PerceptualSource::Rgba8 {
+                width,
+                height,
+                rgba,
+            } => {
+                let rgb: Vec<u8> = rgba
+                    .chunks_exact(4)
+                    .flat_map(|px| {
+                        [
+                            px.first().copied().unwrap_or(0),
+                            px.get(1).copied().unwrap_or(0),
+                            px.get(2).copied().unwrap_or(0),
+                        ]
+                    })
+                    .collect();
+                jpxl_encode_policy::content_class::classify_srgb8(width, height, &rgb)
             }
             PerceptualSource::Rgb16 {
                 width,
@@ -900,23 +1245,80 @@ impl Encoder {
                 rgb,
                 bits_per_sample,
             ),
+            PerceptualSource::Rgba16 {
+                width,
+                height,
+                rgba,
+                bits_per_sample,
+            } => {
+                let rgb: Vec<u16> = rgba
+                    .chunks_exact(4)
+                    .flat_map(|px| {
+                        [
+                            px.first().copied().unwrap_or(0),
+                            px.get(1).copied().unwrap_or(0),
+                            px.get(2).copied().unwrap_or(0),
+                        ]
+                    })
+                    .collect();
+                jpxl_encode_policy::content_class::classify_srgb16(
+                    width,
+                    height,
+                    &rgb,
+                    bits_per_sample,
+                )
+            }
+            PerceptualSource::LinearRgbF32 { width, height, rgb } => {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to [0, 65535] before u16 conversion"
+                )]
+                let srgb16: Vec<u16> = rgb
+                    .iter()
+                    .map(|&v| {
+                        (jpxl_core::color::linear_to_srgb(v).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+                    })
+                    .collect();
+                jpxl_encode_policy::content_class::classify_srgb16(width, height, &srgb16, 16)
+            }
         };
         let executor = request.resources.executor();
-        let (frame, mut evaluator) = match source {
+        let (raw_frame, evaluator) = match source {
             PerceptualSource::Rgb8 { width, height, rgb } => (
                 jpxl_encode_policy::PreparedFrame::from_srgb8_with(
                     width,
                     height,
                     rgb,
                     Some(&executor),
-                )?
-                .with_preanalysis(jpxl_encode_policy::preanalysis_srgb8_with(
-                    width, height, rgb, &executor,
-                )),
+                )?,
                 jpxl_perceptual::PlanRenderEvaluator::from_srgb8(width, height, rgb, &executor)
                     .map_err(|_| {
                         Error::Unsupported("the frame cannot be scored by the perceptual metric")
                     })?,
+            ),
+            PerceptualSource::Rgba8 {
+                width,
+                height,
+                rgba,
+            } => (
+                jpxl_encode_policy::PreparedFrame::from_rgba8_with(
+                    width,
+                    height,
+                    rgba,
+                    self.premultiplied_alpha,
+                    Some(&executor),
+                )?,
+                jpxl_perceptual::PlanRenderEvaluator::from_rgba8(
+                    width,
+                    height,
+                    rgba,
+                    self.premultiplied_alpha,
+                    &executor,
+                )
+                .map_err(|_| {
+                    Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                })?,
             ),
             PerceptualSource::Rgb16 {
                 width,
@@ -930,14 +1332,7 @@ impl Encoder {
                     rgb,
                     bits_per_sample,
                     Some(&executor),
-                )?
-                .with_preanalysis(jpxl_encode_policy::preanalysis_srgb16_with(
-                    width,
-                    height,
-                    rgb,
-                    bits_per_sample,
-                    &executor,
-                )),
+                )?,
                 jpxl_perceptual::PlanRenderEvaluator::from_srgb16(
                     width,
                     height,
@@ -949,7 +1344,65 @@ impl Encoder {
                     Error::Unsupported("the frame cannot be scored by the perceptual metric")
                 })?,
             ),
+            PerceptualSource::Rgba16 {
+                width,
+                height,
+                rgba,
+                bits_per_sample,
+            } => (
+                jpxl_encode_policy::PreparedFrame::from_rgba16_with(
+                    width,
+                    height,
+                    rgba,
+                    bits_per_sample,
+                    self.premultiplied_alpha,
+                    Some(&executor),
+                )?,
+                jpxl_perceptual::PlanRenderEvaluator::from_rgba16(
+                    width,
+                    height,
+                    rgba,
+                    bits_per_sample,
+                    self.premultiplied_alpha,
+                    &executor,
+                )
+                .map_err(|_| {
+                    Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                })?,
+            ),
+            PerceptualSource::LinearRgbF32 { width, height, rgb } => {
+                let expected = u64::from(width) * u64::from(height) * 3;
+                if rgb.len() as u64 != expected || rgb.iter().any(|v| !v.is_finite()) {
+                    return Err(Error::InvalidOption(
+                        "linear RGB buffer length mismatch or non-finite sample",
+                    ));
+                }
+                let pixels = rgb.len() / 3;
+                let mut r = Vec::with_capacity(pixels);
+                let mut g = Vec::with_capacity(pixels);
+                let mut b = Vec::with_capacity(pixels);
+                for px in rgb.chunks_exact(3) {
+                    r.push(px.first().copied().unwrap_or(0.0));
+                    g.push(px.get(1).copied().unwrap_or(0.0));
+                    b.push(px.get(2).copied().unwrap_or(0.0));
+                }
+                let eval_planes = [r.clone(), g.clone(), b.clone()];
+                (
+                    jpxl_encode_policy::PreparedFrame::from_linear_srgb(width, height, r, g, b)?,
+                    jpxl_perceptual::PlanRenderEvaluator::from_linear_f32(
+                        width,
+                        height,
+                        eval_planes,
+                        &executor,
+                    )
+                    .map_err(|_| {
+                        Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                    })?,
+                )
+            }
         };
+        let frame = jpxl_encode_policy::preprocess_frame_for_request(&raw_frame, &request)?;
+        let mut evaluator = evaluator.with_metric(target.metric);
         let atlas = jpxl_encode_policy::AnalysisAtlas::analyze(&frame);
         let outcome = jpxl_encode_policy::search_frame_perceptual(
             &frame,
@@ -1136,6 +1589,9 @@ impl Encoder {
                 )]
                 std::borrow::Cow::Owned(rgb.iter().map(|&s| s.min(255) as u8).collect())
             }
+            PerceptualSource::LinearRgbF32 { .. }
+            | PerceptualSource::Rgba8 { .. }
+            | PerceptualSource::Rgba16 { .. } => return None,
         };
         let histogram = ColourHistogram::build(&rgb8, ROUTE_MAX_COLOURS)?;
         let over_cap = |bytes: usize| byte_cap.is_some_and(|cap| bytes >= cap);
@@ -1254,9 +1710,20 @@ impl Encoder {
             resources: self.resources,
             effort: self.lossless_effort,
             colour_space: self.colour_space,
+            modular_max_error: self.modular_max_error,
+            premultiplied_alpha: self.premultiplied_alpha,
             ..jpxl_encode::EncodeOptions::default()
         };
         Ok(self.finish(jpxl_encode::encode(&image, &options)?, bits_per_sample))
+    }
+
+    fn apply_lossy_options(&self, request: &mut jpxl_encode_policy::EncodeRequest) {
+        request.resources = self.resources;
+        request.progressive = self.progressive;
+        request.enable_patches = self.enable_patches;
+        request.enable_splines = self.enable_splines;
+        request.enable_noise = self.enable_noise;
+        request.upsampling = self.upsampling;
     }
 
     fn lossy_request(
@@ -1265,7 +1732,7 @@ impl Encoder {
     ) -> jpxl_encode_policy::EncodeRequest {
         let mut request = jpxl_encode_policy::EncodeRequest::for_target(target);
         request.rate_preset = self.effort.into();
-        request.resources = self.resources;
+        self.apply_lossy_options(&mut request);
         request
     }
 
@@ -1276,7 +1743,10 @@ impl Encoder {
         if !self.container && self.jxlp_fragment_size.is_none() && self.exif.is_none() {
             return codestream;
         }
-        let level = if bits_per_sample > 8 {
+        let level = if jpxl_encode::container::codestream_needs_extended_level(
+            &codestream,
+            bits_per_sample,
+        ) {
             jpxl_encode::container::EXTENDED_LEVEL
         } else {
             jpxl_encode::container::DEFAULT_LEVEL
@@ -1434,6 +1904,81 @@ mod tests {
         assert!(Encoder::new().with_target_bpp(f64::NAN).is_err());
         assert!(Encoder::new().with_target_bytes(0).is_err());
         assert!(Encoder::new().with_threads(0).is_err());
+        assert!(Encoder::new().with_upsampling(3).is_err());
+    }
+
+    #[test]
+    fn facade_rgba_and_wave8_builder_modes_roundtrip() {
+        let (w, h) = (64u32, 64u32);
+        let rgb = gradient_rgb8(w, h);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for (i, px) in rgb.chunks_exact(3).enumerate() {
+            let a = u8::try_from((i * 7) % 256).unwrap_or(255);
+            rgba.extend_from_slice(&[
+                px.first().copied().unwrap_or(0),
+                px.get(1).copied().unwrap_or(0),
+                px.get(2).copied().unwrap_or(0),
+                a,
+            ]);
+        }
+
+        // Lossless RGBA8 + premultiplied alpha.
+        let ll_rgba = Encoder::new()
+            .with_premultiplied_alpha(true)
+            .encode_rgba8(w, h, &rgba)
+            .expect("lossless rgba8");
+        let dec_ll = decode(&ll_rgba).expect("decode lossless rgba8");
+        assert_eq!(dec_ll.planes.len(), 4);
+        assert_eq!(dec_ll.num_colour_channels, 3);
+
+        // Near-lossless RGB8 (`modular_max_error = 2`).
+        let nl_rgb = Encoder::new()
+            .with_modular_max_error(2)
+            .with_lossless_effort(5)
+            .expect("effort")
+            .encode_rgb8(w, h, &rgb)
+            .expect("near-lossless rgb8");
+        let dec_nl = decode(&nl_rgb).expect("decode near-lossless");
+        for (&got, &src) in dec_nl.interleaved_colour().iter().zip(&rgb) {
+            assert!(got.abs_diff(u16::from(src)) <= 2);
+        }
+
+        // Perceptual RGBA8 + 2-pass progressive.
+        let (lossy_rgba, report) = Encoder::new()
+            .with_effort(Effort::Fast)
+            .with_quality(70.0)
+            .expect("quality")
+            .with_progressive(true)
+            .encode_rgba8_reported(w, h, &rgba)
+            .expect("perceptual rgba8");
+        assert!(matches!(report, EncodeReport::Perceptual(_)));
+        let dec_lossy = decode(&lossy_rgba).expect("decode perceptual rgba8");
+        assert_eq!(dec_lossy.planes.len(), 4);
+
+        // Target-rate upsampling = 2 + perceptual Annex K (`PlanRenderer` + `Ssimulacra2` parity).
+        let up2 = Encoder::new()
+            .with_effort(Effort::Fast)
+            .with_target_bpp(1.0)
+            .expect("bpp")
+            .with_upsampling(2)
+            .expect("up2")
+            .encode_rgb8(w, h, &rgb)
+            .expect("up2 encode");
+        let dec_up2 = decode(&up2).expect("decode up2");
+        assert_eq!((dec_up2.width, dec_up2.height), (w, h));
+
+        let (annex_k_cs, annex_k_rep) = Encoder::new()
+            .with_effort(Effort::Fast)
+            .with_quality(50.0)
+            .expect("q50")
+            .with_patches(true)
+            .with_splines(true)
+            .with_photon_noise(true)
+            .encode_rgb8_reported(w, h, &rgb)
+            .expect("perceptual annex k");
+        assert!(matches!(annex_k_rep, EncodeReport::Perceptual(_)));
+        let dec_ak = decode(&annex_k_cs).expect("decode annex k");
+        assert_eq!((dec_ak.width, dec_ak.height), (w, h));
     }
 
     /// A gradient the VarDCT path can actually spend bits on.
@@ -1503,5 +2048,36 @@ mod tests {
             let decoded = decode(&wrapped).expect("decode");
             assert_eq!((decoded.width, decoded.height), (width, height));
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "test dimensions 32x32 are exact in f32"
+    )]
+    fn linear_f32_vardct_roundtrips_with_float_bit_depth_and_linear_transfer() {
+        let (width, height) = (32u32, 32u32);
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.push(x as f32 / width as f32);
+                rgb.push(y as f32 / height as f32);
+                rgb.push(0.25);
+            }
+        }
+        let encoded = Encoder::new()
+            .with_colour_space(ColourSpace::LinearSrgb)
+            .with_target_bpp(2.0)
+            .expect("target")
+            .with_effort(Effort::Fast)
+            .with_threads(1)
+            .expect("threads")
+            .encode_rgb_f32_linear(width, height, &rgb)
+            .expect("linear f32 encode");
+        let decoded = decode(&encoded).expect("decode linear f32");
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded.colour_bits_per_sample(), 32);
+        let floats = decoded.float_planes.expect("float planes");
+        assert_eq!(floats.len(), 3);
     }
 }

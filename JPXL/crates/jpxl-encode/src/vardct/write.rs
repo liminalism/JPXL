@@ -41,6 +41,7 @@
 //! pass, because a per-group histogram would have nowhere to be signalled.
 
 use jpxl_bitstream::{BitWriter, U32Dist, U32Spec};
+#[cfg(test)]
 use jpxl_core::varblock::TransformType;
 use jpxl_entropy::HybridUintConfig;
 use jpxl_entropy::encode::{
@@ -53,9 +54,12 @@ use crate::entropy::pack_signed;
 use crate::error::{EncodeError, Result};
 use crate::section::SectionStore;
 use crate::vardct::diagnostics;
+use crate::vardct::features;
 use crate::vardct::geometry::VardctGeometry;
 use crate::vardct::headers::{
-    VARDCT_GROUP_SIZE_SHIFT, write_frame_header, write_image_headers_with_depth,
+    FLAG_NOISE, FLAG_PATCHES, FLAG_SKIP_ADAPTIVE_LF_SMOOTHING, FLAG_SPLINES,
+    VARDCT_GROUP_SIZE_SHIFT, VardctFrameHeaderSpec, write_image_headers_full,
+    write_vardct_frame_header,
 };
 use crate::vardct::ids::{ClusterId, LfGroupId, PreContextId};
 use crate::vardct::modular_out::{OutChannel, write_modular_stream};
@@ -66,7 +70,7 @@ use crate::vardct::sink::{CensusSink, HfEventSink};
 use crate::vardct::size::{CodestreamSizing, Emission, SectionSize};
 use crate::vardct::validate::ValidatedEmissionPlan;
 use crate::vardct::walk::{
-    OrderTables, PassGroupWalk, WalkVarblock, pre_context_count, walk_pass_group,
+    OrderTables, PassGroupWalk, PassSlice, WalkVarblock, pre_context_count, walk_pass_group_sliced,
 };
 
 /// 18181-1 I.2.1: `U32(1 + u(11), 2049 + u(11), 4097 + u(12), 8193 + u(16))`.
@@ -178,18 +182,34 @@ pub fn check_supported(plan: &EmissionPlan) -> Result<()> {
             "F.2",
         ));
     }
-    if spatial.frame.num_passes != 1 {
-        return Err(EncodeError::unsupported("more than one pass", "F.6"));
+    if spatial.frame.num_passes == 0 || spatial.frame.num_passes > 2 {
+        return Err(EncodeError::unsupported("more than two passes", "F.6"));
     }
     let neutral_lf = LfDecision::vardct_neutral();
-    if spatial.lf.extra_precision != neutral_lf.extra_precision
-        || spatial.lf.channel_dequant != neutral_lf.channel_dequant
-        || spatial.lf.adaptive_smoothing != neutral_lf.adaptive_smoothing
-    {
+    if spatial.lf.extra_precision > 3 {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "extra_precision",
+            value: i64::from(spatial.lf.extra_precision),
+        });
+    }
+    if spatial.lf.channel_dequant != neutral_lf.channel_dequant {
         return Err(EncodeError::unsupported(
-            "non-default LF dequantization or adaptive smoothing",
+            "non-default LF channel dequantization",
             "G.1.2",
         ));
+    }
+    if let Some(ref dm) = spatial.dequant_matrices {
+        for index in 0..jpxl_core::varblock::NUM_DEQUANT_MATRICES {
+            let entry = dm
+                .params(index)
+                .map_err(|_| EncodeError::unsupported("missing I.2.4 entry", "I.2.4"))?;
+            if entry.mode() == jpxl_core::dequant::EncodingMode::Raw {
+                return Err(EncodeError::unsupported(
+                    "RAW dequantization matrix emission",
+                    "I.2.4",
+                ));
+            }
+        }
     }
     let corr = spatial.lf.correlation;
     if corr.colour_factor != 84 || corr.base_correlation_x != 0.0 || corr.base_correlation_b != 1.0
@@ -212,33 +232,9 @@ pub fn check_supported(plan: &EmissionPlan) -> Result<()> {
     // I.2.2 custom maps and I.2.6 multi-preset counts are written by the
     // section writers; validate() is the gate for density, bsize, and the
     // num_hf_presets ≤ num_groups bound.
+    // All 27 Table I.1 TransformTypes are supported by `validate()`, `walk()`,
+    // `DequantMatrices`, and `jpxl-plan-render` / external decoders.
     for group in &plan.spatial.lf_groups {
-        // Squares always; same-8x8 specials after Phase 5O wire/oracle
-        // evidence (Hornuss, DCT2x2, DCT4x4, DCT8x4/4x8, AFV0-3). Larger
-        // rectangular and 64+ families stay refused until they have the same
-        // parity evidence.
-        if group.blocks.iter().any(|b| {
-            !matches!(
-                b.transform,
-                TransformType::Dct8x8
-                    | TransformType::Dct16x16
-                    | TransformType::Dct32x32
-                    | TransformType::Hornuss
-                    | TransformType::Dct2x2
-                    | TransformType::Dct4x4
-                    | TransformType::Dct8x4
-                    | TransformType::Dct4x8
-                    | TransformType::Afv0
-                    | TransformType::Afv1
-                    | TransformType::Afv2
-                    | TransformType::Afv3
-            )
-        }) {
-            return Err(EncodeError::unsupported(
-                "a transform outside the square DCT and same-8x8 special vocabulary",
-                "I.1",
-            ));
-        }
         if group
             .cfl
             .x_from_y()
@@ -248,6 +244,12 @@ pub fn check_supported(plan: &EmissionPlan) -> Result<()> {
         {
             return Err(EncodeError::unsupported(
                 "an HF chroma-from-luma factor outside the interoperable signed-byte range",
+                "G.2.4",
+            ));
+        }
+        if group.blocks.iter().any(|block| block.hf_mul.get() > 256) {
+            return Err(EncodeError::unsupported(
+                "an HF quantizer multiplier above the interoperable 1..=256 BlockInfo range",
                 "G.2.4",
             ));
         }
@@ -382,23 +384,72 @@ fn emit_codestream_mode_inner(
         EmitMode::Store => BitWriter::new(),
         EmitMode::Count => BitWriter::counting(),
     };
-    write_image_headers_with_depth(
+    let ext = inner.extensions.as_deref();
+    let (img_w, img_h) = ext.map_or((geometry.width(), geometry.height()), |e| {
+        e.image_dimensions(geometry.width(), geometry.height())
+    });
+    let extra_channels = ext.map_or(&[][..], |e| e.extra_channels.as_slice());
+    let lf_fits_16bit = inner
+        .quantized
+        .lf_groups
+        .iter()
+        .flat_map(|group| (0..3).flat_map(|c| group.lf.plane(c).unwrap_or(&[])))
+        .all(|&sample| i16::try_from(sample).is_ok());
+    write_image_headers_full(
         &mut w,
-        geometry.width(),
-        geometry.height(),
+        img_w,
+        img_h,
         inner.spatial.frame.bits_per_sample,
+        lf_fits_16bit,
+        extra_channels,
     )?;
     // F.1: every frame starts on a byte boundary, so this division is exact.
     w.zero_pad_to_byte();
     let image_headers = w.bit_len() / 8;
 
-    write_frame_header(
+    if let Some(e) = ext {
+        for atlas in &e.patch_references {
+            features::write_patch_reference_frame(&mut w, atlas, extra_channels)?;
+        }
+    }
+    let var_frame_start_bits = w.bit_len();
+
+    let mut flags = if !inner.spatial.lf.adaptive_smoothing {
+        FLAG_SKIP_ADAPTIVE_LF_SMOOTHING
+    } else {
+        0
+    };
+    if ext.is_some_and(|e| !e.patches.is_empty()) {
+        flags |= FLAG_PATCHES;
+    }
+    if ext.is_some_and(|e| !e.splines.is_empty()) {
+        flags |= FLAG_SPLINES;
+    }
+    if ext.is_some_and(|e| e.noise.is_some()) {
+        flags |= FLAG_NOISE;
+    }
+    let upsampling = ext.map_or(1, |e| e.effective_upsampling());
+    let default_two_pass_shift = [2u8];
+    let pass_shifts: &[u8] = match (inner.spatial.frame.num_passes, ext) {
+        (1, _) => &[],
+        (_, Some(e)) if !e.pass_shifts.is_empty() => &e.pass_shifts,
+        _ => &default_two_pass_shift,
+    };
+
+    write_vardct_frame_header(
         &mut w,
-        inner.spatial.quantizer.x_qm_scale.get(),
-        inner.spatial.quantizer.b_qm_scale.get(),
-        inner.spatial.restoration,
+        &VardctFrameHeaderSpec {
+            x_qm_scale: inner.spatial.quantizer.x_qm_scale.get(),
+            b_qm_scale: inner.spatial.quantizer.b_qm_scale.get(),
+            restoration: inner.spatial.restoration,
+            flags,
+            upsampling,
+            num_extra: extra_channels.len(),
+            num_passes: inner.spatial.frame.num_passes,
+            pass_shifts,
+        },
     )?;
-    let frame_header_bits = w.bit_len() - image_headers * 8;
+    let frame_header_bits = w.bit_len() - var_frame_start_bits;
 
     let store = write_frame_body(inner, &geometry, mode, executor)?;
     let lengths = store.lengths();
@@ -460,16 +511,21 @@ fn write_frame_body(
     mode: EmitMode,
     executor: &crate::EncodeExecutor,
 ) -> Result<SectionStore> {
-    let orders = OrderTables::from_order_set(
-        &plan
+    let num_passes = usize::try_from(plan.spatial.frame.num_passes).unwrap_or(1);
+    let mut pass_orders = Vec::with_capacity(num_passes);
+    let mut prepared_passes = Vec::with_capacity(num_passes);
+    for p in 0..num_passes {
+        let pass_plan = plan
             .entropy
             .passes
-            .first()
-            .ok_or_else(|| EncodeError::unsupported("a frame with no pass", "F.6"))?
-            .orders,
-    );
-    let prepared = prepare_pass_groups(plan, geometry, &orders, executor)?;
-    let tables = &prepared.tables;
+            .get(p)
+            .ok_or_else(|| EncodeError::unsupported("a frame with missing pass", "F.6"))?;
+        let orders = OrderTables::from_order_set(&pass_plan.orders);
+        let p_u32 = u32::try_from(p).unwrap_or(0);
+        let prepared = prepare_pass_groups(plan, geometry, p_u32, &orders, executor)?;
+        pass_orders.push(orders);
+        prepared_passes.push(prepared);
+    }
 
     let mut store = match mode {
         EmitMode::Store => SectionStore::new(),
@@ -477,16 +533,18 @@ fn write_frame_body(
     };
     let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
     let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
-    diagnostics::note_sections(plan.sections.kinds.len(), n_lf, n_pg);
+    diagnostics::note_sections(plan.sections.kinds.len(), n_lf, n_pg * num_passes);
     if geometry.is_single_section() {
         let mut body = match mode {
             EmitMode::Store => BitWriter::new(),
             EmitMode::Count => BitWriter::counting(),
         };
-        write_lf_global(plan, &mut body)?;
+        write_lf_global(plan, geometry, &mut body)?;
         write_lf_group(plan, geometry, LfGroupId::new(0), &mut body)?;
-        write_hf_global(plan, geometry, tables, &mut body)?;
-        prepared.write_pass_group(plan, geometry, &orders, 0, &mut body)?;
+        write_hf_global(plan, geometry, &prepared_passes, &mut body)?;
+        if let (Some(orders), Some(prepared)) = (pass_orders.first(), prepared_passes.first()) {
+            prepared.write_pass_group(plan, geometry, orders, 0, 0, &mut body)?;
+        }
         body.zero_pad_to_byte();
         if mode == EmitMode::Store {
             store.push(body.into_bytes());
@@ -496,30 +554,34 @@ fn write_frame_body(
         return Ok(store);
     }
 
-    // LfGlobal is written serially; every other section -- the LF groups,
-    // HfGlobal and the pass groups -- is independent given the plan and the
-    // entropy tables, so they all go through ONE ordered map (Phase 42) and are
-    // reduced in TOC index order. Before Phase 42 the LF groups (two on a
-    // 4 MP frame, ~10 ms each) and HfGlobal (serial, ~4 ms) ran as their own
-    // barriers and left most workers idle; now they overlap with the pass
-    // groups. The bytes are identical: each section body is a pure function
-    // of the plan and tables, and the reduction order is the TOC order.
     store_push(
         &mut store,
         mode,
-        section_result(mode, |w| write_lf_global(plan, w))?,
+        section_result(mode, |w| write_lf_global(plan, geometry, w))?,
     );
 
-    let parts = crate::resources::ordered_map_with(n_lf + 1 + n_pg, executor, |index| {
+    let total_pg = n_pg.saturating_mul(num_passes);
+    let parts = crate::resources::ordered_map_with(n_lf + 1 + total_pg, executor, |index| {
         if index < n_lf {
             let id = LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX));
             section_result(mode, |w| write_lf_group(plan, geometry, id, w))
         } else if index == n_lf {
-            section_result(mode, |w| write_hf_global(plan, geometry, tables, w))
-        } else {
-            let group = u64::try_from(index - n_lf - 1).unwrap_or(u64::MAX);
             section_result(mode, |w| {
-                prepared.write_pass_group(plan, geometry, &orders, group, w)
+                write_hf_global(plan, geometry, &prepared_passes, w)
+            })
+        } else {
+            let pg_linear = index - n_lf - 1;
+            let pass_idx = pg_linear / n_pg.max(1);
+            let group = u64::try_from(pg_linear % n_pg.max(1)).unwrap_or(u64::MAX);
+            let pass_u32 = u32::try_from(pass_idx).unwrap_or(0);
+            let orders = pass_orders
+                .get(pass_idx)
+                .ok_or_else(|| EncodeError::unsupported("pass index out of bounds", "G.4"))?;
+            let prepared = prepared_passes
+                .get(pass_idx)
+                .ok_or_else(|| EncodeError::unsupported("pass index out of bounds", "G.4"))?;
+            section_result(mode, |w| {
+                prepared.write_pass_group(plan, geometry, orders, pass_u32, group, w)
             })
         }
     })?;
@@ -640,12 +702,25 @@ fn write_hf_block_context(model: &HfBlockContextPlan, w: &mut BitWriter) -> Resu
 // G.1 — LfGlobal
 // ---------------------------------------------------------------------------
 
-fn write_lf_global(plan: &EmissionPlan, w: &mut BitWriter) -> Result<()> {
-    // Table G.1's flag-guarded rows (patches, splines, noise) are all absent:
-    // the frame header wrote `flags` with none of them set.
+fn write_lf_global(
+    plan: &EmissionPlan,
+    geometry: &VardctGeometry,
+    w: &mut BitWriter,
+) -> Result<()> {
+    let ext = plan.extensions.as_deref();
+    if let Some(e) = ext {
+        if !e.patches.is_empty() {
+            features::write_patches_bundle(w, &e.patches, &e.extra_channels)?;
+        }
+        if !e.splines.is_empty() {
+            features::write_splines_bundle(w, &e.splines)?;
+        }
+        if let Some(ref noise) = e.noise {
+            features::write_noise_params(w, noise)?;
+        }
+    }
 
-    // G.1.2 LfChannelDequantization: the Table G.2 defaults, which is what
-    // `check_supported` pinned `LfDecision` to.
+    // G.1.2 LfChannelDequantization: the Table G.2 defaults.
     w.write_bool(true);
 
     // I.2.1 Quantizer.
@@ -657,10 +732,6 @@ fn write_lf_global(plan: &EmissionPlan, w: &mut BitWriter) -> Result<()> {
 
     write_hf_block_context(&plan.entropy.block_context, w)?;
 
-    // I.2.3 LfChannelCorrelation. Slice 15 searches the two biased u8 factors
-    // while keeping the divisor and base correlations at their defaults. The
-    // latter therefore have exact binary16 spellings: +0 is 0x0000 and +1 is
-    // 0x3c00. `check_supported` rejects any other base before bits are written.
     let corr = plan.spatial.lf.correlation;
     if corr == LfCorrelationDecision::default() {
         w.write_bool(true);
@@ -673,11 +744,26 @@ fn write_lf_global(plan: &EmissionPlan, w: &mut BitWriter) -> Result<()> {
         w.write_bits(8, u32::from(corr.b_factor_lf))?;
     }
 
-    // G.1.3 GlobalModular: the leading Bool() is read whatever the channel
-    // count, and then a sub-bitstream over `num_extra == 0` channels, which
-    // H.1 says is not read at all.
+    // G.1.3 GlobalModular: leading Bool() (`have_global_tree = false`), followed
+    // by the GlobalModular sub-bitstream over `num_extra` channels.
     w.write_bool(false);
-    write_modular_stream(w, &[])?;
+    let extra_planes = ext.map_or(&[][..], |e| e.extra_planes.as_slice());
+    if extra_planes.is_empty() {
+        write_modular_stream(w, &[])?;
+    } else if geometry.width() <= geometry.group_dim() && geometry.height() <= geometry.group_dim()
+    {
+        let channels: Vec<OutChannel<'_>> = extra_planes
+            .iter()
+            .map(|samples| OutChannel {
+                width: geometry.width(),
+                height: geometry.height(),
+                samples,
+            })
+            .collect();
+        write_modular_stream(w, &channels)?;
+    } else {
+        features::write_empty_global_modular_header(w)?;
+    }
     Ok(())
 }
 
@@ -789,14 +875,115 @@ fn write_lf_group(
 // G.3 — HfGlobal
 // ---------------------------------------------------------------------------
 
+fn write_f16_scaled(w: &mut BitWriter, val: f64, scale: f64) -> Result<()> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "wire F16() parameters are converted via f32_to_f16_bits"
+    )]
+    let wire = (val / scale) as f32;
+    w.write_f16(wire).map_err(EncodeError::from)
+}
+
+fn write_dct_params_3xn(w: &mut BitWriter, rows: &[Vec<f64>; 3]) -> Result<()> {
+    let n = rows.first().map_or(0, Vec::len);
+    if !(1..=16).contains(&n) || rows.iter().any(|r| r.len() != n) {
+        return Err(EncodeError::ValueOutOfRange {
+            what: "dequant num_params",
+            value: i64::try_from(n).unwrap_or(i64::MAX),
+        });
+    }
+    w.write_bits(4, u32::try_from(n - 1).unwrap_or(0))?;
+    for row in rows {
+        for (i, &val) in row.iter().enumerate() {
+            write_f16_scaled(w, val, if i == 0 { 64.0 } else { 1.0 })?;
+        }
+    }
+    Ok(())
+}
+
+fn write_dequant_matrices(
+    dm: Option<&jpxl_core::dequant::DequantMatrices>,
+    w: &mut BitWriter,
+) -> Result<()> {
+    use jpxl_core::dequant::{EncodingMode, default_params};
+    let Some(dm) = dm else {
+        w.write_bool(true);
+        return Ok(());
+    };
+    let all_def = (0..jpxl_core::varblock::NUM_DEQUANT_MATRICES)
+        .all(|idx| matches!((dm.params(idx), default_params(idx)), (Ok(a), Ok(b)) if *a == b));
+    if all_def {
+        w.write_bool(true);
+        return Ok(());
+    }
+
+    w.write_bool(false);
+    for index in 0..jpxl_core::varblock::NUM_DEQUANT_MATRICES {
+        let entry = dm
+            .params(index)
+            .map_err(|_| EncodeError::unsupported("missing I.2.4 entry", "I.2.4"))?;
+        if let Ok(def) = default_params(index)
+            && *entry == def
+        {
+            w.write_bits(3, EncodingMode::Library as u32)?;
+            continue;
+        }
+        w.write_bits(3, entry.mode() as u32)?;
+        match entry.mode() {
+            EncodingMode::Library => {}
+            EncodingMode::Hornuss | EncodingMode::Dct2 => {
+                for row in entry.mode_params() {
+                    for &val in row {
+                        write_f16_scaled(w, val, 64.0)?;
+                    }
+                }
+            }
+            EncodingMode::Dct4 => {
+                for row in entry.mode_params() {
+                    for &val in row {
+                        write_f16_scaled(w, val, 64.0)?;
+                    }
+                }
+                write_dct_params_3xn(w, entry.dct_params())?;
+            }
+            EncodingMode::Dct4x8 => {
+                for row in entry.mode_params() {
+                    for &val in row {
+                        write_f16_scaled(w, val, 1.0)?;
+                    }
+                }
+                write_dct_params_3xn(w, entry.dct_params())?;
+            }
+            EncodingMode::Afv => {
+                for row in entry.mode_params() {
+                    for (i, &val) in row.iter().enumerate() {
+                        write_f16_scaled(w, val, if i < 6 { 64.0 } else { 1.0 })?;
+                    }
+                }
+                write_dct_params_3xn(w, entry.dct_params())?;
+                write_dct_params_3xn(w, entry.dct4x4_params())?;
+            }
+            EncodingMode::Dct => {
+                write_dct_params_3xn(w, entry.dct_params())?;
+            }
+            EncodingMode::Raw => {
+                return Err(EncodeError::unsupported(
+                    "RAW dequantization matrix emission",
+                    "I.2.4",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_hf_global(
     plan: &EmissionPlan,
     geometry: &VardctGeometry,
-    tables: &EntropyTables,
+    prepared_passes: &[PreparedPassGroups],
     w: &mut BitWriter,
 ) -> Result<()> {
-    // I.2.4: one Bool() selects the whole I.2.5 default table.
-    w.write_bool(true);
+    write_dequant_matrices(plan.spatial.dequant_matrices.as_deref(), w)?;
 
     // I.2.6: num_hf_presets = u(ceil(log2(num_groups))) + 1.
     let bits = ceil_log2(geometry.num_groups().max(1));
@@ -804,18 +991,17 @@ fn write_hf_global(
 
     // I.3 HfPass, once per pass.
     for pass in 0..plan.spatial.frame.num_passes {
+        let p_idx = usize::try_from(pass).unwrap_or(usize::MAX);
         let entropy_pass = plan
             .entropy
             .passes
-            .get(usize::try_from(pass).unwrap_or(usize::MAX))
-            .or_else(|| plan.entropy.passes.first())
-            .ok_or_else(|| EncodeError::unsupported("a frame with no pass", "F.6"))?;
-        // I.3.1: used_orders, and the F.3.2 permutation stream when any Order
-        // ID carries a custom order.
+            .get(p_idx)
+            .ok_or_else(|| EncodeError::unsupported("a frame with missing pass", "F.6"))?;
+        let prepared = prepared_passes
+            .get(p_idx)
+            .ok_or_else(|| EncodeError::unsupported("missing prepared pass tables", "I.3"))?;
         write_hf_coeff_orders(entropy_pass, w)?;
-        // I.3.3: the pre-clustered distributions, read here and used by every
-        // pass group of this pass.
-        tables.write_bundle(w)?;
+        prepared.tables.write_bundle(w)?;
     }
     Ok(())
 }
@@ -952,22 +1138,64 @@ fn write_hf_coeff_orders(
         }
     }
 
-    // One self-contained stream: bundle, then the ANS payload — the encoder
-    // half of `SymbolDecoder::open` / `read_uint`* / `finish`.
+    // One self-contained stream: trial single-cluster and per-context Prefix vs
+    // ANS bundles over the Lehmer sequence and emit the shortest encoding.
     let mut census = TokenCensus::new(PERMUTATION_NUM_DIST)?;
     for &(context, value) in &symbols {
         census.record(context, value)?;
     }
-    let context_map = ContextMap::identity(PERMUTATION_NUM_DIST)?;
-    let configs = vec![HybridUintConfig::new(4, 2, 0)?; PERMUTATION_NUM_DIST];
-    let encoder_plan = EncoderPlan::clustered(context_map, CodingMode::Ans, configs)?;
-    let tables = EntropyTables::build(&encoder_plan, &census)?;
-    tables.write_bundle(w)?;
-    let mut encoder = SymbolEncoder::new(&tables);
-    for &(context, value) in &symbols {
-        encoder.push_uint(context, value)?;
+    if symbols.is_empty() {
+        census.record(0, 0)?;
     }
-    encoder.write_stream(w)?;
+    let candidate_maps = [
+        ContextMap::new(vec![0u8; PERMUTATION_NUM_DIST])?,
+        ContextMap::identity(PERMUTATION_NUM_DIST)?,
+    ];
+    let candidate_modes = [CodingMode::Prefix, CodingMode::Ans];
+    let candidate_confs = [
+        HybridUintConfig::new(4, 2, 0)?,
+        HybridUintConfig::new(2, 0, 0)?,
+        HybridUintConfig::new(0, 0, 0)?,
+    ];
+    let mut best_stream: Option<BitWriter> = None;
+    for cmap in &candidate_maps {
+        for &mode in &candidate_modes {
+            for &conf in &candidate_confs {
+                let configs = vec![conf; cmap.num_clusters()];
+                let Ok(encoder_plan) = EncoderPlan::clustered(cmap.clone(), mode, configs) else {
+                    continue;
+                };
+                let Ok(tables) = EntropyTables::build(&encoder_plan, &census) else {
+                    continue;
+                };
+                let mut probe = BitWriter::new();
+                if tables.write_bundle(&mut probe).is_err() {
+                    continue;
+                }
+                let mut encoder = SymbolEncoder::new(&tables);
+                let mut ok = true;
+                for &(context, value) in &symbols {
+                    if encoder.push_uint(context, value).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || encoder.write_stream(&mut probe).is_err() {
+                    continue;
+                }
+                if best_stream
+                    .as_ref()
+                    .is_none_or(|b| probe.bit_len() < b.bit_len())
+                {
+                    best_stream = Some(probe);
+                }
+            }
+        }
+    }
+    let chosen = best_stream.ok_or_else(|| {
+        EncodeError::unsupported("no legal entropy encoding for HfCoeffOrder", "F.3.2")
+    })?;
+    w.append_writer(&chosen)?;
     Ok(())
 }
 
@@ -975,45 +1203,120 @@ fn write_hf_coeff_orders(
 // G.4 — PassGroup
 // ---------------------------------------------------------------------------
 
+#[must_use]
+pub fn pass_slice_for(plan: &EmissionPlan, pass: u32) -> PassSlice {
+    if plan.spatial.frame.num_passes <= 1 {
+        return PassSlice::All;
+    }
+    let shift = plan
+        .extensions
+        .as_deref()
+        .and_then(|e| e.pass_shifts.first().copied())
+        .unwrap_or(2)
+        .clamp(1, 3);
+    if pass == 0 {
+        PassSlice::Coarse { shift }
+    } else {
+        PassSlice::Refinement { shift }
+    }
+}
+
+/// Writes G.4.2 Modular group extra-channel rectangles for `(pass, group)`.
+fn write_pass_group_extra_channels(
+    plan: &EmissionPlan,
+    geometry: &VardctGeometry,
+    pass: u32,
+    group: u64,
+    w: &mut BitWriter,
+) -> Result<()> {
+    let Some(ext) = plan.extensions.as_deref() else {
+        return write_modular_stream(w, &[]);
+    };
+    if ext.extra_planes.is_empty() {
+        return write_modular_stream(w, &[]);
+    }
+    // Small frames (`<= group_dim` on both axes) already emitted all extra
+    // channels in `GlobalModular`; multi-pass streams with `num_ds == 0` emit
+    // extra channels only in the final pass (`pass + 1 == num_passes`).
+    if (geometry.width() <= geometry.group_dim() && geometry.height() <= geometry.group_dim())
+        || pass + 1 != plan.spatial.frame.num_passes
+    {
+        return write_modular_stream(w, &[]);
+    }
+    let rect = geometry
+        .group_rect(group)
+        .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4.2"))?;
+    let fw = geometry.width() as usize;
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+    let mut sub_planes: Vec<Vec<i32>> = Vec::with_capacity(ext.extra_planes.len());
+    for full in &ext.extra_planes {
+        let mut sub = vec![0i32; rw.saturating_mul(rh)];
+        for ry in 0..rh {
+            let src_start = (rect.y0 as usize + ry)
+                .saturating_mul(fw)
+                .saturating_add(rect.x0 as usize);
+            if let (Some(dst), Some(src)) = (
+                sub.get_mut(ry * rw..(ry + 1) * rw),
+                full.get(src_start..src_start + rw),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        sub_planes.push(sub);
+    }
+    let channels: Vec<OutChannel<'_>> = sub_planes
+        .iter()
+        .map(|samples| OutChannel {
+            width: rect.width,
+            height: rect.height,
+            samples,
+        })
+        .collect();
+    write_modular_stream(w, &channels)
+}
+
 #[cfg(not(feature = "hf-token-tape"))]
 fn write_pass_group(
     plan: &EmissionPlan,
     geometry: &VardctGeometry,
     orders: &OrderTables,
     tables: &EntropyTables,
+    pass: u32,
     group: u64,
     w: &mut BitWriter,
 ) -> Result<()> {
-    // I.4: hfp is `u(ceil(log2(num_hf_presets)))`, zero bits at one preset.
     let bits = ceil_log2(u64::from(plan.entropy.num_hf_presets.max(1)));
-    let hfp = group_hfp(plan, group)?;
+    let hfp = group_hfp(plan, pass, group)?;
     w.write_bits(bits, hfp)?;
 
-    let (walk, varblocks) = pass_group_walk(plan, geometry, orders, group)?;
+    let (walk, varblocks) = pass_group_walk(plan, geometry, orders, pass, group)?;
+    let slice = pass_slice_for(plan, pass);
     let mut sink = SymbolSinkAdapter {
         encoder: SymbolEncoder::new(tables),
         error: None,
     };
-    walk_pass_group(&walk, &varblocks, &mut sink).map_err(EncodeError::Plan)?;
+    walk_pass_group_sliced(&walk, &varblocks, slice, &mut sink).map_err(EncodeError::Plan)?;
     if let Some(error) = sink.error {
         return Err(EncodeError::from(error));
     }
     sink.encoder.write_stream(w)?;
 
-    // G.4.2 modular group data: no remaining channels, so nothing.
-    write_modular_stream(w, &[])?;
+    write_pass_group_extra_channels(plan, geometry, pass, group, w)?;
     Ok(())
 }
 
-/// I.4's `hfp` for one pass group, from the plan's assignment table.
-fn group_hfp(plan: &EmissionPlan, group: u64) -> Result<u32> {
-    let pass = plan
+/// I.4's `hfp` for one pass group, from the pass's assignment table.
+fn group_hfp(plan: &EmissionPlan, pass: u32, group: u64) -> Result<u32> {
+    let p_idx = usize::try_from(pass).unwrap_or(0);
+    let pass_plan = plan
         .entropy
         .passes
-        .first()
+        .get(p_idx)
+        .or_else(|| plan.entropy.passes.first())
         .ok_or_else(|| EncodeError::unsupported("a frame with no pass", "F.6"))?;
     let index = usize::try_from(group).unwrap_or(usize::MAX);
-    let preset = pass
+    let preset = pass_plan
         .group_presets
         .get(index)
         .ok_or_else(|| EncodeError::unsupported("a group past the preset table", "I.4"))?;
@@ -1070,6 +1373,7 @@ fn pass_group_walk<'a>(
     plan: &'a EmissionPlan,
     geometry: &VardctGeometry,
     orders: &'a OrderTables,
+    pass: u32,
     group: u64,
 ) -> Result<(PassGroupWalk<'a>, Vec<WalkVarblock<'a>>)> {
     let rect = geometry
@@ -1155,7 +1459,7 @@ fn pass_group_walk<'a>(
         });
     }
 
-    let hfp = u64::from(group_hfp(plan, group)?);
+    let hfp = u64::from(group_hfp(plan, pass, group)?);
     let nb_block_ctx = plan.entropy.block_context.nb_block_ctx();
     // I.4: `offset = 495 * nb_block_ctx * hfp`.
     let offset = 495u64.saturating_mul(nb_block_ctx).saturating_mul(hfp);
@@ -1192,17 +1496,30 @@ pub fn walk_frame(
     geometry: &VardctGeometry,
     sink: &mut impl HfEventSink,
 ) -> Result<()> {
+    walk_pass(plan, geometry, 0, sink)
+}
+
+/// Drives every I.4 event of `pass` (`0..num_passes`) through `sink`.
+pub fn walk_pass(
+    plan: &EmissionPlan,
+    geometry: &VardctGeometry,
+    pass: u32,
+    sink: &mut impl HfEventSink,
+) -> Result<()> {
+    let p_idx = usize::try_from(pass).unwrap_or(0);
     let orders = OrderTables::from_order_set(
         &plan
             .entropy
             .passes
-            .first()
+            .get(p_idx)
+            .or_else(|| plan.entropy.passes.first())
             .ok_or_else(|| EncodeError::unsupported("a frame with no pass", "F.6"))?
             .orders,
     );
+    let slice = pass_slice_for(plan, pass);
     for group in 0..geometry.num_groups() {
-        let (walk, varblocks) = pass_group_walk(plan, geometry, &orders, group)?;
-        walk_pass_group(&walk, &varblocks, sink).map_err(EncodeError::Plan)?;
+        let (walk, varblocks) = pass_group_walk(plan, geometry, &orders, pass, group)?;
+        walk_pass_group_sliced(&walk, &varblocks, slice, sink).map_err(EncodeError::Plan)?;
     }
     Ok(())
 }
@@ -1241,15 +1558,28 @@ pub fn census_frame_with_executor(
     geometry: &VardctGeometry,
     executor: &crate::EncodeExecutor,
 ) -> Result<CensusSink> {
+    census_pass_with_executor(plan, geometry, 0, executor)
+}
+
+/// Counts every I.4 event of `pass` (`0..num_passes`) on `executor`.
+pub fn census_pass_with_executor(
+    plan: &EmissionPlan,
+    geometry: &VardctGeometry,
+    pass: u32,
+    executor: &crate::EncodeExecutor,
+) -> Result<CensusSink> {
     let contexts = usize::try_from(plan_pre_contexts(plan)).unwrap_or(0);
+    let p_idx = usize::try_from(pass).unwrap_or(0);
     let orders = OrderTables::from_order_set(
         &plan
             .entropy
             .passes
-            .first()
+            .get(p_idx)
+            .or_else(|| plan.entropy.passes.first())
             .ok_or_else(|| EncodeError::unsupported("a frame with no pass", "F.6"))?
             .orders,
     );
+    let slice = pass_slice_for(plan, pass);
     let n_groups = usize::try_from(geometry.num_groups()).unwrap_or(0);
     let workers = executor.resources().workers_for(n_groups).max(1);
     let chunk = n_groups.div_ceil(workers);
@@ -1259,8 +1589,9 @@ pub fn census_frame_with_executor(
         let end = start.saturating_add(chunk).min(n_groups);
         for index in start..end {
             let group = u64::try_from(index).unwrap_or(u64::MAX);
-            let (walk, varblocks) = pass_group_walk(plan, geometry, &orders, group)?;
-            walk_pass_group(&walk, &varblocks, &mut census).map_err(EncodeError::Plan)?;
+            let (walk, varblocks) = pass_group_walk(plan, geometry, &orders, pass, group)?;
+            walk_pass_group_sliced(&walk, &varblocks, slice, &mut census)
+                .map_err(EncodeError::Plan)?;
         }
         Ok::<_, EncodeError>(census)
     })?;
@@ -1329,62 +1660,66 @@ impl PreparedPassGroups {
         plan: &EmissionPlan,
         geometry: &VardctGeometry,
         orders: &OrderTables,
+        pass: u32,
         group: u64,
         w: &mut BitWriter,
     ) -> Result<()> {
         #[cfg(feature = "hf-token-tape")]
         {
-            let _ = (geometry, orders);
+            let _ = orders;
             let tape = usize::try_from(group)
                 .ok()
                 .and_then(|index| self.tapes.get(index))
                 .ok_or_else(|| {
                     EncodeError::unsupported("a pass group without a recorded token tape", "G.4")
                 })?;
-            write_pass_group_from_tape(plan, tape, &self.tables, group, w)
+            write_pass_group_from_tape(plan, geometry, tape, &self.tables, pass, group, w)
         }
         #[cfg(not(feature = "hf-token-tape"))]
         {
-            write_pass_group(plan, geometry, orders, &self.tables, group, w)
+            write_pass_group(plan, geometry, orders, &self.tables, pass, group, w)
         }
     }
 }
 
 /// Builds the entropy tables (and, with `hf-token-tape`, the token tapes) for
-/// every pass group.
+/// every pass group of `pass`.
 fn prepare_pass_groups(
     plan: &EmissionPlan,
     geometry: &VardctGeometry,
+    pass: u32,
     orders: &OrderTables,
     executor: &crate::EncodeExecutor,
 ) -> Result<PreparedPassGroups> {
     #[cfg(feature = "hf-token-tape")]
     {
-        record_pass_group_tapes(plan, geometry, orders, executor)
+        record_pass_group_tapes(plan, geometry, pass, orders, executor)
     }
     #[cfg(not(feature = "hf-token-tape"))]
     {
         Ok(PreparedPassGroups {
-            tables: build_entropy_tables(plan, geometry, orders, executor)?,
+            tables: build_entropy_tables(plan, geometry, pass, orders, executor)?,
         })
     }
 }
 
-/// The plan's clustering and hybrid-uint choices as an [`EncoderPlan`].
-fn encoder_plan_for(plan: &EmissionPlan) -> Result<EncoderPlan> {
-    let pass = plan
+/// The pass's clustering and hybrid-uint choices as an [`EncoderPlan`].
+fn encoder_plan_for(plan: &EmissionPlan, pass: u32) -> Result<EncoderPlan> {
+    let p_idx = usize::try_from(pass).unwrap_or(0);
+    let pass_plan = plan
         .entropy
         .passes
-        .first()
+        .get(p_idx)
+        .or_else(|| plan.entropy.passes.first())
         .ok_or_else(|| EncodeError::unsupported("a frame with no pass", "F.6"))?;
-    let clusters: Vec<u8> = pass
+    let clusters: Vec<u8> = pass_plan
         .distributions
         .context_map
         .iter()
         .map(|c| ClusterId::get(*c))
         .collect();
     let context_map = ContextMap::new(clusters)?;
-    let configs: Vec<HybridUintConfig> = pass
+    let configs: Vec<HybridUintConfig> = pass_plan
         .distributions
         .hybrid_uint
         .iter()
@@ -1403,20 +1738,16 @@ fn encoder_plan_for(plan: &EmissionPlan) -> Result<EncoderPlan> {
     )?)
 }
 
-/// One walk per pass group into a token tape (Phase 41): the walk's events
-/// are tokenized under their cluster's configuration as they arrive, counted
-/// per cluster for the tables, and kept for emission. Workers record disjoint
-/// contiguous group ranges; their counts are merged in worker order (integer
-/// sums, so any order gives the same tables) and their tapes concatenated in
-/// group order.
 #[cfg(feature = "hf-token-tape")]
 fn record_pass_group_tapes(
     plan: &EmissionPlan,
     geometry: &VardctGeometry,
+    pass: u32,
     orders: &OrderTables,
     executor: &crate::EncodeExecutor,
 ) -> Result<PreparedPassGroups> {
-    let encoder_plan = encoder_plan_for(plan)?;
+    let encoder_plan = encoder_plan_for(plan, pass)?;
+    let slice = pass_slice_for(plan, pass);
     let n_groups = usize::try_from(geometry.num_groups()).unwrap_or(0);
     let workers = executor.resources().workers_for(n_groups).max(1);
     let chunk = n_groups.div_ceil(workers);
@@ -1431,8 +1762,9 @@ fn record_pass_group_tapes(
             let mut tapes = Vec::with_capacity(end - start);
             for index in start..end {
                 let group = u64::try_from(index).unwrap_or(u64::MAX);
-                let (walk, varblocks) = pass_group_walk(plan, geometry, orders, group)?;
-                walk_pass_group(&walk, &varblocks, &mut sink).map_err(EncodeError::Plan)?;
+                let (walk, varblocks) = pass_group_walk(plan, geometry, orders, pass, group)?;
+                walk_pass_group_sliced(&walk, &varblocks, slice, &mut sink)
+                    .map_err(EncodeError::Plan)?;
                 if let Some(error) = sink.error {
                     return Err(EncodeError::from(error));
                 }
@@ -1461,9 +1793,33 @@ fn record_pass_group_tapes(
     );
     // The per-cluster alias tables (a few hundred clusters on a photograph)
     // build on the executor; each is a pure function of its own counts.
-    let tables = EntropyTables::build_from_token_counts_with(&encoder_plan, counts, |n, build| {
-        executor.map_ordered(n, build)
-    })?;
+    let total_tokens: usize = tapes.iter().map(TokenTape::len).sum();
+    let ans_tables =
+        EntropyTables::build_from_token_counts_with(&encoder_plan, counts.clone(), |n, build| {
+            executor.map_ordered(n, build)
+        })?;
+    let tables = if total_tokens < 4096 {
+        let mut prefix_plan = encoder_plan;
+        prefix_plan.mode = CodingMode::Prefix;
+        if let Ok(prefix_tables) = EntropyTables::build_from_token_counts(&prefix_plan, counts) {
+            let price = |tbl: &EntropyTables| -> Option<u64> {
+                let mut bw = BitWriter::counting();
+                tbl.write_bundle(&mut bw).ok()?;
+                for tape in &tapes {
+                    tape.write_stream(tbl, &mut bw).ok()?;
+                }
+                Some(bw.bit_len())
+            };
+            match (price(&prefix_tables), price(&ans_tables)) {
+                (Some(p_bits), Some(a_bits)) if p_bits < a_bits => prefix_tables,
+                _ => ans_tables,
+            }
+        } else {
+            ans_tables
+        }
+    } else {
+        ans_tables
+    };
     Ok(PreparedPassGroups { tables, tapes })
 }
 
@@ -1503,28 +1859,32 @@ impl HfEventSink for TapeSink<'_> {
 #[cfg(feature = "hf-token-tape")]
 fn write_pass_group_from_tape(
     plan: &EmissionPlan,
+    geometry: &VardctGeometry,
     tape: &TokenTape,
     tables: &EntropyTables,
+    pass: u32,
     group: u64,
     w: &mut BitWriter,
 ) -> Result<()> {
     let bits = ceil_log2(u64::from(plan.entropy.num_hf_presets.max(1)));
-    let hfp = group_hfp(plan, group)?;
+    let hfp = group_hfp(plan, pass, group)?;
     w.write_bits(bits, hfp)?;
     tape.write_stream(tables, w)?;
-    write_modular_stream(w, &[])?;
+    write_pass_group_extra_channels(plan, geometry, pass, group, w)?;
     Ok(())
 }
 
-/// Applies the plan's clustering and hybrid-uint choices to the frame's census.
+/// Applies the plan's clustering and hybrid-uint choices to the pass's census.
 #[cfg(not(feature = "hf-token-tape"))]
 fn build_entropy_tables(
     plan: &EmissionPlan,
     geometry: &VardctGeometry,
+    pass: u32,
     orders: &OrderTables,
     executor: &crate::EncodeExecutor,
 ) -> Result<EntropyTables> {
     let contexts = usize::try_from(plan_pre_contexts(plan)).unwrap_or(0);
+    let slice = pass_slice_for(plan, pass);
     let n_groups = usize::try_from(geometry.num_groups()).unwrap_or(0);
     let workers = executor.resources().workers_for(n_groups).max(1);
     let chunk = n_groups.div_ceil(workers);
@@ -1537,8 +1897,9 @@ fn build_entropy_tables(
         let end = start.saturating_add(chunk).min(n_groups);
         for index in start..end {
             let group = u64::try_from(index).unwrap_or(u64::MAX);
-            let (walk, varblocks) = pass_group_walk(plan, geometry, orders, group)?;
-            walk_pass_group(&walk, &varblocks, &mut sink).map_err(EncodeError::Plan)?;
+            let (walk, varblocks) = pass_group_walk(plan, geometry, orders, pass, group)?;
+            walk_pass_group_sliced(&walk, &varblocks, slice, &mut sink)
+                .map_err(EncodeError::Plan)?;
         }
         if let Some(error) = sink.error {
             return Err(EncodeError::from(error));
@@ -1549,7 +1910,7 @@ fn build_entropy_tables(
     for part in parts {
         counts.merge_from(part)?;
     }
-    let encoder_plan = encoder_plan_for(plan)?;
+    let encoder_plan = encoder_plan_for(plan, pass)?;
     Ok(EntropyTables::build(&encoder_plan, &counts)?)
 }
 
@@ -1595,6 +1956,7 @@ mod tests {
                 },
                 lf: LfDecision::vardct_neutral(),
                 restoration: RestorationDecision::default(),
+                dequant_matrices: None,
                 lf_groups: vec![LfGroupPlan {
                     id,
                     blocks: vec![VarblockDecision {
@@ -1823,11 +2185,18 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_lf_smoothing_is_refused_rather_than_left_uninverted() {
+    fn adaptive_lf_smoothing_is_accepted_and_non_neutral_channel_dequant_is_refused() {
         let mut plan = tiny_plan();
         plan.spatial_mut().lf.adaptive_smoothing = true;
+        assert!(check_supported(&plan).is_ok());
+        let validated = validate(plan).expect("valid plan");
+        let bytes = write_codestream(&validated).expect("codestream");
+        assert_eq!(bytes.get(..2), Some(&[0xFFu8, 0x0A][..]));
+
+        let mut bad = tiny_plan();
+        bad.spatial_mut().lf.channel_dequant = [1.0, 2.0, 1.0];
         assert!(matches!(
-            check_supported(&plan),
+            check_supported(&bad),
             Err(EncodeError::Unsupported {
                 clause: "G.1.2",
                 ..
@@ -1871,17 +2240,19 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_large_transform_is_refused() {
-        let mut plan = tiny_plan();
-        if let Some(group) = plan.spatial_mut().lf_groups.first_mut()
-            && let Some(block) = group.blocks.first_mut()
-        {
-            block.transform = TransformType::Dct64x64;
+    fn all_twenty_seven_table_i1_transforms_are_accepted() {
+        for transform in TransformType::ALL {
+            let mut plan = tiny_plan();
+            if let Some(group) = plan.spatial_mut().lf_groups.first_mut()
+                && let Some(block) = group.blocks.first_mut()
+            {
+                block.transform = transform;
+            }
+            assert!(
+                check_supported(&plan).is_ok(),
+                "{transform:?} must be accepted by check_supported"
+            );
         }
-        assert!(matches!(
-            check_supported(&plan),
-            Err(EncodeError::Unsupported { clause: "I.1", .. })
-        ));
     }
 
     /// F.3.2 forbids permuting the LLF prefix (`skip = size / 64`): those
