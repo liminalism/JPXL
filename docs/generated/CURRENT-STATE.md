@@ -435,7 +435,7 @@ Full tables, the model comparison and the donor-choice matrix: JPXL/docs/experim
 
 **supersedes** `@jpegxl-rs.observation.donor-weight-wins-at-low-rate-and-fades-2026-08-12/1` · **resolves** `@jpegxl-rs.question.which-perceptual-weight-crosses-the-cleanroom-line/2` · **derived_from** `@jpegxl-rs.observation.frequency-is-the-live-lever-csf-is-the-wrong-curve-2026-08-12/1` · **verified_by** `@jpegxl-rs.evidence.phase6-5-agreement-pass-2026-08-12/1`, `@jpegxl-rs.evidence.phase6-5-donor-implementation-2026-08-12/1`, `@jpegxl-rs.evidence.phase6-5-quality-screen-2026-08-12/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/csf.rs"` was matched by `c4bad248`, which touched `JPXL/crates/jpxl-encode-policy/src/csf.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#the-standards-own-dct8x8-matrix-donates-the-best-frequency-weight-yet-a-large-low-rate-win-fading-to-a-no-op-by-4-bpp-which-points-at-the-quantizer).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/csf.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/csf.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#the-standards-own-dct8x8-matrix-donates-the-best-frequency-weight-yet-a-large-low-rate-win-fading-to-a-no-op-by-4-bpp-which-points-at-the-quantizer).
 
 ### Peak-memory convention: JPXL sits between cjxl e7 and cjxl e9, and below e9 at 12 MP
 
@@ -481,7 +481,7 @@ Full report: JPXL/docs/experiments/2026-08-12-special-exact-distortion.md. Raw: 
 
 **supersedes** `@jpegxl-rs.observation.exact-sample-specials-honest-negative-2026-08-12/1` · **derived_from** `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` · **verified_by** `@jpegxl-rs.evidence.phase5p-distortion-proof-2026-08-12/1`, `@jpegxl-rs.evidence.phase5p-policy-decision-2026-08-12/1`, `@jpegxl-rs.evidence.phase5p-quality-screen-2026-08-12/1`, `@jpegxl-rs.evidence.phase5p-rate-oracle-2026-08-12/1`
 
-> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `cddce2b9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#exact-sample-domain-special-transforms-regress-quality-honest-negative-research-mode-removed).
+> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#exact-sample-domain-special-transforms-regress-quality-honest-negative-research-mode-removed).
 
 ### Flip-point fixtures and a dead-code bug
 
@@ -591,7 +591,7 @@ Streams whose LF-group control-image MA tree splits on an H.4.1 previous-channel
 
 **supersedes** `@jpegxl-rs.observation.jxl-oxide-previous-channel-properties-2026-08-17/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs"` was matched by `ddfd5b01`, which touched `JPXL/crates/jpxl-encode/src/vardct/modular_out.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#jxl-oxide-0126-misreads-h41-previous-channel-ma-tree-properties-fails-ans-final-state-check-djxl-and-jpxl-decode-read-them-per-the-clause).
+> **Stale** — `watches "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode/src/vardct/modular_out.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#jxl-oxide-0126-misreads-h41-previous-channel-ma-tree-properties-fails-ans-final-state-check-djxl-and-jpxl-decode-read-them-per-the-clause).
 
 ### K.2 upsampling exposes AFV dequant-weight transpose
 
@@ -874,7 +874,7 @@ Phase 5G promoted AQ Off, quant_lf 8, and no LF-fill after improving Butteraugli
 
 **supersedes** `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/10` · **derived_from** `@jpegxl-rs.observation.aq-field-is-a-net-perceptual-loss-2026-08-10/2` · **verified_by** `@jpegxl-rs.evidence.phase5a-aq-policy-gate-2026-08-11/2`, `@jpegxl-rs.evidence.phase5b-gaborish-negative-2026-08-11/2`, `@jpegxl-rs.evidence.phase5c-lf-hf-balance-2026-08-11/2`, `@jpegxl-rs.evidence.phase5d-fixed-cover-negative-2026-08-11/2`, `@jpegxl-rs.evidence.phase5e-epf-signalling-noop-2026-08-11/2`, `@jpegxl-rs.evidence.phase5f-oracle-gate-2026-08-11/1`, `@jpegxl-rs.evidence.phase5f-quality-regate-2026-08-11/2`, `@jpegxl-rs.evidence.phase5g-cjxl-equal-rate-anchors-2026-08-11/2`, `@jpegxl-rs.evidence.phase5g-corpus-matrix-2026-08-11/2`, `@jpegxl-rs.evidence.phase5g-target-default-2026-08-11/2`, `@jpegxl-rs.evidence.phase5h-quant-lf-tail-2026-08-11/1`, `@jpegxl-rs.evidence.phase5i-active-epf-activation-2026-08-11/1`, `@jpegxl-rs.evidence.phase5i-active-epf-promotion-2026-08-11/1`, `@jpegxl-rs.evidence.phase5i-active-epf-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5j-two-pass-error-implementation-2026-08-11/1`, `@jpegxl-rs.evidence.phase5j-two-pass-error-oracle-2026-08-11/1`, `@jpegxl-rs.evidence.phase5j-two-pass-error-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5k-active-epf-depth-policy-2026-08-11/1`, `@jpegxl-rs.evidence.phase5k-active-epf-depth-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5l-chroma-qm-policy-2026-08-11/1`, `@jpegxl-rs.evidence.phase5l-chroma-qm-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5l-chroma-qm-wire-2026-08-11/1`, `@jpegxl-rs.evidence.phase5m-spatial-epf-policy-2026-08-11/1`, `@jpegxl-rs.evidence.phase5m-spatial-epf-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5m-spatial-epf-wire-2026-08-11/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `cddce2b9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#active-epf-remains-production-special-transforms-need-a-better-selector).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#active-epf-remains-production-special-transforms-need-a-better-selector).
 
 ### Parallelizing the serial varblock render and linearization cut 12 MP quality wall 21%; ratio 3.11x -> 2.46x on the measuring host
 
@@ -1043,7 +1043,7 @@ The Phase 4J/5A 'AQ is a net loss' screens measured a lattice that rounded any c
 
 **supersedes** `@jpegxl-rs.observation.q3-per-block-fields-lose-on-a-fine-lattice-2026-08-18/1` · **derived_from** `@jpegxl-rs.observation.aq-field-is-a-net-perceptual-loss-2026-08-10/1`, `@jpegxl-rs.observation.q3-butteraugli-deficit-localisation-2026-08-18/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus).
 
 ### Q4: the writer spends 1.5-2.0x the cover proxy's residual bits with a stable DCT8 < DCT16 < DCT32 ordering; SSIMULACRA2 and Butteraugli diverge because JPXL's SSIMULACRA2-first policy accepts localised worst-case error that Butteraugli's max-norm and masking model punish
 
@@ -1093,7 +1093,7 @@ Against the 2026-09-02 all-knot oracle labels (qpv2-retrain-20260902/all-knot-la
 
 **derived_from** `@jpegxl-rs.assessment.two-probe-path-is-predictor-bound-2026-09-02/1`, `@jpegxl-rs.observation.contract-b-corrected-stop-trial-2026-09-02/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs"` was matched by `c849f214`, which touched `JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#qpv2-st-1-predicts-photos-too-fine-by-about-036-ln-effective-scale-at-targets-30-80-and-its-photo-loss-exponent-085-is-above-the-oracles-065).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#qpv2-st-1-predicts-photos-too-fine-by-about-036-ln-effective-scale-at-targets-30-80-and-its-photo-loss-exponent-085-is-above-the-oracles-065).
 
 ### Quality-corpus generator now provides 26 saturated and 25 gradient/banding families; locked holdout fixtures byte-unchanged
 
@@ -1310,7 +1310,7 @@ The stale Windows one-ULP divergence was reproduced on the current native Window
 
 **supersedes** `@jpegxl-rs.observation.windows-msvc-avx2-fallback-not-bit-identical-2026-08-18/2`
 
-> **Stale** — `watches "JPXL/crates/jpxl-core/src/color.rs"` was matched by `deed1f65`, which touched `JPXL/crates/jpxl-core/src/color.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#phase-q9-fixes-windows-avx2fallback-cube-root-determinism-without-moving-avx2-production-hashes).
+> **Stale** — `watches "JPXL/crates/jpxl-core/src/color.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-core/src/color.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#phase-q9-fixes-windows-avx2fallback-cube-root-determinism-without-moving-avx2-production-hashes).
 
 ### Both mandatory workspace gates are green tree-wide again: fmt --check and strict clippy
 

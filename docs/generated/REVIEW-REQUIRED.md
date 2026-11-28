@@ -135,12 +135,6 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
 
-### Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus
-
-`verified` · `@jpegxl-rs.observation.q3-per-block-fields-lose-on-a-fine-lattice-2026-08-18/2` · observation · **stale** · [Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus](CURRENT-STATE.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
-
 ### Q4: the writer spends 1.5-2.0x the cover proxy's residual bits with a stable DCT8 < DCT16 < DCT32 ordering; SSIMULACRA2 and Butteraugli diverge because JPXL's SSIMULACRA2-first policy accepts localised worst-case error that Butteraugli's max-norm and masking model punish
 
 `verified` · `@jpegxl-rs.observation.q4-rate-proxy-audit-and-metric-divergence-2026-08-18/3` · observation · **stale** · [Q4: the writer spends 1.5-2.0x the cover proxy's residual bits with a stable DCT8 < DCT16 < DCT32 ordering; SSIMULACRA2 and Butteraugli diverge because JPXL's SSIMULACRA2-first policy accepts localised worst-case error that Butteraugli's max-norm and masking model punish](CURRENT-STATE.md#q4-the-writer-spends-15-20x-the-cover-proxys-residual-bits-with-a-stable-dct8--dct16--dct32-ordering-ssimulacra2-and-butteraugli-diverge-because-jpxls-ssimulacra2-first-policy-accepts-localised-worst-case-error-that-butterauglis-max-norm-and-masking-model-punish)
@@ -285,41 +279,47 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "JPXL/crates/jpxl-encode-policy/tests/rate_proxy_audit.rs"` was matched by `5fd8e357`, which touched `JPXL/crates/jpxl-encode-policy/tests/rate_proxy_audit.rs`.
 
-### Prevalidated inline ANS slot lookup is byte-identical with a small consistent wall gain; retained
-
-`verified` · `@jpegxl-rs.observation.ans-slot-lookup-2026-09-01/1` · observation · **stale** · [Prevalidated inline ANS slot lookup is byte-identical with a small consistent wall gain; retained](CURRENT-STATE.md#prevalidated-inline-ans-slot-lookup-is-byte-identical-with-a-small-consistent-wall-gain-retained)
-
-**Cause** — `watches "JPXL/crates/jpxl-entropy/src/encode/ans.rs"` was matched by `b53da037`, which touched `JPXL/crates/jpxl-entropy/src/encode/ans.rs`.
-
 ### The standard's own DCT8x8 matrix donates the best frequency weight yet: a large low-rate win fading to a no-op by 4 bpp, which points at the quantizer
 
 `verified` · `@jpegxl-rs.observation.donor-weight-wins-at-low-rate-and-fades-2026-08-12/2` · observation · **stale** · [The standard's own DCT8x8 matrix donates the best frequency weight yet: a large low-rate win fading to a no-op by 4 bpp, which points at the quantizer](CURRENT-STATE.md#the-standards-own-dct8x8-matrix-donates-the-best-frequency-weight-yet-a-large-low-rate-win-fading-to-a-no-op-by-4-bpp-which-points-at-the-quantizer)
 
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/csf.rs"` was matched by `c4bad248`, which touched `JPXL/crates/jpxl-encode-policy/src/csf.rs`.
-
-### qpv2-st-1 predicts photos too fine by about 0.36 ln effective scale at targets 30-80, and its photo loss exponent (0.85) is above the oracle's (0.65)
-
-`verified` · `@jpegxl-rs.observation.qpv2-photo-low-target-bias-2026-09-02/1` · observation · **stale** · [qpv2-st-1 predicts photos too fine by about 0.36 ln effective scale at targets 30-80, and its photo loss exponent (0.85) is above the oracle's (0.65)](CURRENT-STATE.md#qpv2-st-1-predicts-photos-too-fine-by-about-036-ln-effective-scale-at-targets-30-80-and-its-photo-loss-exponent-085-is-above-the-oracles-065)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs"` was matched by `c849f214`, which touched `JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs`.
-
-### Active EPF remains production; special transforms need a better selector
-
-`verified` · `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` · observation · **stale** · [Active EPF remains production; special transforms need a better selector](CURRENT-STATE.md#active-epf-remains-production-special-transforms-need-a-better-selector)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `cddce2b9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/csf.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/csf.rs`.
 
 ### jxl-oxide 0.12.6 misreads H.4.1 previous-channel MA-tree properties (fails ANS final-state check); djxl and jpxl-decode read them per the clause
 
 `verified` · `@jpegxl-rs.observation.jxl-oxide-previous-channel-properties-2026-08-17/2` · observation · **stale** · [jxl-oxide 0.12.6 misreads H.4.1 previous-channel MA-tree properties (fails ANS final-state check); djxl and jpxl-decode read them per the clause](CURRENT-STATE.md#jxl-oxide-0126-misreads-h41-previous-channel-ma-tree-properties-fails-ans-final-state-check-djxl-and-jpxl-decode-read-them-per-the-clause)
 
-**Cause** — `watches "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs"` was matched by `ddfd5b01`, which touched `JPXL/crates/jpxl-encode/src/vardct/modular_out.rs`.
+**Cause** — `watches "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode/src/vardct/modular_out.rs`.
+
+### Active EPF remains production; special transforms need a better selector
+
+`verified` · `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` · observation · **stale** · [Active EPF remains production; special transforms need a better selector](CURRENT-STATE.md#active-epf-remains-production-special-transforms-need-a-better-selector)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
+
+### Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus
+
+`verified` · `@jpegxl-rs.observation.q3-per-block-fields-lose-on-a-fine-lattice-2026-08-18/2` · observation · **stale** · [Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus](CURRENT-STATE.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
+
+### qpv2-st-1 predicts photos too fine by about 0.36 ln effective scale at targets 30-80, and its photo loss exponent (0.85) is above the oracle's (0.65)
+
+`verified` · `@jpegxl-rs.observation.qpv2-photo-low-target-bias-2026-09-02/1` · observation · **stale** · [qpv2-st-1 predicts photos too fine by about 0.36 ln effective scale at targets 30-80, and its photo loss exponent (0.85) is above the oracle's (0.65)](CURRENT-STATE.md#qpv2-st-1-predicts-photos-too-fine-by-about-036-ln-effective-scale-at-targets-30-80-and-its-photo-loss-exponent-085-is-above-the-oracles-065)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/quality_predictor_v2.rs`.
 
 ### Phase Q9 fixes Windows AVX2/fallback cube-root determinism without moving AVX2 production hashes
 
 `verified` · `@jpegxl-rs.observation.windows-msvc-avx2-fallback-not-bit-identical-2026-08-18/3` · observation · **stale** · [Phase Q9 fixes Windows AVX2/fallback cube-root determinism without moving AVX2 production hashes](CURRENT-STATE.md#phase-q9-fixes-windows-avx2fallback-cube-root-determinism-without-moving-avx2-production-hashes)
 
-**Cause** — `watches "JPXL/crates/jpxl-core/src/color.rs"` was matched by `deed1f65`, which touched `JPXL/crates/jpxl-core/src/color.rs`.
+**Cause** — `watches "JPXL/crates/jpxl-core/src/color.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-core/src/color.rs`.
+
+### Prevalidated inline ANS slot lookup is byte-identical with a small consistent wall gain; retained
+
+`verified` · `@jpegxl-rs.observation.ans-slot-lookup-2026-09-01/1` · observation · **stale** · [Prevalidated inline ANS slot lookup is byte-identical with a small consistent wall gain; retained](CURRENT-STATE.md#prevalidated-inline-ans-slot-lookup-is-byte-identical-with-a-small-consistent-wall-gain-retained)
+
+**Cause** — `watches "JPXL/crates/jpxl-entropy/src/encode/ans.rs"` was matched by `b53da037`, which touched `JPXL/crates/jpxl-entropy/src/encode/ans.rs`.
 
 ## At risk (35)
 
@@ -381,7 +381,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `active` · `@jpegxl-rs.decision.ssimulacra2-is-the-primary-promotion-metric/1` · decision · **depth 1** · [Optimize for SSIMULACRA2 first; butteraugli becomes a secondary axis to refine later](DECISION-HISTORY.md#revision-1--optimize-for-ssimulacra2-first-butteraugli-becomes-a-secondary-axis-to-refine-later)
 
-**Via** `derived_from` → `@jpegxl-rs.observation.donor-weight-wins-at-low-rate-and-fades-2026-08-12/2` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/csf.rs"` was matched by `c4bad248`, which touched `JPXL/crates/jpxl-encode-policy/src/csf.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.observation.donor-weight-wins-at-low-rate-and-fades-2026-08-12/2` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/csf.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/csf.rs`.)
 
 ### Prevalidated ANS slot lookup preserved all 32 stream comparisons
 
@@ -471,7 +471,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `verified` · `@jpegxl-rs.observation.exact-sample-specials-honest-negative-2026-08-12/2` · observation · **depth 1** · [Exact sample-domain special transforms regress quality: honest negative, research mode removed](CURRENT-STATE.md#exact-sample-domain-special-transforms-regress-quality-honest-negative-research-mode-removed)
 
-**Via** `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `cddce2b9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.)
 
 ### Lambda×4 under trailing truncation is the first rate-aware quantizer operating point that improves SSIMULACRA2 while keeping butteraugli gain
 
