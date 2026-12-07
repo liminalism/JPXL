@@ -6001,6 +6001,9 @@ record jpegxl-rs.work.assert-perceptual-default-is-codec-free-2026-09-08/1 : wor
         `parity-oracle` never appears in a default or non-test feature, since that is
         the arm that would pull a third-party metric into a production build.
         """
+    trace [
+        "Reconciliation 2026-12-06: boundary.rs still asserts only the two older edges; no test pins jpxl-perceptual default-empty features; stays proposed."
+    ]
 }
 
 record jpegxl-rs.work.benchmark-post-remediation-ab/1 : work {
@@ -6018,6 +6021,21 @@ record jpegxl-rs.work.benchmark-post-remediation-ab/1 : work {
     note """
         Both arms must be decoded to pixels and scored by the same post-repair `ssimulacra2-jpxl-2` reference evaluator rather than comparing self-reported internal quality numbers across the `ssimulacra2-jpxl-1` -> `ssimulacra2-jpxl-2` metric bugfix boundary.
         """
+    trace [
+        "Run on a Windows checkout: test-set/quality-guard anchors are absent and quiet_ab.py needs taskset/fork/proc, so corpus and ABBA harness were rebuilt under .agent/scratch/ab-20261128.",
+        "Corpus: test-set paintings Lanczos-downscaled to 0.8/4.3/12 MP PPM, layout-dataset document pages, plus synthetic UI, 16-colour palette, line-art, 16-bit and RGBA sources made with ffmpeg.",
+        "CLI has no hybrid compare, max-error, patches, splines, noise, progressive, upsampling or RGBA switch; a scratch abtool binary links the CAND facade to reach them and to score hybrid.",
+        "abtool score reproduces jpxl-cand compare to four decimals on ssimulacra2-jpxl-2 and PSNR, so it scores both arms' djxl-decoded rasters in one pass.",
+        "Tracks 1, 2, 3, 5 ran in full; operator stopped Track 4 after six 6-thread cells, so 12 MP VarDCT, 1- and 4-thread speed stay unmeasured.",
+        "Track 1: CAND balanced costs about +25% BD-rate on photos and fast about +4% on ssimulacra2-jpxl-2; only line-art and UI sources improve.",
+        "CAND balanced --bpp 2.5..4.0 on photo-s2 and 3.0 on photo-m2 exits 0 with a 4-19 KB stream at PSNR 4-7 dB; three decoders agree.",
+        "Track 4 partial, pinned P-cores, 4.3 MP: CAND 3.95x slower Modular e1, 13x fixed and probe, 31x vardct-rate, 6.1x quality 85; peak RSS up 30-65%.",
+        "Track 3: 200 lossless encodes bit-exact; CAND bytes 0.91x at effort 1 to 0.78x at effort 9, but 2.3-3.6x slower at efforts 1-5.",
+        "Track 5: every Wave 8 stream decodes in djxl and jpxl, yet patches, splines, noise and progressive never beat off, and upsampling fills only 1/k^2 of the byte budget.",
+        "Raw JSONL, logs, harness and summary.md are under .agent/scratch/ab-20261128; acceptance checks left unverified because the speed check lacks its 12 MP VarDCT cells.",
+        "Reconciliation 2026-12-06: classifying against current code at HEAD f4d0969.",
+        "Reconciliation 2026-12-06: tracks 1,2,3,5 measured 2026-11-28 in scratch but no evidence records and track 4 speed cells incomplete, so acceptance stays unverified; stays proposed."
+    ]
     acceptance {
         check matched-rate-vardct-rd-curve {
             statement """
@@ -6283,12 +6301,15 @@ record jpegxl-rs.work.dispose-performance-md/2 : work {
 
 record jpegxl-rs.work.encoder-optimization-plan/1 : work {
     title "Encoder optimization plan of record"
-    state proposed
+    state completed
     intent """
         Authoritative plan for jpegxl-rs.track.encoder-optimization: execute Opt-F
         through Opt-P in after-order, supported by the static advisor assessment and
         the optimization decisions and gates.
         """
+    trace [
+        "Reconciliation 2026-12-06: all seven milestones Opt-F through Opt-P are completed in the ledger with verified evidence; PreparedSearch and parallel group emission confirmed in current code."
+    ]
     implements [
         @jpegxl-rs.decision.optimization-ordering,
         @jpegxl-rs.decision.optimization-pass-opened
@@ -7362,7 +7383,8 @@ record jpegxl-rs.work.jpeg-bitstream-recompression/1 : work {
         Phase A landed at commit c1cdbf5 (crate jpxl-jpeg): coefficient-level 10918-1 codec, bit-exact re-emission over the full 5,218-file Pol Art archive (5,217 identical; the one exception is a provably truncated file, typed-refused), typed refusal of arithmetic/hierarchical/lossless/12-bit, 34 crate tests. The load-bearing discovery for later phases: libjpeg's progressive AC EOB-run SPLITS are not derivable from coefficients and must be recorded and replayed (ScanSegment.eob_runs) - the jbrd carriage in Phases B/C must preserve this per-scan run-length record, exactly as 18181-2 s9.11's HuffmanCode/padding metadata anticipates. Phase B next: coefficient carriage into a YCbCr VarDCT frame; the encoder still lacks do_YCbCr/jpeg_upsampling/RAW-quant signalling (verified earlier), which is Phase B's first work item.
         """
     trace [
-        "2026-11-24: raw-autotune now waits on this for whole-library JPEG conversion; downstream entry point tracked as jpegxl-rs.work.jpeg-recompression-facade-api."
+        "2026-11-24: raw-autotune now waits on this for whole-library JPEG conversion; downstream entry point tracked as jpegxl-rs.work.jpeg-recompression-facade-api.",
+        "Reconciliation 2026-12-06: jpeg-recompression-plan.md still reads phase A landed, B-E not started; no jpxl-jpeg commits beyond Phase A packaging; stays active."
     ]
     acceptance {
         check phase-a-jpeg-codec-roundtrip {
@@ -7413,6 +7435,9 @@ record jpegxl-rs.work.jpeg-recompression-facade-api/1 : work {
     note """
         Requested by the owner on 2026-11-24 while scoping the OpenArc merge into raw-autotune (raw-autotune.decision.lossless-jpeg-recompression-belongs-in-jpxl in that ledger). It can only land once Phase C of the recompression work is in, when reconstruction is byte-exact. The caller-facing contract: EXIF, ICC and XMP stay inside the reconstruction data, so a downstream caller need not carry metadata separately.
         """
+    trace [
+        "Reconciliation 2026-12-06: jpxl facade lib.rs has no JPEG recompression entry point at HEAD f4d0969; work not started, stays proposed."
+    ]
     after [ @jpegxl-rs.work.jpeg-bitstream-recompression ]
     part_of [ @jpegxl-rs.track.vardct-encoder ]
     author "dk"
@@ -7857,6 +7882,9 @@ record jpegxl-rs.work.normative-layer-still-proposed-2026-09-08/1 : work {
         is already a decision.ledger-conventions to revise) and stop treating the gap as
         a defect.
         """
+    trace [
+        "Reconciliation 2026-12-06: spot-check of six constraints/decisions/policies shows all still proposed; the sweep has not happened; stays proposed."
+    ]
 }
 
 record jpegxl-rs.work.opt-benches-and-counters/1 : work {
@@ -8088,6 +8116,9 @@ record jpegxl-rs.work.optional-semantic-guidance-consumer/1 : work {
     note """
         This is a deferred quality-policy experiment, not the next speed checkpoint. Start only with a scene-labelled fixed-rate corpus. Keep semantic inference time outside encoder timing or report it separately. The absent-guidance path must remain byte-identical.
         """
+    trace [
+        "Reconciliation 2026-12-06: no semantic-guidance input exists in encoder or facade at HEAD f4d0969; work not started, stays proposed."
+    ]
     acceptance {
         check cost-accounting {
             statement """
@@ -8218,6 +8249,9 @@ record jpegxl-rs.work.pqc-one-shot-controller/3 : work {
     note """
         2026-08-25 update: open item (2), the saturated/banding corpus coverage gap, is closed on the GENERATION side at commit 6e13305 — the generator now provides 26 saturated and 25 gradient/banding-stress families (memo section 10 asks >= 25 per critical class), split-audited, sha256-idempotent, with the 13 locked holdout fixtures byte-unchanged (see @jpegxl-rs.observation.quality-corpus-critical-class-families-2026-08-25). The remaining steps on that item are the SSIMULACRA2 oracle-label sweeps over the 39 new families and a qpv2 retrain/gate on the widened coverage. Other open items stand: (1) the 12 MP wall anchor remains above the 2.0x matched-rate requirement (the quiet-host re-baseline in @jpegxl-rs.observation.pqc-wall-quiet-host-attribution-2026-08-25 shows the residual is fixed render/metric cost, not search); (3) achieved-score dips above the floor exist in both arms (pre-existing bounded-search artifact); (4) 108 unswept ext-polart images remain for future label runs (resumable). Reproduce: quality_oracle_labels.py sweep/labels, quality_predictor_v2.py train, one_shot_promotion_ab.py; artifacts kept in .agent/scratch/one-shot-qpv2-20260824/.
         """
+    trace [
+        "Reconciliation 2026-12-06: one-shot controller still default in policy crate, but open items in the record note (12 MP wall anchor, corpus retrain) are unresolved; stays active."
+    ]
     depends_on [ @jpegxl-rs.work.pqc-one-shot-pr0-hard-floor ]
     implements [ @jpegxl-rs.decision.perceptual-quality-contract/1 ]
     part_of [ @jpegxl-rs.track.perceptual-quality-controller/1 ]
@@ -10565,6 +10599,9 @@ record jpegxl-rs.work.stale-measurement-backlog-2026-09-08/1 : work {
         wall-anchors-after-2026-08-31-cuts (a brand-new unrelated file, bands.rs, re-staled
         both). All 36 at-risk records inherit from this set and clear when it does.
         """
+    trace [
+        "Reconciliation 2026-12-06: review queue still holds 52 stale records at HEAD f4d0969; no policy decision or re-measurement sweep has happened; stays proposed."
+    ]
 }
 
 record jpegxl-rs.work.text-aware-routing/1 : work {
@@ -10700,6 +10737,9 @@ record jpegxl-rs.work.text-aware-routing/4 : work {
     note """
         Operator directive 2026-08-30: text-aware processing is the next program. ZenJXL stays black-box (AGPL lineage). The competition is opt-in until routed-wall-bounded and the Contract-B screen pass.
         """
+    trace [
+        "Reconciliation 2026-12-06: --text-routing still opt-in in jpxl-cli; remaining default-on decision is the operator's and evidence is stale; stays active."
+    ]
     acceptance {
         check classifier-routes-corpus {
             statement """

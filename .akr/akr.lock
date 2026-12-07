@@ -2,11 +2,10 @@ akr-lock 0.1
 project jpegxl-rs
 
 build {
-    tool "akr 0.8.0"
+    tool "akr 0.8.2"
     grammar "0.1"
     vocabulary "0.3"
-    commit git:a7197cd959ef50eadf217ad6248fc34907eef694
-    source_graph "sha256:6451f610f59c3e06425afb3d2020f62354e1d70df038b152971464ed1d3e5915"
+    source_graph "sha256:f2d5ba20640b9a448ca1863dff7b95ac2f5ba4109cfd6d3934cdbca9a00042a9"
 }
 
 source ".akr/project.akr" {
@@ -30,8 +29,8 @@ source ".akr/records/jpegxl-rs/decisions.akr" {
 }
 
 source ".akr/records/jpegxl-rs/evidence.akr" {
-    hash "sha256:28abde67792cec50c5801a37a74642df5193f670315d22a68088d61f424f8777"
-    records 665
+    hash "sha256:78b999cbe14cd920b93aa2830bec59e5570210715b4e2805e3a804319dcb499a"
+    records 703
 }
 
 source ".akr/records/jpegxl-rs/milestones.akr" {
@@ -45,8 +44,8 @@ source ".akr/records/jpegxl-rs/observations.akr" {
 }
 
 source ".akr/records/jpegxl-rs/papercuts.akr" {
-    hash "sha256:2fb131981692697a7bee17e3fd19cf28f121b4a265de0527dc8e777853858157"
-    records 57
+    hash "sha256:737f632ebcb7f73ad4b6bed8e8429e64485bdcdaa82d22dbd50d4ccdf6883e03"
+    records 64
 }
 
 source ".akr/records/jpegxl-rs/policies.akr" {
@@ -70,7 +69,7 @@ source ".akr/records/jpegxl-rs/tracks.akr" {
 }
 
 source ".akr/records/jpegxl-rs/work.akr" {
-    hash "sha256:563e6db64e9ab50ff727583db49c614965e12468d6135f4e87a2f9928839076f"
+    hash "sha256:6cb5b8e881adb8336f0ca342b2a14b304a1ec6749e75b412415c49dba3ab5b71"
     records 228
 }
 
@@ -88,8 +87,8 @@ resolution @jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1 {
 
 resolution @jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1
-    hash "sha256:e2da2d182881352e15bffea4cd775e2e11569edf4f10c3d1ef133899475b5b15"
+    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2
+    hash "sha256:2dc3781c55911247618304ca0035baaaf99f6ebd45f853f267914f0560d74a9e"
 }
 
 resolution @jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1 {
@@ -100,14 +99,14 @@ resolution @jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1 {
 
 resolution @jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1
-    hash "sha256:21f27eb454e50a8d4bf510ed4eb20422cd7d36fe0d0d7666370bff3b2045b9f4"
+    to @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2
+    hash "sha256:57cf43e050619de28a212d69b140bbecc374283357c9b558b0975eb6b3d1b92d"
 }
 
 resolution @jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1
-    hash "sha256:d75a9683decbb189a7ed77080a6c5435641745652b5d009e6cf9e21f48400aca"
+    to @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2
+    hash "sha256:d4ce6ebed5ddf93b6a3510a53b47951ae544ceb49a09e01659abc068c53972eb"
 }
 
 resolution @jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1 {
@@ -124,20 +123,20 @@ resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/1 {
     slot supported_by
-    to @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/1
-    hash "sha256:587c08e3a49b58f9edaddec70826c438c347c202c59cf9dc9cc0227928ee53c5"
+    to @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/2
+    hash "sha256:131b5a037be0d7eb9b57d6ab3748c1ba7d9783221376c7ab92b7d914f0d04252"
 }
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/1 {
     slot supported_by
-    to @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/1
-    hash "sha256:59d70aeb2149e6ece4625e0747836c4ecdbb1b470b5153791ae5bc1e91958511"
+    to @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/2
+    hash "sha256:d85ae6a7710aa95c926aa7002032129ab14de3999f76183a56e14e217707acb0"
 }
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/1 {
     slot supported_by
-    to @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/1
-    hash "sha256:b2032d0bbecc901ac65c5c1293588096161ad5577dfd82011650759e209fbd37"
+    to @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/2
+    hash "sha256:3bf42033fa513fe6b90079e04ecb302c610759c209b384a0ba21f64fbb03c1f3"
 }
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/2 {
@@ -148,20 +147,20 @@ resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/2 {
     slot supported_by
-    to @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/1
-    hash "sha256:587c08e3a49b58f9edaddec70826c438c347c202c59cf9dc9cc0227928ee53c5"
+    to @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/2
+    hash "sha256:131b5a037be0d7eb9b57d6ab3748c1ba7d9783221376c7ab92b7d914f0d04252"
 }
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/2 {
     slot supported_by
-    to @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/1
-    hash "sha256:59d70aeb2149e6ece4625e0747836c4ecdbb1b470b5153791ae5bc1e91958511"
+    to @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/2
+    hash "sha256:d85ae6a7710aa95c926aa7002032129ab14de3999f76183a56e14e217707acb0"
 }
 
 resolution @jpegxl-rs.assessment.paired-candidate-lanes-cannot-speculate-exactly/2 {
     slot supported_by
-    to @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/1
-    hash "sha256:b2032d0bbecc901ac65c5c1293588096161ad5577dfd82011650759e209fbd37"
+    to @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/2
+    hash "sha256:3bf42033fa513fe6b90079e04ecb302c610759c209b384a0ba21f64fbb03c1f3"
 }
 
 resolution @jpegxl-rs.assessment.surrogate-navigation-does-not-pay-for-wall/1 {
@@ -172,8 +171,8 @@ resolution @jpegxl-rs.assessment.surrogate-navigation-does-not-pay-for-wall/1 {
 
 resolution @jpegxl-rs.assessment.surrogate-navigation-does-not-pay-for-wall/1 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.assessment.surrogate-navigation-does-not-pay-for-wall/1 {
@@ -340,8 +339,8 @@ resolution @jpegxl-rs.decision.pqc-wall-target-renegotiation-shape/1 {
 
 resolution @jpegxl-rs.decision.pqc-wall-target-renegotiation-shape/1 {
     slot supported_by
-    to @jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/1
-    hash "sha256:07686255935c08f6e43d49ddc6a6a65d28d12bc2879421453b8e2f668b331e67"
+    to @jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/2
+    hash "sha256:4c5a1e07de0c80621e0ac3fc02903e785b42819512c66d5e0e059e7a0c165b6e"
 }
 
 resolution @jpegxl-rs.decision.promote-case-predictor-2026-09-03/1 {
@@ -550,8 +549,8 @@ resolution @jpegxl-rs.decision.quality-path-memory-budget-2026-08-31/1 {
 
 resolution @jpegxl-rs.decision.quality-path-memory-budget-2026-08-31/1 {
     slot supported_by
-    to @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1
-    hash "sha256:0a2745c189ee2d70c3728dada73363bf7b5c245a21411a5ee96595cd8c96cce2"
+    to @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2
+    hash "sha256:a11b2128ded939ad31004b2814d298f0f785c0afb3a7c7c84db8b3b04ea6de8e"
 }
 
 resolution @jpegxl-rs.decision.s3-coefficient-domain-decimated-surrogate/1 {
@@ -602,10 +601,22 @@ resolution @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1 {
     hash "sha256:d8d24fb0d9eae85cdb8fb40f565b72052264ef29f598734316f15d1225c7e14e"
 }
 
+resolution @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2 {
+    slot derived_from
+    to @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31/1
+    hash "sha256:cb3c2e00a1e6aa7b3518f0b63522b7b6bb93bd2af7f4099451c4546a20c162e1"
+}
+
+resolution @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2 {
+    slot derived_from
+    to @jpegxl-rs.observation.measuring-host-cannot-resolve-small-effects-2026-08-31/2
+    hash "sha256:d8d24fb0d9eae85cdb8fb40f565b72052264ef29f598734316f15d1225c7e14e"
+}
+
 resolution @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1
-    hash "sha256:e2da2d182881352e15bffea4cd775e2e11569edf4f10c3d1ef133899475b5b15"
+    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2
+    hash "sha256:2dc3781c55911247618304ca0035baaaf99f6ebd45f853f267914f0560d74a9e"
 }
 
 resolution @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 {
@@ -614,16 +625,28 @@ resolution @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 {
     hash "sha256:d8d24fb0d9eae85cdb8fb40f565b72052264ef29f598734316f15d1225c7e14e"
 }
 
+resolution @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2 {
+    slot derived_from
+    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2
+    hash "sha256:2dc3781c55911247618304ca0035baaaf99f6ebd45f853f267914f0560d74a9e"
+}
+
+resolution @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2 {
+    slot derived_from
+    to @jpegxl-rs.observation.measuring-host-cannot-resolve-small-effects-2026-08-31/2
+    hash "sha256:d8d24fb0d9eae85cdb8fb40f565b72052264ef29f598734316f15d1225c7e14e"
+}
+
 resolution @jpegxl-rs.evidence.epf-bounds-check-removal-negative-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1
-    hash "sha256:21f27eb454e50a8d4bf510ed4eb20422cd7d36fe0d0d7666370bff3b2045b9f4"
+    to @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2
+    hash "sha256:57cf43e050619de28a212d69b140bbecc374283357c9b558b0975eb6b3d1b92d"
 }
 
 resolution @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1
-    hash "sha256:d75a9683decbb189a7ed77080a6c5435641745652b5d009e6cf9e21f48400aca"
+    to @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2
+    hash "sha256:d4ce6ebed5ddf93b6a3510a53b47951ae544ceb49a09e01659abc068c53972eb"
 }
 
 resolution @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 {
@@ -632,13 +655,37 @@ resolution @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 {
     hash "sha256:cb3c2e00a1e6aa7b3518f0b63522b7b6bb93bd2af7f4099451c4546a20c162e1"
 }
 
-resolution @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 {
+resolution @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2 {
     slot derived_from
-    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1
-    hash "sha256:e2da2d182881352e15bffea4cd775e2e11569edf4f10c3d1ef133899475b5b15"
+    to @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2
+    hash "sha256:d4ce6ebed5ddf93b6a3510a53b47951ae544ceb49a09e01659abc068c53972eb"
+}
+
+resolution @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2 {
+    slot derived_from
+    to @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31/1
+    hash "sha256:cb3c2e00a1e6aa7b3518f0b63522b7b6bb93bd2af7f4099451c4546a20c162e1"
 }
 
 resolution @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 {
+    slot derived_from
+    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2
+    hash "sha256:2dc3781c55911247618304ca0035baaaf99f6ebd45f853f267914f0560d74a9e"
+}
+
+resolution @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 {
+    slot derived_from
+    to @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31/1
+    hash "sha256:cb3c2e00a1e6aa7b3518f0b63522b7b6bb93bd2af7f4099451c4546a20c162e1"
+}
+
+resolution @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2 {
+    slot derived_from
+    to @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2
+    hash "sha256:2dc3781c55911247618304ca0035baaaf99f6ebd45f853f267914f0560d74a9e"
+}
+
+resolution @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2 {
     slot derived_from
     to @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31/1
     hash "sha256:cb3c2e00a1e6aa7b3518f0b63522b7b6bb93bd2af7f4099451c4546a20c162e1"
@@ -1198,8 +1245,8 @@ resolution @jpegxl-rs.observation.donor-weight-wins-at-low-rate-and-fades-2026-0
 
 resolution @jpegxl-rs.observation.encoder-memory-convention-2026-08-31/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1
-    hash "sha256:0a2745c189ee2d70c3728dada73363bf7b5c245a21411a5ee96595cd8c96cce2"
+    to @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2
+    hash "sha256:a11b2128ded939ad31004b2814d298f0f785c0afb3a7c7c84db8b3b04ea6de8e"
 }
 
 resolution @jpegxl-rs.observation.exact-sample-specials-honest-negative-2026-08-12/1 {
@@ -2063,7 +2110,7 @@ resolution @jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11 {
 resolution @jpegxl-rs.observation.pqc-one-shot-gate-fails-on-corpus-coverage-2026-08-24/1 {
     slot derived_from
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.observation.pqc-one-shot-gate-fails-on-corpus-coverage-2026-08-24/1 {
@@ -2075,7 +2122,7 @@ resolution @jpegxl-rs.observation.pqc-one-shot-gate-fails-on-corpus-coverage-202
 resolution @jpegxl-rs.observation.pqc-one-shot-gate-fails-on-corpus-coverage-2026-08-24/2 {
     slot derived_from
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.observation.pqc-one-shot-gate-fails-on-corpus-coverage-2026-08-24/2 {
@@ -2111,7 +2158,7 @@ resolution @jpegxl-rs.observation.qpv2-photo-low-target-bias-2026-09-02/1 {
 resolution @jpegxl-rs.observation.quality-corpus-critical-class-families-2026-08-25/1 {
     slot derived_from
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.observation.quantizer-normalised-distortion-is-the-lever-2026-08-12/1 {
@@ -2254,8 +2301,8 @@ resolution @jpegxl-rs.observation.wall-anchors-after-2026-08-31-cuts/1 {
 
 resolution @jpegxl-rs.observation.wall-anchors-after-2026-08-31-cuts/1 {
     slot derived_from
-    to @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1
-    hash "sha256:21f27eb454e50a8d4bf510ed4eb20422cd7d36fe0d0d7666370bff3b2045b9f4"
+    to @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2
+    hash "sha256:57cf43e050619de28a212d69b140bbecc374283357c9b558b0975eb6b3d1b92d"
 }
 
 resolution @jpegxl-rs.question.low-target-one-pass-parameters/1 {
@@ -2333,7 +2380,7 @@ resolution @jpegxl-rs.question.one-shot-calibration-contract-b/4 {
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/1 {
     slot part_of
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/1 {
@@ -2369,7 +2416,7 @@ resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/1 {
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/2 {
     slot part_of
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/2 {
@@ -2435,7 +2482,7 @@ resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/2 {
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/3 {
     slot part_of
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/3 {
@@ -2531,7 +2578,7 @@ resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/3 {
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/4 {
     slot part_of
     to @jpegxl-rs.work.pqc-one-shot-controller/3
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 resolution @jpegxl-rs.question.promote-case-predictor-2026-09-02/4 {
@@ -4721,7 +4768,7 @@ resolution @jpegxl-rs.work.general-use-api-cli/2 {
 resolution @jpegxl-rs.work.jpeg-recompression-facade-api/1 {
     slot after
     to @jpegxl-rs.work.jpeg-bitstream-recompression/1
-    hash "sha256:b98515b1efb349878b12c286a9c651f620890091e134af166f9b270aeed5d138"
+    hash "sha256:ce616b19024606096184638ad3f0be1dbf6722457c9dc026f2810e9351b012b7"
 }
 
 resolution @jpegxl-rs.work.jpeg-recompression-facade-api/1 {
@@ -4738,8 +4785,8 @@ resolution @jpegxl-rs.work.ladder-navigator-unification/1 {
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/1 {
     slot verified_by
-    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1
-    hash "sha256:62d1f8ada7a2ae10fe2f17d4994043d1f2df07714982b99696ea96ab0303685f"
+    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/2
+    hash "sha256:c5778be3bc41e8c7437fcbc745ed12b8b0ea24b839b6e53ef298c109be25f9a2"
 }
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/2 {
@@ -4750,14 +4797,14 @@ resolution @jpegxl-rs.work.ladder-navigator-unification/2 {
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/2 {
     slot verified_by
-    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1
-    hash "sha256:62d1f8ada7a2ae10fe2f17d4994043d1f2df07714982b99696ea96ab0303685f"
+    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/2
+    hash "sha256:c5778be3bc41e8c7437fcbc745ed12b8b0ea24b839b6e53ef298c109be25f9a2"
 }
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/2 {
     slot verified_by
-    to @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1
-    hash "sha256:7baafe506ecbb95adaf686f104582a725bf40fbd01cc11e28aba62b7184a7cf8"
+    to @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/2
+    hash "sha256:642fc19470adf0e083357ad6be5e981bc48a1ea9504d94122f156c65c6289972"
 }
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/3 {
@@ -4768,14 +4815,14 @@ resolution @jpegxl-rs.work.ladder-navigator-unification/3 {
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/3 {
     slot verified_by
-    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1
-    hash "sha256:62d1f8ada7a2ae10fe2f17d4994043d1f2df07714982b99696ea96ab0303685f"
+    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/2
+    hash "sha256:c5778be3bc41e8c7437fcbc745ed12b8b0ea24b839b6e53ef298c109be25f9a2"
 }
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/3 {
     slot verified_by
-    to @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1
-    hash "sha256:7baafe506ecbb95adaf686f104582a725bf40fbd01cc11e28aba62b7184a7cf8"
+    to @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/2
+    hash "sha256:642fc19470adf0e083357ad6be5e981bc48a1ea9504d94122f156c65c6289972"
 }
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/4 {
@@ -4786,14 +4833,14 @@ resolution @jpegxl-rs.work.ladder-navigator-unification/4 {
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/4 {
     slot verified_by
-    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1
-    hash "sha256:62d1f8ada7a2ae10fe2f17d4994043d1f2df07714982b99696ea96ab0303685f"
+    to @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/2
+    hash "sha256:c5778be3bc41e8c7437fcbc745ed12b8b0ea24b839b6e53ef298c109be25f9a2"
 }
 
 resolution @jpegxl-rs.work.ladder-navigator-unification/4 {
     slot verified_by
-    to @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1
-    hash "sha256:7baafe506ecbb95adaf686f104582a725bf40fbd01cc11e28aba62b7184a7cf8"
+    to @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/2
+    hash "sha256:642fc19470adf0e083357ad6be5e981bc48a1ea9504d94122f156c65c6289972"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/1 {
@@ -4810,8 +4857,8 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/1 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/1 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/2 {
@@ -4828,14 +4875,14 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/2 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/2 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/2 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/3 {
@@ -4852,26 +4899,26 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/3 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/3 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/3 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/3 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/3 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/4 {
@@ -4888,26 +4935,26 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/4 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/4 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/4 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/4 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/4 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
@@ -4924,26 +4971,26 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/5 {
@@ -4978,26 +5025,26 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/6 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/6 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/6 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/6 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/6 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/6 {
@@ -5032,26 +5079,26 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/7 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/7 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/7 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/7 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/7 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/7 {
@@ -5086,26 +5133,26 @@ resolution @jpegxl-rs.work.multifidelity-quality-search/8 {
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/8 {
     slot verified_by
-    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    to @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/8 {
     slot verified_by
-    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    to @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/8 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    to @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/8 {
     slot verified_by
-    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    to @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 resolution @jpegxl-rs.work.multifidelity-quality-search/8 {
@@ -5635,18 +5682,33 @@ seal @jpegxl-rs.evidence.avx2-pooling-bit-identity-2026-08-26/1 {
 }
 
 seal @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/1 {
+    state superseded
+    hash "sha256:1a9e997d0345252f97ab1ca67edafed974ca5335cb119deddd7492729f7a7bc2"
+}
+
+seal @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/2 {
     state verified
-    hash "sha256:587c08e3a49b58f9edaddec70826c438c347c202c59cf9dc9cc0227928ee53c5"
+    hash "sha256:131b5a037be0d7eb9b57d6ab3748c1ba7d9783221376c7ab92b7d914f0d04252"
 }
 
 seal @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/1 {
+    state superseded
+    hash "sha256:6e532171af65a7db2432e3ee390b0fde32114a565e90cc4914b6accf2dbd024e"
+}
+
+seal @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/2 {
     state verified
-    hash "sha256:59d70aeb2149e6ece4625e0747836c4ecdbb1b470b5153791ae5bc1e91958511"
+    hash "sha256:d85ae6a7710aa95c926aa7002032129ab14de3999f76183a56e14e217707acb0"
 }
 
 seal @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/1 {
+    state superseded
+    hash "sha256:18d4958da58ba3ed907ebcb25b03f7a6f5ce6594a13046968609a65a88cef488"
+}
+
+seal @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/2 {
     state verified
-    hash "sha256:b2032d0bbecc901ac65c5c1293588096161ad5577dfd82011650759e209fbd37"
+    hash "sha256:3bf42033fa513fe6b90079e04ecb302c610759c209b384a0ba21f64fbb03c1f3"
 }
 
 seal @jpegxl-rs.evidence.band-trial-caldev-low-targets-2026-09-02/1 {
@@ -5675,8 +5737,13 @@ seal @jpegxl-rs.evidence.bench-vs-libjxl-reproducible-2026-08-25/1 {
 }
 
 seal @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1 {
+    state superseded
+    hash "sha256:727c2f3902f744fa1973bc3394b5c182dc5c610c9116c181d6bfe5aa5ff6fedd"
+}
+
+seal @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2 {
     state verified
-    hash "sha256:e2da2d182881352e15bffea4cd775e2e11569edf4f10c3d1ef133899475b5b15"
+    hash "sha256:2dc3781c55911247618304ca0035baaaf99f6ebd45f853f267914f0560d74a9e"
 }
 
 seal @jpegxl-rs.evidence.case-predictor-blind-holdout-balanced-2026-09-02/1 {
@@ -5775,13 +5842,23 @@ seal @jpegxl-rs.evidence.case-predictor-workspace-gates-2026-09-02/1 {
 }
 
 seal @jpegxl-rs.evidence.certified-rejection-shadow-bound-2026-09-01/1 {
+    state superseded
+    hash "sha256:35f7312debe6b5d1474bcd28167c305a9cbe1b43d0dc277b7028977a5d75418d"
+}
+
+seal @jpegxl-rs.evidence.certified-rejection-shadow-bound-2026-09-01/2 {
     state verified
-    hash "sha256:576fdf7b2726a19be13a1673b477e640d69c57ba1d4a6e719d245dbbe7d7e175"
+    hash "sha256:ba73b768bbc6b411681b21ec6f12ecd02b25e1cbde77818db8d27c8eaf7b66c4"
 }
 
 seal @jpegxl-rs.evidence.certified-rejection-shadow-corpus-2026-09-01/1 {
+    state superseded
+    hash "sha256:cfe4c6a3fd87fc222c4b7b5503552b1cf48f326ee4030b58045708c09642493c"
+}
+
+seal @jpegxl-rs.evidence.certified-rejection-shadow-corpus-2026-09-01/2 {
     state verified
-    hash "sha256:4a54f9c6f6081db09587a58e28a923c7e685ef111e66117c53fca7fa47a1912b"
+    hash "sha256:3a42aca0557730dd7a0ebb4db12859519e87a3d4893f0eb94af96cdf49ca3cb6"
 }
 
 seal @jpegxl-rs.evidence.certified-rejection-shadow-workspace-gates-2026-09-01/1 {
@@ -5800,8 +5877,13 @@ seal @jpegxl-rs.evidence.cli-netpbm-workspace-gates-2026-08-21/1 {
 }
 
 seal @jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/1 {
+    state superseded
+    hash "sha256:345e82109917531bdcb3c51e40f979f3b4fbbaac12d031223d264974d45296d7"
+}
+
+seal @jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/2 {
     state verified
-    hash "sha256:a08c7706620935bcb121952f78a9ed8642df66a1e8ee7e4ce1754f25a58229fe"
+    hash "sha256:c835d5e3de49aa2f9b63fdd80a6a09325b65c1e5a1772d24a02ed0bb017d3953"
 }
 
 seal @jpegxl-rs.evidence.contract-b-boundary-held-2026-09-01/1 {
@@ -5830,43 +5912,83 @@ seal @jpegxl-rs.evidence.contract-b-trial-workspace-gates-2026-09-02/1 {
 }
 
 seal @jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/1 {
+    state superseded
+    hash "sha256:4926e0d5c08fa5269695cb1f90cda5d6e9b555358bd4b2d5d8be1bdeae307cda"
+}
+
+seal @jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/2 {
     state verified
-    hash "sha256:7f48afa77e9e40ef72c7e35dc595138a4ca37ec1c5c24bf511135ebd9ea4ccb6"
+    hash "sha256:5e858daaed9f20d3238ff83938031940a8b68a2415521cad97134e312577bf0d"
 }
 
 seal @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 {
+    state superseded
+    hash "sha256:fd339927aea51df491e7f15a410fcc24f3dee4059768e48d2154465df0f3966b"
+}
+
+seal @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2 {
     state verified
-    hash "sha256:0a2745c189ee2d70c3728dada73363bf7b5c245a21411a5ee96595cd8c96cce2"
+    hash "sha256:a11b2128ded939ad31004b2814d298f0f785c0afb3a7c7c84db8b3b04ea6de8e"
 }
 
 seal @jpegxl-rs.evidence.e1a-scratch-retention-breaches-memory-anchor-2026-08-30/1 {
+    state superseded
+    hash "sha256:62b5301602b24597fc14f8140431f6aaf75bd15f39f0c95fd4f712cf99fbbdcd"
+}
+
+seal @jpegxl-rs.evidence.e1a-scratch-retention-breaches-memory-anchor-2026-08-30/2 {
     state verified
-    hash "sha256:ef6a15166f74678239b4615ac75ba87b974aed731a353aa642b6c91172a918c3"
+    hash "sha256:d87c1bac365ceae6dbef83bf4b390c9fc1ac4014a9172b6400484ebedd2e69d0"
 }
 
 seal @jpegxl-rs.evidence.e1b1-epf-parallel-pad-gates-2026-08-30/1 {
+    state superseded
+    hash "sha256:d091cf93c291d219d0755eccf959f11e7ced65af30c3c24ec18c7198942b5bbe"
+}
+
+seal @jpegxl-rs.evidence.e1b1-epf-parallel-pad-gates-2026-08-30/2 {
     state verified
-    hash "sha256:24baf2eb7cb60d651cf43742d5b4256400dc4102d12fc232857a3abf1326ad2d"
+    hash "sha256:57a402e0ac779e5619517e414ff5253a4f2ec85b21cfce97beffa24f0ed5a336"
 }
 
 seal @jpegxl-rs.evidence.e1b2-pad-share-below-gate-2026-08-30/1 {
+    state superseded
+    hash "sha256:cdbffed7a57ba8cb06a7d4ee44a34c60223a69c7f796f14d95403638d13204c1"
+}
+
+seal @jpegxl-rs.evidence.e1b2-pad-share-below-gate-2026-08-30/2 {
     state verified
-    hash "sha256:10c0b95c0fce3701b1dd48719fb5dfe719a42f4ff7ae9ce20cfae674d7a70640"
+    hash "sha256:cfe72a929553b1bc11af8db2632a5f6bc9b46c8e13e129ecbfe11743b8b13c03"
 }
 
 seal @jpegxl-rs.evidence.e1d-eight-lane-horizontal-blur-2026-08-30/1 {
+    state superseded
+    hash "sha256:f3ae9c0e672c315fb2264c667a0ffaa3e9d8884489258efd1c6c7c89d3782e1b"
+}
+
+seal @jpegxl-rs.evidence.e1d-eight-lane-horizontal-blur-2026-08-30/2 {
     state verified
-    hash "sha256:16b75c75599b0d05bebc06ebbe65797b1233bbfa49f75c7743e7e8fa05956ea6"
+    hash "sha256:b7ec5efb7372616b79eb6d09a0ce12d1172671c9e7db6f7c7b836eb910365181"
 }
 
 seal @jpegxl-rs.evidence.e1e-two-chain-xyb-negative-2026-08-30/1 {
+    state superseded
+    hash "sha256:0d0321d8039469844af66fb57289173bddf56ae87fe97bd0f1d7c91ead0f7ef7"
+}
+
+seal @jpegxl-rs.evidence.e1e-two-chain-xyb-negative-2026-08-30/2 {
     state verified
-    hash "sha256:bfc2355a7eff9f722b9150629558c3ebcf330ad444eccb22c3d8840258096bab"
+    hash "sha256:b2b0921e3070f1f0d3a374e7a9d7d68ae4efcd1d8212f384409bffd751eca777"
 }
 
 seal @jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/1 {
+    state superseded
+    hash "sha256:f87ce0323175a4f7a2496c3fc24e867bdb06027f93d93cc8735fda41760a82f4"
+}
+
+seal @jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/2 {
     state verified
-    hash "sha256:d697ae58b74723482d4156e6c7389a88c9eecabaeccc0db56a908ec98812fbd4"
+    hash "sha256:99e2731930a13955aed317f3e02cf8fd3f3caf5a18d2876c2c494cc546c68503"
 }
 
 seal @jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 {
@@ -5890,8 +6012,13 @@ seal @jpegxl-rs.evidence.epf-bounds-check-removal-negative-2026-08-31/1 {
 }
 
 seal @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 {
+    state superseded
+    hash "sha256:5486e588ce1a77afe512d3a1e9c88f8b18c76d6f55efe91e8774257b25ac369f"
+}
+
+seal @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2 {
     state verified
-    hash "sha256:21f27eb454e50a8d4bf510ed4eb20422cd7d36fe0d0d7666370bff3b2045b9f4"
+    hash "sha256:57cf43e050619de28a212d69b140bbecc374283357c9b558b0975eb6b3d1b92d"
 }
 
 seal @jpegxl-rs.evidence.event-replay-identity-2026-09-01/1 {
@@ -6220,18 +6347,33 @@ seal @jpegxl-rs.evidence.modular-search-chaff-2026-08-10/1 {
 }
 
 seal @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1 {
+    state superseded
+    hash "sha256:8aa6d90c66f918b635152ed93b62b341c25a35f62cbaa8e54e77922db0857947"
+}
+
+seal @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/2 {
     state verified
-    hash "sha256:62d1f8ada7a2ae10fe2f17d4994043d1f2df07714982b99696ea96ab0303685f"
+    hash "sha256:c5778be3bc41e8c7437fcbc745ed12b8b0ea24b839b6e53ef298c109be25f9a2"
 }
 
 seal @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1 {
+    state superseded
+    hash "sha256:2d107b726a94eca80e483d71aa75f835a7db37c71f7f1ce7259605f4266f88bd"
+}
+
+seal @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/2 {
     state verified
-    hash "sha256:7baafe506ecbb95adaf686f104582a725bf40fbd01cc11e28aba62b7184a7cf8"
+    hash "sha256:642fc19470adf0e083357ad6be5e981bc48a1ea9504d94122f156c65c6289972"
 }
 
 seal @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1 {
+    state superseded
+    hash "sha256:7adb1288dc4ca36451e4c03a7d88847b78961a4fd53cdf6b3d3ac7a659095a28"
+}
+
+seal @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2 {
     state verified
-    hash "sha256:ce970478247a5453bea5dc75ff4aba58cddac3c54ffa6c2a84d1c1202ae924e4"
+    hash "sha256:870dfa58b407893d5ca1a0c164df63d21c8204d637975e920ffcd1a00a30924f"
 }
 
 seal @jpegxl-rs.evidence.native-cjxl-match-2026-08-19/1 {
@@ -6250,8 +6392,13 @@ seal @jpegxl-rs.evidence.native-tooling-no-codec-change-2026-08-19/1 {
 }
 
 seal @jpegxl-rs.evidence.near-palette-competition-offline-2026-08-30/1 {
+    state superseded
+    hash "sha256:7a1cafe055029721ca9b0753a9338d7612aff2616251dbd801a8a1137ca3babd"
+}
+
+seal @jpegxl-rs.evidence.near-palette-competition-offline-2026-08-30/2 {
     state verified
-    hash "sha256:7ff3f84cd54782558ac5d7b07e9d3dac11e49cc08ec759374188b04269a88041"
+    hash "sha256:b7ac5f03ac6169f23b2f57e01346c5cd1bc25e4b8626384995b00e66f43ded1e"
 }
 
 seal @jpegxl-rs.evidence.opt-b-bulk-bitwriter/1 {
@@ -8030,13 +8177,23 @@ seal @jpegxl-rs.evidence.pipeline-metadata-seam-recheck-2026-09-08/1 {
 }
 
 seal @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 {
+    state superseded
+    hash "sha256:5ce04cada3a30fe94af8b2ed16f529d0601992fbadd330718d282bfd3d465f48"
+}
+
+seal @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2 {
     state verified
-    hash "sha256:d75a9683decbb189a7ed77080a6c5435641745652b5d009e6cf9e21f48400aca"
+    hash "sha256:d4ce6ebed5ddf93b6a3510a53b47951ae544ceb49a09e01659abc068c53972eb"
 }
 
 seal @jpegxl-rs.evidence.pqc-cost-close-reverification-2026-08-30/1 {
+    state superseded
+    hash "sha256:5b008dd0ddcbf87ff9257efbae0d41c8a5f15ce77a40d39330460cdc979c4008"
+}
+
+seal @jpegxl-rs.evidence.pqc-cost-close-reverification-2026-08-30/2 {
     state verified
-    hash "sha256:ffb01467b28afd56fa8fd4ccae7f23054c2824c3c8f1b5a5e6fcabb260345bcc"
+    hash "sha256:ef8649d46aac89316fbe5feb25bffab7b1bc35e7dd13314e290f328b1f074a45"
 }
 
 seal @jpegxl-rs.evidence.pqc-fused-render-memory-12mp-2026-08-25/1 {
@@ -8395,8 +8552,13 @@ seal @jpegxl-rs.evidence.q0-harness-and-sections-2026-08-17/1 {
 }
 
 seal @jpegxl-rs.evidence.q0a-cycle-leaf-shares-2026-08-30/1 {
+    state superseded
+    hash "sha256:0d957122d7f25ea683ecb7210c0f18183d2e2f5bc00aa498b98cf47cff3dd733"
+}
+
+seal @jpegxl-rs.evidence.q0a-cycle-leaf-shares-2026-08-30/2 {
     state verified
-    hash "sha256:0706f0fc8c68cae6400bbe88f5ec1f1d7c497f24411d717243da17ef940f02df"
+    hash "sha256:0a73646ef2d8777e17426d0a05fc1f4a9bdb147291973dbf497a25baec84c8a5"
 }
 
 seal @jpegxl-rs.evidence.q0b-identity-safety-2026-08-17/1 {
@@ -8715,8 +8877,13 @@ seal @jpegxl-rs.evidence.quality-q9-workspace-gates-2026-08-19/1 {
 }
 
 seal @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1 {
+    state superseded
+    hash "sha256:a90ab76147fa0feddf6f46526f998f15ca28ecb1627f51b62c1b35bb552b07e2"
+}
+
+seal @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2 {
     state verified
-    hash "sha256:6803f8cfbc3f5e63cf1520df24b48831fc444dfb8a808f6a6c28277207f42a6a"
+    hash "sha256:8b3e063a52696907bb0fbcf64b2878f75df63113e8b49015f5763c3138f74c9f"
 }
 
 seal @jpegxl-rs.evidence.readme-current-state-2026-08-25/1 {
@@ -8745,18 +8912,33 @@ seal @jpegxl-rs.evidence.retire-handoff-tombstone-2026-08-11/1 {
 }
 
 seal @jpegxl-rs.evidence.rt1-fused-trial-pricing-closed-2026-08-30/1 {
+    state superseded
+    hash "sha256:188b68e6f25198f625ba494347bdb7ed000d09612aa88261621b93a313d125b9"
+}
+
+seal @jpegxl-rs.evidence.rt1-fused-trial-pricing-closed-2026-08-30/2 {
     state verified
-    hash "sha256:858ac883a40037562555739b43bfc52860d8b4585a6003288823ea753d92c6c0"
+    hash "sha256:cbd76ea1dd023097403eb9517f046c802af08c6e87c93ce92c225fae2df7a4ce"
 }
 
 seal @jpegxl-rs.evidence.rt2-j2b-slope-not-learnable-2026-08-30/1 {
+    state superseded
+    hash "sha256:42ed575997bf7d5184b3632c2467b7b944f6aad77c079ebdd953a0e69a4981ae"
+}
+
+seal @jpegxl-rs.evidence.rt2-j2b-slope-not-learnable-2026-08-30/2 {
     state verified
-    hash "sha256:c2735baee061d265de1f6a4acda617e969489c10333f7aac249e6e79b8cf14e7"
+    hash "sha256:a34117f1f2ed4cf013e7ee9afe966bcf2460b024216f5f32c9423b9ab94ee34c"
 }
 
 seal @jpegxl-rs.evidence.rt2-second-anchor-headroom-2026-08-30/1 {
+    state superseded
+    hash "sha256:b6a8e49d7d00304b5a7687cfa3809d9a756a375fa716503455e41cee7cf436f5"
+}
+
+seal @jpegxl-rs.evidence.rt2-second-anchor-headroom-2026-08-30/2 {
     state verified
-    hash "sha256:be78db95a2945a04c78ac00f1785d44722a4dc63b2c23b3e9edbc8b15329205a"
+    hash "sha256:81984e158e8f97e5f4016ba7224af6a31a2e21a0fa2d48b0d0ce28d1609fb241"
 }
 
 seal @jpegxl-rs.evidence.rulings-captured/1 {
@@ -8765,13 +8947,23 @@ seal @jpegxl-rs.evidence.rulings-captured/1 {
 }
 
 seal @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1 {
+    state superseded
+    hash "sha256:c39e14820fb309ba5b124570865709b7b12d7d0fc79db1db72500c4301754805"
+}
+
+seal @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2 {
     state verified
-    hash "sha256:c64517cb7a5f306125b78024190e5553b4b594874c5cb18153f058246dc85f81"
+    hash "sha256:0916019d26ee07016755dc2c8f6ac14ba62e67383f8d4a1453b083d50e8ded2d"
 }
 
 seal @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1 {
+    state superseded
+    hash "sha256:2fc4b03d217b68fdced79a82231aeb2d430094aa57d20d0c4d45f98fd5434585"
+}
+
+seal @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2 {
     state verified
-    hash "sha256:34a2be58cdae0b20812a04d804b51005969ae59c7d6088e36ab6486aa21bdf0e"
+    hash "sha256:9c8ffbf9cc78bbe571fa805356239ebf90d84b74046cc5672805ad19eca91b1d"
 }
 
 seal @jpegxl-rs.evidence.s2-decimated-surrogate-holdout-gate/1 {
@@ -8790,13 +8982,23 @@ seal @jpegxl-rs.evidence.s2-exact-banded-metric-identity-and-rss/1 {
 }
 
 seal @jpegxl-rs.evidence.s3-default-path-identity/1 {
+    state superseded
+    hash "sha256:6adeb9078830ce0218e3b0251be656c036d795d5fcdca53bcd67aff5d787c850"
+}
+
+seal @jpegxl-rs.evidence.s3-default-path-identity/2 {
     state verified
-    hash "sha256:e2359237ea27ad6597f19b79c19b854ad1a797b4a90996825e28749235aee51c"
+    hash "sha256:ade090370e26b6b85c98b406860bd0c88df290d4dbefca547ed959c8c48cb8e7"
 }
 
 seal @jpegxl-rs.evidence.s3-k1-economics-verdict/1 {
+    state superseded
+    hash "sha256:e6d27366a23747b18edfe2c270f06a786b0c90108a761e55551de7a31804dc7c"
+}
+
+seal @jpegxl-rs.evidence.s3-k1-economics-verdict/2 {
     state verified
-    hash "sha256:669d4ff797d48d3b364a946ab1b32f3dcd17650668cf3c819e1ebbc50e11ef8f"
+    hash "sha256:cb7c522427644b87cba0f252984a60977c8977a7dd052d19943dbc6cb6e6da24"
 }
 
 seal @jpegxl-rs.evidence.s8-cover-lane-simd-postcommit/1 {
@@ -8855,8 +9057,13 @@ seal @jpegxl-rs.evidence.s8-phase-d-prune-wired-verified-postcommit/1 {
 }
 
 seal @jpegxl-rs.evidence.screenshot-corpus-three-way-gap-2026-08-30/1 {
+    state superseded
+    hash "sha256:6662b6e3c54e1673c4d75e04231053ca0c7b90743428fb781e9b4409450755e4"
+}
+
+seal @jpegxl-rs.evidence.screenshot-corpus-three-way-gap-2026-08-30/2 {
     state verified
-    hash "sha256:c840aa5223bd0f12734a673b1eeeb0f77d50eab7f6308abdfc59d9427df3d243"
+    hash "sha256:e571d154720dcc972e7f99a6e54c86e19395e30d3f27debab96bc60c6d92f88d"
 }
 
 seal @jpegxl-rs.evidence.spine-builds/1 {
@@ -8870,13 +9077,23 @@ seal @jpegxl-rs.evidence.spine-conventions/1 {
 }
 
 seal @jpegxl-rs.evidence.text-routing-b4-wall-bound-2026-08-30/1 {
+    state superseded
+    hash "sha256:c61df41670374577e35e8eb2bfbfe6902137fc02d242fac8b806b68e7da4d7e0"
+}
+
+seal @jpegxl-rs.evidence.text-routing-b4-wall-bound-2026-08-30/2 {
     state verified
-    hash "sha256:f291ca8426ed6773a725033738b6a504ded58b271145cc4460545cbef209ce53"
+    hash "sha256:fdc7caff4fb4b5c8d9580e82bd7860b3de2d462864b1d509773fdf91bb079219"
 }
 
 seal @jpegxl-rs.evidence.text-routing-shipped-ab-2026-08-30/1 {
+    state superseded
+    hash "sha256:dbc4aabb850bb6160b2093f03bc0aa7b4edcaaf717c2e94973253b70a839e19d"
+}
+
+seal @jpegxl-rs.evidence.text-routing-shipped-ab-2026-08-30/2 {
     state verified
-    hash "sha256:f646ed00c24a7da7afb97e5e877fc35072aca78099fb3b5a7500ccb434ed6f5c"
+    hash "sha256:adab776cf67040aa8dbcc707f76319738e30ac8a66dbbe69d4689f9f0b9de636"
 }
 
 seal @jpegxl-rs.evidence.three-way-clean-room-boundary-2026-08-29/1 {
@@ -8890,8 +9107,13 @@ seal @jpegxl-rs.evidence.three-way-clippy-preexisting-failure-2026-08-29/1 {
 }
 
 seal @jpegxl-rs.evidence.three-way-five-image-run-2026-08-29/1 {
+    state superseded
+    hash "sha256:b67078f97cb856e441ce77f60ef6c85af8f9dc3dfeb349b971a71b9ac9fa2ccd"
+}
+
+seal @jpegxl-rs.evidence.three-way-five-image-run-2026-08-29/2 {
     state verified
-    hash "sha256:4dfd2e885bae4e621de2e8746902841211104169999f270c821e741bdc9adec2"
+    hash "sha256:7410a13cecb7dcf13b8ee99026f448f65d9a179b74ad18286056a385d5bbffb5"
 }
 
 seal @jpegxl-rs.evidence.three-way-followup-memo-clean-room-2026-08-29/1 {
@@ -8915,8 +9137,13 @@ seal @jpegxl-rs.evidence.three-way-followup-source-registered-2026-08-29/1 {
 }
 
 seal @jpegxl-rs.evidence.three-way-harness-smoke-2026-08-29/1 {
+    state superseded
+    hash "sha256:35ee0c7270be7b448f7be35e985a8b17044d21cda19acd2edc9fbe0dfd5dc066"
+}
+
+seal @jpegxl-rs.evidence.three-way-harness-smoke-2026-08-29/2 {
     state verified
-    hash "sha256:f60f1b4656d349a89e719046ab02a32094c9ada227c6aab47c5377a3fa0e6e19"
+    hash "sha256:3b0ec5a3bedb143cc4842eb3e9786de2a9a9833d6d307e6888e445da37f199cb"
 }
 
 seal @jpegxl-rs.evidence.three-way-workspace-tests-2026-08-29/1 {
@@ -8925,13 +9152,23 @@ seal @jpegxl-rs.evidence.three-way-workspace-tests-2026-08-29/1 {
 }
 
 seal @jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/1 {
+    state superseded
+    hash "sha256:0929a9d4e481f20a2fc67a0c2cc629d035f66e369faaaf05f00760894eebd777"
+}
+
+seal @jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/2 {
     state verified
-    hash "sha256:07686255935c08f6e43d49ddc6a6a65d28d12bc2879421453b8e2f668b331e67"
+    hash "sha256:4c5a1e07de0c80621e0ac3fc02903e785b42819512c66d5e0e059e7a0c165b6e"
 }
 
 seal @jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/1 {
+    state superseded
+    hash "sha256:e6b351a0b93854efe9f1699079aa365578a5cb5bfb39497dbb2e73caa32fc62b"
+}
+
+seal @jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/2 {
     state verified
-    hash "sha256:5249a7438374f1c4ba0a849220830efe425743e883584684fcefede213033df0"
+    hash "sha256:db0125b84f8f25088bb5523c11ba52be4cd8042c1a3cd9f68dca8aad1cd8a9c6"
 }
 
 seal @jpegxl-rs.evidence.workspace-gates-2026-08-25/1 {
@@ -9980,8 +10217,13 @@ seal @jpegxl-rs.papercut.knowledge-start-withheld-a-6440-token/1 {
 }
 
 seal @jpegxl-rs.papercut.opt-f-multiplicity-counters-are-still-only/1 {
+    state superseded
+    hash "sha256:002d83cede3710902a9619f5718d09cf0b772d48706e1caa7158fcfc9bd27458"
+}
+
+seal @jpegxl-rs.papercut.opt-f-multiplicity-counters-are-still-only/2 {
     state verified
-    hash "sha256:8840bd2b7838bb3affa6f3896128bc1495f56b5ebcd0dd9e016d20a5bd8d8fd7"
+    hash "sha256:53878b1f9511980faf0d2f6bdc86de454126552e443fb3f5b3082dd805c1d831"
 }
 
 seal @jpegxl-rs.papercut.orienting-on-this-project-through-the-knowledge/1 {
@@ -10000,8 +10242,13 @@ seal @jpegxl-rs.papercut.strict-clippy-ssimulacra2-test-indexing/2 {
 }
 
 seal @jpegxl-rs.papercut.the-checked-in-quality-track-readme-points/1 {
+    state superseded
+    hash "sha256:55d92fe3304b8b88bea1df35a1f935ddb23e0c7a55f9441198c1d0cd3af702e2"
+}
+
+seal @jpegxl-rs.papercut.the-checked-in-quality-track-readme-points/2 {
     state verified
-    hash "sha256:0e748483d5b27d25ffeabc331678b891178f7ca34e5477c12165160810524098"
+    hash "sha256:3ec84f6a4ab53582f8d9c1f9d22153d4ebe7a54ac40b678aec211d2035ccc423"
 }
 
 seal @jpegxl-rs.papercut.the-first-phase-25-work-proposal-was-rejected/1 {
@@ -10010,8 +10257,13 @@ seal @jpegxl-rs.papercut.the-first-phase-25-work-proposal-was-rejected/1 {
 }
 
 seal @jpegxl-rs.papercut.the-first-phase-26-diagnostic-harness-run/1 {
+    state superseded
+    hash "sha256:48a4ecca1e79d80d745ae15e820180d161efea27a9427c898b0161ba0d08720d"
+}
+
+seal @jpegxl-rs.papercut.the-first-phase-26-diagnostic-harness-run/2 {
     state verified
-    hash "sha256:e20d5587dc02a8c12877a2e79ca5587dee99109c743b53d9638e13912d28f671"
+    hash "sha256:453f600cfbb8efe784e9283bb35f1a9f38f582e122cef4d6ebc364876f0da6b2"
 }
 
 seal @jpegxl-rs.papercut.the-frozen-pqc-holdout-reducer-scripts-and/1 {
@@ -10020,8 +10272,13 @@ seal @jpegxl-rs.papercut.the-frozen-pqc-holdout-reducer-scripts-and/1 {
 }
 
 seal @jpegxl-rs.papercut.the-frozen-pr7-holdout-parser-assumed/1 {
+    state superseded
+    hash "sha256:4f71115e68336841ce35ee87996effff1136d166eb8e8a1cb9ace4a7d1886345"
+}
+
+seal @jpegxl-rs.papercut.the-frozen-pr7-holdout-parser-assumed/2 {
     state verified
-    hash "sha256:8a26bf882b01e30ce17f1b0fe4814bed149f6d7bd3a92e70e94f1f92c59abba4"
+    hash "sha256:f1e4c3e8479205c3bc6d41dcffbb742df7b12397055f7e46d1a6798837d3bb61"
 }
 
 seal @jpegxl-rs.papercut.the-installed-akr-0-3-1-rejected-four-existing/1 {
@@ -10040,13 +10297,23 @@ seal @jpegxl-rs.papercut.the-mandatory-cargo-clippy-workspace-all/2 {
 }
 
 seal @jpegxl-rs.papercut.the-native-windows-workspace-test-gate-treated/1 {
+    state superseded
+    hash "sha256:772994c7bba7e07e374d43762f1c86a87455aa5cf9171041ff8bdcf2d879215f"
+}
+
+seal @jpegxl-rs.papercut.the-native-windows-workspace-test-gate-treated/2 {
     state verified
-    hash "sha256:d19c505dfadd64bc19d8e8e563fb84804e47b9fb7535ade82f3d11df068637ee"
+    hash "sha256:9ca17809c012e8b7f507c63a7417714668728114cccfe721d10eadc8310b9cb0"
 }
 
 seal @jpegxl-rs.papercut.the-phase-32-corpus-harness-resolves-jpxl/1 {
+    state superseded
+    hash "sha256:44b33a943621e75bb26b97672bc5b580b1effb9612f7305ae8641394367c039e"
+}
+
+seal @jpegxl-rs.papercut.the-phase-32-corpus-harness-resolves-jpxl/2 {
     state verified
-    hash "sha256:f7fda0025168a460efddeaa128d968b5d0a9e87c8784291b9185a199335a14c1"
+    hash "sha256:e10a82e5cf3dd8b4086fc7a8f92af03132f3bf613fb68d74632fc81e7492ca15"
 }
 
 seal @jpegxl-rs.papercut.the-photo-measurement-used-paths-relative-to/1 {
@@ -10060,8 +10327,13 @@ seal @jpegxl-rs.papercut.the-repository-root-and-the-jpxl-crate-root-use/1 {
 }
 
 seal @jpegxl-rs.papercut.the-standing-quality-track-scripts-hard-coded/1 {
+    state superseded
+    hash "sha256:1463891fffc94b1b443aa5cef0e63f96c266b7464938e6b405a86c250b01fe67"
+}
+
+seal @jpegxl-rs.papercut.the-standing-quality-track-scripts-hard-coded/2 {
     state verified
-    hash "sha256:2f1c7e318798bfd39b550b5f23fadc42550a4870bb062f1525342eef12885e37"
+    hash "sha256:71136efe2d7a58237dc0228602191ce247c85773900c6db74ed42d4b573a661a"
 }
 
 seal @jpegxl-rs.papercut.the-workspace-clippy-gate-that-jpegxl-rs-work/1 {
@@ -10824,6 +11096,11 @@ seal @jpegxl-rs.work.dispose-performance-md/2 {
     hash "sha256:304de6bdd82fce91cd1748f08b762169efea055535577673dc696cbfead85bfe"
 }
 
+seal @jpegxl-rs.work.encoder-optimization-plan/1 {
+    state completed
+    hash "sha256:3786d0a8dfe14c9acc01637040f27d3b53e1a62b9d679830cac70d3c12fdae38"
+}
+
 seal @jpegxl-rs.work.exact-base-encoder-frontier-2026-09-01/1 {
     state superseded
     hash "sha256:3d2d95fe27b89274ee504f23950b50ecf001fc906390421fe6ad38194be89a01"
@@ -10901,7 +11178,7 @@ seal @jpegxl-rs.work.general-use-api-cli/2 {
 
 seal @jpegxl-rs.work.jpeg-bitstream-recompression/1 {
     state active
-    hash "sha256:b98515b1efb349878b12c286a9c651f620890091e134af166f9b270aeed5d138"
+    hash "sha256:ce616b19024606096184638ad3f0be1dbf6722457c9dc026f2810e9351b012b7"
 }
 
 seal @jpegxl-rs.work.ladder-navigator-unification/1 {
@@ -11026,7 +11303,7 @@ seal @jpegxl-rs.work.pqc-one-shot-controller/2 {
 
 seal @jpegxl-rs.work.pqc-one-shot-controller/3 {
     state active
-    hash "sha256:b08e9ecd74467c21be5f661c5c94417d63576222c3713c1c9a9cacfd07a1773f"
+    hash "sha256:8d4b66f66a6086b9ff8ea83f7f8239bbe8349077916b6e23312611fb71e9571f"
 }
 
 seal @jpegxl-rs.work.pqc-one-shot-pr0-hard-floor/1 {
@@ -11266,7 +11543,7 @@ seal @jpegxl-rs.work.text-aware-routing/3 {
 
 seal @jpegxl-rs.work.text-aware-routing/4 {
     state active
-    hash "sha256:5343286c00b25d222d70d755464b2b19472760239ee520328f50aae70b92fce4"
+    hash "sha256:71cc5a260d327c889556a233ac55da950e49da061c4002592b2e4a14ecd6be5e"
 }
 
 seal @jpegxl-rs.work.three-way-encoder-benchmark/1 {

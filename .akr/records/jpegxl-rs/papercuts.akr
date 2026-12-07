@@ -440,11 +440,24 @@ record jpegxl-rs.papercut.knowledge-start-withheld-a-6440-token/1 : papercut {
 
 record jpegxl-rs.papercut.opt-f-multiplicity-counters-are-still-only/1 : papercut {
     title "Opt-F multiplicity counters are still only listed in PERFORMANCE.md —…"
+    state superseded
+    statement """
+        Opt-F multiplicity counters are still only listed in PERFORMANCE.md — no feature-gated EncodeStats in policy/encode — so flamegraphs cannot yet separate repeated DCT from expensive DCT.
+        """
+    observed_at git:788a3b4ebce146cacbe3412b12de6f712da58304
+    author "grok-4.5"
+    created_at 2026-08-06
+}
+
+record jpegxl-rs.papercut.opt-f-multiplicity-counters-are-still-only/2 : papercut {
+    title "Opt-F multiplicity counters are still only listed in PERFORMANCE.md —…"
     state verified
     statement """
         Opt-F multiplicity counters are still only listed in PERFORMANCE.md — no feature-gated EncodeStats in policy/encode — so flamegraphs cannot yet separate repeated DCT from expensive DCT.
         """
     observed_at git:788a3b4ebce146cacbe3412b12de6f712da58304
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.opt-f-multiplicity-counters-are-still-only/1 ]
     author "grok-4.5"
     created_at 2026-08-06
 }
@@ -488,11 +501,24 @@ record jpegxl-rs.papercut.strict-clippy-ssimulacra2-test-indexing/2 : papercut {
 
 record jpegxl-rs.papercut.the-checked-in-quality-track-readme-points/1 : papercut {
     title "The checked-in quality-track README points ladder.ps1 at…"
+    state superseded
+    statement """
+        The checked-in quality-track README points ladder.ps1 at `.agent/scratch/quality-track/inputs`, but the current `mid-photo.ppm` there is not a valid P5/P6 image and the run fails immediately; prior handoff outputs exist, so the fixture path or scratch retention is stale and needs a regeneration note/check.
+        """
+    observed_at git:0fbb8941f2c4fe3598b74ad602b3777c1e7e1ae1
+    author "fugu-ultra"
+    created_at 2026-08-19
+}
+
+record jpegxl-rs.papercut.the-checked-in-quality-track-readme-points/2 : papercut {
+    title "The checked-in quality-track README points ladder.ps1 at…"
     state verified
     statement """
         The checked-in quality-track README points ladder.ps1 at `.agent/scratch/quality-track/inputs`, but the current `mid-photo.ppm` there is not a valid P5/P6 image and the run fails immediately; prior handoff outputs exist, so the fixture path or scratch retention is stale and needs a regeneration note/check.
         """
     observed_at git:0fbb8941f2c4fe3598b74ad602b3777c1e7e1ae1
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.the-checked-in-quality-track-readme-points/1 ]
     author "fugu-ultra"
     created_at 2026-08-19
 }
@@ -511,11 +537,24 @@ record jpegxl-rs.papercut.the-first-phase-25-work-proposal-was-rejected/1 : pape
 
 record jpegxl-rs.papercut.the-first-phase-26-diagnostic-harness-run/1 : papercut {
     title "The first Phase 26 diagnostic harness run resolved its repository root…"
+    state superseded
+    statement """
+        The first Phase 26 diagnostic harness run resolved its repository root two levels too shallow and pointed at an obsolete input path. I corrected it to ../../.. and the pinned Phase 8 aggregate-instrumentation inputs before rerunning successfully.
+        """
+    observed_at git:61330eae78ef84e6c1fce88266ed1ddc99f42f82
+    author "codex"
+    created_at 2026-08-16
+}
+
+record jpegxl-rs.papercut.the-first-phase-26-diagnostic-harness-run/2 : papercut {
+    title "The first Phase 26 diagnostic harness run resolved its repository root…"
     state verified
     statement """
         The first Phase 26 diagnostic harness run resolved its repository root two levels too shallow and pointed at an obsolete input path. I corrected it to ../../.. and the pinned Phase 8 aggregate-instrumentation inputs before rerunning successfully.
         """
     observed_at git:61330eae78ef84e6c1fce88266ed1ddc99f42f82
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.the-first-phase-26-diagnostic-harness-run/1 ]
     author "codex"
     created_at 2026-08-16
 }
@@ -534,11 +573,24 @@ record jpegxl-rs.papercut.the-frozen-pqc-holdout-reducer-scripts-and/1 : papercu
 
 record jpegxl-rs.papercut.the-frozen-pr7-holdout-parser-assumed/1 : papercut {
     title "The frozen PR7 holdout parser assumed `ssimulacra2` immediately…"
+    state superseded
+    statement """
+        The frozen PR7 holdout parser assumed `ssimulacra2` immediately followed `psnr_db`; the current compare line inserts `ssimulacra2_jpxl` and its version first, so an otherwise successful 12 MP resumed cell was needlessly rerun. Parse named fields independently or share the checked-in compare parser.
+        """
+    observed_at git:41a2e3f20631e000954b9ea76612c70f1847e745
+    author "codex"
+    created_at 2026-08-24
+}
+
+record jpegxl-rs.papercut.the-frozen-pr7-holdout-parser-assumed/2 : papercut {
+    title "The frozen PR7 holdout parser assumed `ssimulacra2` immediately…"
     state verified
     statement """
         The frozen PR7 holdout parser assumed `ssimulacra2` immediately followed `psnr_db`; the current compare line inserts `ssimulacra2_jpxl` and its version first, so an otherwise successful 12 MP resumed cell was needlessly rerun. Parse named fields independently or share the checked-in compare parser.
         """
     observed_at git:41a2e3f20631e000954b9ea76612c70f1847e745
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.the-frozen-pr7-holdout-parser-assumed/1 ]
     author "codex"
     created_at 2026-08-24
 }
@@ -580,7 +632,7 @@ record jpegxl-rs.papercut.the-mandatory-cargo-clippy-workspace-all/2 : papercut 
 
 record jpegxl-rs.papercut.the-native-windows-workspace-test-gate-treated/1 : papercut {
     title "The native Windows workspace test gate treated the conformance corpus's…"
-    state verified
+    state superseded
     statement """
         The native Windows workspace test gate treated the conformance corpus's 166-byte `IntxLNK` symlink placeholder as a downloaded `reference_image.npy` and failed with `BadMagic`; the test's documented missing-reference skip handled absent/empty files but not Windows symlink placeholders.
         """
@@ -589,13 +641,39 @@ record jpegxl-rs.papercut.the-native-windows-workspace-test-gate-treated/1 : pap
     created_at 2026-08-19
 }
 
+record jpegxl-rs.papercut.the-native-windows-workspace-test-gate-treated/2 : papercut {
+    title "The native Windows workspace test gate treated the conformance corpus's…"
+    state verified
+    statement """
+        The native Windows workspace test gate treated the conformance corpus's 166-byte `IntxLNK` symlink placeholder as a downloaded `reference_image.npy` and failed with `BadMagic`; the test's documented missing-reference skip handled absent/empty files but not Windows symlink placeholders.
+        """
+    observed_at git:0fbb8941f2c4fe3598b74ad602b3777c1e7e1ae1
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.the-native-windows-workspace-test-gate-treated/1 ]
+    author "fugu-ultra"
+    created_at 2026-08-19
+}
+
 record jpegxl-rs.papercut.the-phase-32-corpus-harness-resolves-jpxl/1 : papercut {
+    title "The Phase-32 corpus harness resolves JPXL_PHASE32_PPM paths from the…"
+    state superseded
+    statement """
+        The Phase-32 corpus harness resolves JPXL_PHASE32_PPM paths from the package test working directory, so repo-relative paths that exist from the cargo invocation directory fail with an unlabelled Os NotFound. The harness should report the failing path or document that paths must be absolute.
+        """
+    observed_at git:537ff2822a2fde163a594097d7e7915307ae8185
+    author "Codex"
+    created_at 2026-08-21
+}
+
+record jpegxl-rs.papercut.the-phase-32-corpus-harness-resolves-jpxl/2 : papercut {
     title "The Phase-32 corpus harness resolves JPXL_PHASE32_PPM paths from the…"
     state verified
     statement """
         The Phase-32 corpus harness resolves JPXL_PHASE32_PPM paths from the package test working directory, so repo-relative paths that exist from the cargo invocation directory fail with an unlabelled Os NotFound. The harness should report the failing path or document that paths must be absolute.
         """
     observed_at git:537ff2822a2fde163a594097d7e7915307ae8185
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.the-phase-32-corpus-harness-resolves-jpxl/1 ]
     author "Codex"
     created_at 2026-08-21
 }
@@ -626,11 +704,24 @@ record jpegxl-rs.papercut.the-repository-root-and-the-jpxl-crate-root-use/1 : pa
 
 record jpegxl-rs.papercut.the-standing-quality-track-scripts-hard-coded/1 : papercut {
     title "The standing quality-track scripts hard-coded the old…"
+    state superseded
+    statement """
+        The standing quality-track scripts hard-coded the old /mnt/Samsung980_1TB checkout and assumed a Linux djxl plus jxl-oxide on PATH. In the current D: checkout the input links materialize as IntxLNK files under WSL and the Linux djxl misses libgif.so.7, so the Q2 run needed a repo-relative root, real copied inputs, and Windows-tool fallbacks with wslpath conversion.
+        """
+    observed_at git:e337cefd96bb5452fac01aab39535829f59f01b7
+    author "fugu"
+    created_at 2026-08-18
+}
+
+record jpegxl-rs.papercut.the-standing-quality-track-scripts-hard-coded/2 : papercut {
+    title "The standing quality-track scripts hard-coded the old…"
     state verified
     statement """
         The standing quality-track scripts hard-coded the old /mnt/Samsung980_1TB checkout and assumed a Linux djxl plus jxl-oxide on PATH. In the current D: checkout the input links materialize as IntxLNK files under WSL and the Linux djxl misses libgif.so.7, so the Q2 run needed a repo-relative root, real copied inputs, and Windows-tool fallbacks with wslpath conversion.
         """
     observed_at git:e337cefd96bb5452fac01aab39535829f59f01b7
+    closed_at 2026-12-06
+    supersedes [ @jpegxl-rs.papercut.the-standing-quality-track-scripts-hard-coded/1 ]
     author "fugu"
     created_at 2026-08-18
 }

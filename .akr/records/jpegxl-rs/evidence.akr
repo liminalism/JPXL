@@ -45,7 +45,7 @@ record jpegxl-rs.evidence.avx2-pooling-bit-identity-2026-08-26/1 : evidence {
 
 record jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/1 : evidence {
     title "B1 frequency gate: 97.4% of encodes still take 2+ canonical probes post-N3"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -56,9 +56,24 @@ record jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/2 : evidence {
+    title "B1 frequency gate: 97.4% of encodes still take 2+ canonical probes post-N3"
+    state verified
+    result pass
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "python3 .agent/scratch/phase0-remainder-20260830/q2_b1_frequency.py"
+    summary """
+        2772 existing Balanced trace cells (n3 sizing 1127 + mixed 518 + s2 shadow 1127): 97.4% of encodes at pixel_probes>=2 carrying 97.7% of wall (gates 50%/60%); wall-weighted mean 3.09 probes; >=8MP cells 2.95 mean. B1's frequency premise holds; the pairability+amortization gate (h>=0.7, a>=0.25) remains before implementation.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.b1-multi-probe-frequency-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/1 : evidence {
     title "B1-G: exact pairability hit rate is ~0 on the dense rung ladder — B1 closed"
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:e48312207f59f6dfc5fddf1da26e74205ec79929
@@ -69,9 +84,24 @@ record jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/2 : evidence {
+    title "B1-G: exact pairability hit rate is ~0 on the dense rung ladder — B1 closed"
+    state verified
+    result fail
+    method command
+    observed_at git:e48312207f59f6dfc5fddf1da26e74205ec79929
+    command "python3 .agent/scratch/phase0-remainder-20260830/b1g_hitrate.py (644 cells, 1213 paired probes, targets 70/80/85/90)"
+    summary """
+        B1-G pairability gate fails structurally: exact-rung speculation hits 1/1213 (h~0.001 vs the >=0.7 gate) for all three rules. The rung ladder is dense (scale integers), so the deterministic navigation's next rung is essentially never exactly guessable without the previous score: probe-1 expansion median 33% relative error, tighten probes median 1.8-2.8% - close, but pairing exactly requires equality. Only a Contract-B policy change (probe the guess instead of the aim) could pair, at the finalist-drift cost class that closed RT2. B1 closes.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.b1g-pairability-hit-rate-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/1 : evidence {
     title "B1-G shadow is byte-identical on the 16-cell grid"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
@@ -80,6 +110,21 @@ record jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/1 : evidence {
     summary """
         B1-G speculation shadow (commit afebb8b): 16/16 cells byte-identical codestreams and bit-identical probe scores vs the pre-change binary.
         """
+}
+
+record jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/2 : evidence {
+    title "B1-G shadow is byte-identical on the 16-cell grid"
+    state verified
+    result pass
+    method command
+    observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
+    command "python3 .agent/scratch/phase0-remainder-20260830/identity_b1g.py (16 cells vs jpxl-head-4f573b7)"
+    summary """
+        B1-G speculation shadow (commit afebb8b): 16/16 cells byte-identical codestreams and bit-identical probe scores vs the pre-change binary.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.b1g-shadow-identity-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.band-trial-caldev-low-targets-2026-09-02/1 : evidence {
@@ -148,7 +193,7 @@ record jpegxl-rs.evidence.bench-vs-libjxl-reproducible-2026-08-25/1 : evidence {
 
 record jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1 : evidence {
     title "ROW_LANES 8 to 6 in the horizontal blur is byte-identical and cuts Balanced quality wall 2.8-3.9% on both anchors"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
@@ -163,6 +208,27 @@ record jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1 : eviden
         @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31,
         @jpegxl-rs.observation.measuring-host-cannot-resolve-small-effects-2026-08-31
     ]
+}
+
+record jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2 : evidence {
+    title "ROW_LANES 8 to 6 in the horizontal blur is byte-identical and cuts Balanced quality wall 2.8-3.9% on both anchors"
+    state verified
+    result pass
+    method command
+    observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
+    command """
+        cargo test -p jpxl-perceptual --release row_lanes_bench -- --ignored --nocapture (lane sweep); python3 JPXL/tools/quiet_ab.py --arm base=<HEAD> --arm l6=<ROW_LANES=6> --arm l4=<ROW_LANES=4> --threads 4,6 --reps 12 --identity
+        """
+    summary """
+        One horizontal-blur recursion step keeps six live [f64; ROW_LANES] arrays (prev and prev2 per pole, plus sum and acc). At the previous ROW_LANES=8 that is twelve of AVX2's sixteen ymm registers before addressing, loads or the f32 conversion, and the state spilled to the stack every sample: the instruction mix of horizontal_band_avx2, the encoder's top leaf at 14.1% of wall, was 25.9% stack spill/fill, 21.9% shuffle, 16.7% scalar-double FP and only 9.6% vector work. A first fix that gave pole_step fixed-size array parameters instead of slices changed the mix by less than a point and was reverted -- inline(always) had already exposed the lengths, so slice erasure was not the mechanism. Sweeping the lane count with the in-tree row_lanes_bench (4000-wide band, ns/sample, plane/product) gave 2: 2.06/2.18, 4: 1.99/2.15, 6: 1.66/1.98, 8: 2.65/2.62, 12: 2.63/2.74, 16: 3.36/3.40 -- a sharp non-monotonic optimum at 6, worth -37.6% plane and -24.6% product against the shipped 8. Making horizontal_padded_lanes lane-count-generic (it previously spelled out eight outputs) was separately measured as neutral at 8 lanes, so the win is the lane count alone. End-to-end three-arm A/B through JPXL/tools/quiet_ab.py, pinned to the six physical P-cores, ABBA-interleaved, 12 repetitions, percentile-bootstrap CI on the paired ratio: ROW_LANES=6 versus HEAD gives 0.9685 [0.9583, 0.9780] at 4.3 MP t4, 0.9606 [0.9499, 0.9794] at 4.3 MP t6, 0.9702 [0.9586, 0.9836] at 12 MP t4 and 0.9725 [0.9677, 0.9837] at 12 MP t6 -- four of four FASTER with every interval excluding 1.0. ROW_LANES=4 is materially weaker (0.988-0.995), matching the microbench ordering. Codestreams are byte-identical. Wall moves less than the kernel because horizontal_band is 14.1% of wall and BAND_ROWS=64 leaves a four-row remainder per band on the scalar path at six lanes; routing that remainder through a narrower lane group is the obvious follow-up. Measured on a thermally saturated host (96 C, 1050-1920 MHz, load ~3.5), which the harness reports: the effect is far outside the harness's demonstrated noise floor of about 0.5%, established by a null A/B of the release binary against a copy of itself returning 1.0004 [0.9922, 1.0052].
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    derived_from [
+        @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31,
+        @jpegxl-rs.observation.measuring-host-cannot-resolve-small-effects-2026-08-31
+    ]
+    supersedes [ @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.case-predictor-blind-holdout-balanced-2026-09-02/1 : evidence {
@@ -413,7 +479,7 @@ record jpegxl-rs.evidence.case-predictor-workspace-gates-2026-09-02/1 : evidence
 
 record jpegxl-rs.evidence.certified-rejection-shadow-bound-2026-09-01/1 : evidence {
     title "The cumulative-error unit test proves every partial is non-decreasing and closes exactly on weighted_error; the weight-table test asserts the non-negative-weight premise."
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:f93b79870575797ae9549d66db36c395d2cb8ee3
@@ -424,9 +490,24 @@ record jpegxl-rs.evidence.certified-rejection-shadow-bound-2026-09-01/1 : eviden
         """
 }
 
+record jpegxl-rs.evidence.certified-rejection-shadow-bound-2026-09-01/2 : evidence {
+    title "The cumulative-error unit test proves every partial is non-decreasing and closes exactly on weighted_error; the weight-table test asserts the non-negative-weight premise."
+    state verified
+    result pass
+    method command
+    observed_at git:f93b79870575797ae9549d66db36c395d2cb8ee3
+    command "cd JPXL && cargo test -p jpxl-perceptual --features evaluator --lib && cargo test -p jpxl-encode-policy --lib"
+    summary """
+        The cumulative-error unit test proves every partial is non-decreasing and closes exactly on weighted_error; the weight-table test asserts the non-negative-weight premise.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.certified-rejection-shadow-bound-2026-09-01/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.certified-rejection-shadow-corpus-2026-09-01/1 : evidence {
     title "The 94-scored-fixture shadow corpus has 129 infeasible probes; all cross before the final scale, with 239 of 752 scale steps omitted in the ideal early-exit model."
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:f93b79870575797ae9549d66db36c395d2cb8ee3
@@ -435,6 +516,21 @@ record jpegxl-rs.evidence.certified-rejection-shadow-corpus-2026-09-01/1 : evide
     summary """
         The 94-scored-fixture shadow corpus has 129 infeasible probes; all cross before the final scale, with 239 of 752 scale steps omitted in the ideal early-exit model.
         """
+}
+
+record jpegxl-rs.evidence.certified-rejection-shadow-corpus-2026-09-01/2 : evidence {
+    title "The 94-scored-fixture shadow corpus has 129 infeasible probes; all cross before the final scale, with 239 of 752 scale steps omitted in the ideal early-exit model."
+    state verified
+    result pass
+    method command
+    observed_at git:f93b79870575797ae9549d66db36c395d2cb8ee3
+    command "JPXL_REJECTION_SHADOW=1 .agent/scratch/exact-base-encoder-20260901/run-rejection-shadow.sh && python3 .agent/scratch/exact-base-encoder-20260901/analyze_rejection_shadow.py .agent/scratch/exact-base-encoder-20260901/rejection-shadow.jsonl"
+    summary """
+        The 94-scored-fixture shadow corpus has 129 infeasible probes; all cross before the final scale, with 239 of 752 scale steps omitted in the ideal early-exit model.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.certified-rejection-shadow-corpus-2026-09-01/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.certified-rejection-shadow-workspace-gates-2026-09-01/1 : evidence {
@@ -475,7 +571,7 @@ record jpegxl-rs.evidence.cli-netpbm-workspace-gates-2026-08-21/1 : evidence {
 
 record jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/1 : evidence {
     title "Shadow classifier: full gap coverage, ~3 ms photo cost, byte-identical"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4e10611c952b112cf2c6da25c53da35bdd8b0ac1
@@ -484,6 +580,21 @@ record jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/1 : evidence {
     summary """
         Shadow content classifier (content_class.rs, commit 4e10611): census-first rule (uncapped, <=65536 colours, <=1 colour per 50 px) routes 104/121 screenshots and covers every image with a >=1.4x gap (zero misses); the 15-17 unrouted screens are ones JPXL already wins (geomean 0.77x vs ZenJXL). Photo negative controls classify PhotoLike via the early census cap in ~3 ms on a 4.3 MP photo (~0.05% of wall, gate <=2%); a routed 1.1 MP screenshot costs ~8-13 ms. Byte identity 16/16 cells (bytes + probe scores) vs the kept HEAD binary; workspace release tests, clippy -D warnings, fmt all pass. bpg-rs TextLike per-cell rule ported faithfully but its orientation-entropy arm does not fire on anti-aliased text (textlike_share ~0 on true screenshots); the census carries the routing signal, cell crisp/structure shares kept as trace diagnostics.
         """
+}
+
+record jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/2 : evidence {
+    title "Shadow classifier: full gap coverage, ~3 ms photo cost, byte-identical"
+    state verified
+    result pass
+    method command
+    observed_at git:4e10611c952b112cf2c6da25c53da35bdd8b0ac1
+    command "python3 .agent/scratch/text-aware-20260830/identity_shadow.py"
+    summary """
+        Shadow content classifier (content_class.rs, commit 4e10611): census-first rule (uncapped, <=65536 colours, <=1 colour per 50 px) routes 104/121 screenshots and covers every image with a >=1.4x gap (zero misses); the 15-17 unrouted screens are ones JPXL already wins (geomean 0.77x vs ZenJXL). Photo negative controls classify PhotoLike via the early census cap in ~3 ms on a 4.3 MP photo (~0.05% of wall, gate <=2%); a routed 1.1 MP screenshot costs ~8-13 ms. Byte identity 16/16 cells (bytes + probe scores) vs the kept HEAD binary; workspace release tests, clippy -D warnings, fmt all pass. bpg-rs TextLike per-cell rule ported faithfully but its orientation-entropy arm does not fire on anti-aliased text (textlike_share ~0 on true screenshots); the census carries the routing signal, cell crisp/structure shares kept as trace diagnostics.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.contract-b-boundary-held-2026-09-01/1 : evidence {
@@ -551,7 +662,7 @@ record jpegxl-rs.evidence.contract-b-trial-workspace-gates-2026-09-02/1 : eviden
 
 record jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/1 : evidence {
     title "E1-a under a relaxed cap: ~6% wall for +0.42 GiB — below the operator's 10% bar"
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
@@ -562,9 +673,24 @@ record jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/2 : evidence {
+    title "E1-a under a relaxed cap: ~6% wall for +0.42 GiB — below the operator's 10% bar"
+    state verified
+    result fail
+    method command
+    observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
+    command "python3 .agent/scratch/phase0-remainder-20260830/wall_ab3.py (jpxl-e1a-24m = HEAD + LOW_MEMORY_PIXELS 24M)"
+    summary """
+        Operator offered a 2.2-2.5 GB memory cap if it buys ~10% wall. Measured: E1-a retention saves 5.8% (12MP t8) / 6.2% (t4) for ~2.34 GiB peak, nothing below 8MP. Below the 10% bar — LOW_MEMORY_PIXELS stays 8M; variant binary kept in scratch.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 : evidence {
     title "E1-a retested on a quiet pinned host buys 8.9-10.2% at 12 MP for 2.36 GiB, not the ~6% the closure recorded"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
@@ -581,9 +707,30 @@ record jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 : evidence {
     ]
 }
 
+record jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2 : evidence {
+    title "E1-a retested on a quiet pinned host buys 8.9-10.2% at 12 MP for 2.36 GiB, not the ~6% the closure recorded"
+    state verified
+    result pass
+    method command
+    observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
+    command """
+        python3 JPXL/tools/quiet_ab.py --arm base=<HEAD> --arm l6=<ROW_LANES=6> --arm l6e1a=<ROW_LANES=6 + LOW_MEMORY_PIXELS=24M> --threads 4,6 --reps 16 --rss --identity
+        """
+    summary """
+        E1-a (reference::LOW_MEMORY_PIXELS 8 MP to 24 MP, retaining the source-side blurred moments at 12 MP) was closed 2026-08-30 on a loaded-host reading of -4..-6% wall against the operator's ~10% bar for the relaxed 2.2-2.5 GB memory envelope. Retested on an idle host (3.2% CPU busy at the start; load average is not a usable idleness gate here because the repo's ntfs-3g FUSE mount parks tasks in D state and reads 1.5-2.0 when idle), pinned to the six physical P-cores, ABBA-interleaved, 16 repetitions, per-child peak RSS via os.wait4, stacked on top of the ROW_LANES=6 blur fix: 12 MP t4 ratio 0.8985 [0.8842, 0.9102] and 12 MP t6 0.9111 [0.8999, 0.9219] against unmodified HEAD, both intervals excluding 1.0. Isolating E1-a from the lane fix by dividing the two candidate arms gives roughly -8.0% (t4) and -5.8% (t6) for E1-a alone, so the combined -10.2%/-8.9% is what actually clears the bar. Peak RSS at 12 MP is 2396 MiB (t4) and 2416 MiB (t6) against a 1979 MiB baseline: +417/+438 MiB, landing at 2.34-2.36 GiB, inside the operator's stated 2.2-2.5 GB envelope. The 4.3 MP anchor is unaffected as expected (4.32 M pixels never crossed the old 8 MP threshold, so both arms take the same path: 0.9830 and 0.9652, statistically the lane fix alone). Codestreams byte-identical. This does not by itself promote E1-a: it re-opens the trade the 2026-08-30 closure decided against, on a measurement the closure could not have made, and the memory-12mp acceptance check on @jpegxl-rs.work.pqc-usable-efforts-cost still states a 2.0 GB cap that this would breach and that the operator would have to renegotiate explicitly.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    derived_from [
+        @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31,
+        @jpegxl-rs.observation.measuring-host-cannot-resolve-small-effects-2026-08-31
+    ]
+    supersedes [ @jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1a-scratch-retention-breaches-memory-anchor-2026-08-30/1 : evidence {
     title "E1-a: 12 MP probe-scratch retention breaches the 2.0 GB memory anchor; closed"
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -594,9 +741,24 @@ record jpegxl-rs.evidence.e1a-scratch-retention-breaches-memory-anchor-2026-08-3
         """
 }
 
+record jpegxl-rs.evidence.e1a-scratch-retention-breaches-memory-anchor-2026-08-30/2 : evidence {
+    title "E1-a: 12 MP probe-scratch retention breaches the 2.0 GB memory anchor; closed"
+    state verified
+    result fail
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "python3 .agent/scratch/phase0-remainder-20260830/rss_e1a.py"
+    summary """
+        Two variants, both 16/16 byte+score identical (identity_e1a.py vs the kept 146fbd5 baseline binary): full retention (LOW_MEMORY_PIXELS 8->24 MP) gives 12 MP wall 0.938 fast / 0.956 balanced but RSS +458/+434 MiB (balanced 2.34 GiB vs <=2.0 GiB memory-12mp check, baseline 1.915 GiB, ~87 MiB headroom); retention with a release-before-exact-pricing hook still +392/+367 MiB - the resident peak overlaps the probe planning loop, so any cross-probe retention sits on top of it. Code reverted (rebuilt binary byte-identical to baseline). Durable trade recorded: -4..-6% 12 MP wall is available for +~380 MiB peak only if the memory ceiling is ever renegotiated.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1a-scratch-retention-breaches-memory-anchor-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1b1-epf-parallel-pad-gates-2026-08-30/1 : evidence {
     title "E1-b1: parallel EPF halo pads are byte-identical with unchanged RSS"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -607,9 +769,24 @@ record jpegxl-rs.evidence.e1b1-epf-parallel-pad-gates-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.e1b1-epf-parallel-pad-gates-2026-08-30/2 : evidence {
+    title "E1-b1: parallel EPF halo pads are byte-identical with unchanged RSS"
+    state verified
+    result pass
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "python3 .agent/scratch/phase0-remainder-20260830/identity_e1a.py && python3 .agent/scratch/phase0-remainder-20260830/rss_e1a.py"
+    summary """
+        d1a00c9 builds the three per-step PaddedPlane halo copies as parallel executor items. 16/16 locked cells byte-identical with bit-identical canonical+surrogate probe scores vs the 146fbd5 baseline binary; RSS +-0 MiB at 4.3/12/50 MP. Wall delta within loaded-host noise; no quiet-host wall claim is made. The sigma-field hoist the plan doc listed (E1-b0) was already present at HEAD.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1b1-epf-parallel-pad-gates-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1b2-pad-share-below-gate-2026-08-30/1 : evidence {
     title "E1-b2 gate: EPF pad share 1.19% < 4% — closed"
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
@@ -620,9 +797,24 @@ record jpegxl-rs.evidence.e1b2-pad-share-below-gate-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.e1b2-pad-share-below-gate-2026-08-30/2 : evidence {
+    title "E1-b2 gate: EPF pad share 1.19% < 4% — closed"
+    state verified
+    result fail
+    method command
+    observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
+    command "perf report -i q12-t8-cg.data --children (PaddedPlane::new_in 1.19% vs the >=4% E1-b2 gate)"
+    summary """
+        E1-b2 band-parallel halo pad gate fails: the whole EPF pad is 1.19% of the 12MP Balanced wall after E1-b1 parallelized it (gate >=4%). E1-b2 and b3 close permanently.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1b2-pad-share-below-gate-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1d-eight-lane-horizontal-blur-2026-08-30/1 : evidence {
     title "E1-d: 8-lane horizontal blur recursion is 36-39% faster on the kernel, bit-identical"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -633,9 +825,24 @@ record jpegxl-rs.evidence.e1d-eight-lane-horizontal-blur-2026-08-30/1 : evidence
         """
 }
 
+record jpegxl-rs.evidence.e1d-eight-lane-horizontal-blur-2026-08-30/2 : evidence {
+    title "E1-d: 8-lane horizontal blur recursion is 36-39% faster on the kernel, bit-identical"
+    state verified
+    result pass
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "cargo test -p jpxl-perceptual --release row_lanes_bench -- --ignored --nocapture && python3 .agent/scratch/phase0-remainder-20260830/identity_e1a.py"
+    summary """
+        ROW_LANES 4->8 (259b728): four lanes were one f64x4 vector on a serial dependency chain (latency-bound); eight lanes are two independent chains. horizontal_band microbench 4000x512: plane 4.06->2.61 ns/sample (-36%), product 4.39->2.66 (-39%), far past the 10% keep threshold. New lane-vs-scalar equality test pins every height remainder of both input kinds; 16/16 locked identity cells byte-identical with bit-identical canonical+surrogate probe scores vs the 146fbd5 baseline binary. Kernel runs on the reference build and every probe's metric blur; whole-wall effect deliberately unclaimed until a quiet-host run.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1d-eight-lane-horizontal-blur-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1e-two-chain-xyb-negative-2026-08-30/1 : evidence {
     title "E1-e two-chain XYB regroup does not pay — reverted, closed"
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:4be088eceb3e911945e1e5001ffc92ebb97f5f14
@@ -646,9 +853,24 @@ record jpegxl-rs.evidence.e1e-two-chain-xyb-negative-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.e1e-two-chain-xyb-negative-2026-08-30/2 : evidence {
+    title "E1-e two-chain XYB regroup does not pay — reverted, closed"
+    state verified
+    result fail
+    method command
+    observed_at git:4be088eceb3e911945e1e5001ffc92ebb97f5f14
+    command "python3 .agent/scratch/phase0-remainder-20260830/wall_e1e.py; perf record -F 997 on both binaries"
+    summary """
+        E1-e (8-pixel two-chain regroup of the XYB cbrt Newton loop) is bit-identical (16/16) but does not pay: the planes_to_positive_xyb leaf share does not drop (7.99->7.50 / 5.65->6.38 across CPU sections) and the loaded-host interleaved wall reads +0.8..1.4%. The vdivpd chain is throughput-bound, not latency-bound, so extra ILP buys nothing. Kill rule fired; code reverted (rebuilt binary byte-identical to HEAD 4be088e). E1-e closed permanently.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1e-two-chain-xyb-negative-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/1 : evidence {
     title "E1-g direct-table classification: bit-exact, -2.7..-3.1% wall"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4be088eceb3e911945e1e5001ffc92ebb97f5f14
@@ -657,6 +879,21 @@ record jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/1 : evidenc
     summary """
         E1-g (commit 4be088e): direct-table depth classification is byte-identical on the 16-cell grid and cuts the interleaved quality wall to 0.973 (4.3MP t8), 0.972 (12MP t8), 0.969 (12MP t4) vs the pre-change binary. Direct table resolves 99.6% of buckets at 8-bit; equality + resolution-floor tests added.
         """
+}
+
+record jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/2 : evidence {
+    title "E1-g direct-table classification: bit-exact, -2.7..-3.1% wall"
+    state verified
+    result pass
+    method command
+    observed_at git:4be088eceb3e911945e1e5001ffc92ebb97f5f14
+    command "python3 .agent/scratch/phase0-remainder-20260830/identity_e1g.py; python3 .agent/scratch/phase0-remainder-20260830/wall_e1g.py"
+    summary """
+        E1-g (commit 4be088e): direct-table depth classification is byte-identical on the 16-cell grid and cuts the interleaved quality wall to 0.973 (4.3MP t8), 0.972 (12MP t8), 0.969 (12MP t4) vs the pre-change binary. Direct table resolves 99.6% of buckets at 8-bit; equality + resolution-floor tests added.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 : evidence {
@@ -718,7 +955,7 @@ record jpegxl-rs.evidence.epf-bounds-check-removal-negative-2026-08-31/1 : evide
 
 record jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 : evidence {
     title "Hoisting the EPF reciprocal-sigma divide to once per 8x8 block is byte-identical and worth 0.6-3.3%"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
@@ -733,6 +970,27 @@ record jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 : evidence {
         @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31,
         @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31
     ]
+}
+
+record jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2 : evidence {
+    title "Hoisting the EPF reciprocal-sigma divide to once per 8x8 block is byte-identical and worth 0.6-3.3%"
+    state verified
+    result pass
+    method command
+    observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
+    command """
+        perf record -F 997 -e cpu_core/cycles/ with perf annotate instruction-mix classification; python3 JPXL/tools/quiet_ab.py --arm base=<HEAD> --arm prev=<lanes+pool+E1a> --arm epf=<+EPF hoist> --threads 4,6 --reps 16 --identity
+        """
+    summary """
+        restoration::epf_weight computed inv_sigma = step_multiplier(params) * 4.0 * (1 - sqrt(0.5)) / sigma inline, once per tap per pixel, although it depends only on the step, the parameters and the block's sigma -- all constant across an 8x8 EPF block. With a dozen taps that is roughly ninety-six identical f32 divides per block, and the divss was visible in the kernel's profile. The factor is now split into epf_inv_sigma() and epf_weight_with_inv_sigma(); epf_weight keeps its signature and calls both, so the public API and its semantics are unchanged. epf_step_rows_impl walks each row a block at a time, computing the sigma lookup, the skip decision and inv_sigma once per block, and the at_block_border test is split into its row-constant part (true for the whole row on a block's first and last row) and its column part. The hoist is guarded by the existing skip test, so block_sigma is at least EPF_SIGMA_SKIP_THRESHOLD and the divide cannot see zero. Instruction mix of epf_step_rows_fma before and after: scalar-double FP 15.8% to 8.3%, ymm 25.1% to 30.5%, scalar int/control 38.0% to 34.7%. The int/control share barely moves because the per-access bounds checks are untouched -- that remains the kernel's largest single component and the obvious next lever. Wall, three-arm pinned ABBA A/B at 16 repetitions on a host at 1.8% CPU busy and 71 C at start: isolating the hoist by dividing the epf arm by the prev arm gives -2.5% and -3.3% at 4.3 MP (t4, t6) and -1.3% and -0.6% at 12 MP, positive on all four cells. The 4.3 MP anchor gains more because EPF is a larger share of its wall. Codestreams byte-identical; jpxl-core's 159 tests pass. Cumulative for the four changes of 2026-08-31 (ROW_LANES=6, pool fourth-power hoist, E1-a retention, this) against unmodified HEAD: 0.9501/0.9429 at 4.3 MP t4/t6 and 0.8691/0.8895 at 12 MP t4/t6; the canonical rebuild confirms 0.9485 [0.9257, 0.9628] and 0.8882 [0.8754, 0.9019] at t6 with peak RSS 931 MiB and 2415 MiB.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    derived_from [
+        @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31,
+        @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31
+    ]
+    supersedes [ @jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.event-replay-identity-2026-09-01/1 : evidence {
@@ -1591,7 +1849,7 @@ record jpegxl-rs.evidence.modular-search-chaff-2026-08-10/1 : evidence {
 
 record jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1 : evidence {
     title "N0 quantizer-ladder extraction is byte-identical on 13 quality and rate cells"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:2ed12734c616bf5d39663b70a2d2d8451e1456cf
@@ -1602,9 +1860,24 @@ record jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/2 : evidence {
+    title "N0 quantizer-ladder extraction is byte-identical on 13 quality and rate cells"
+    state verified
+    result pass
+    method command
+    observed_at git:2ed12734c616bf5d39663b70a2d2d8451e1456cf
+    command "python3 .agent/scratch/n0-ladder-extract-20260829/identity_n0.py"
+    summary """
+        Release CLI built from the current tree and from e895c32 produced identical SHA-256 codestreams on all 13 cells: eight --quality cells (fast q70/q80 and balanced q85/q90 over photo-201839-large-4000x3000, photo-201839-mid-2400x1800, photo-203230-mid2-2832x2124, scene-20240502_151356) and five --target-bytes cells (200 kB, 1.5 MB, 6 MB, 400 kB, 4 MB) whose tight targets drive the search above global_scale's ceiling into the HfMul segments. Workspace cargo test (fast-debug), clippy --workspace --all-targets -D warnings, and cargo fmt --all --check all pass at the same commit.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.n0-ladder-extraction-byte-identical/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1 : evidence {
     title "N1 shared crossing mathematics: identical probe sequences and byte-identical output"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:760a3e057e5539effe6c4f4f20d4e0531ac50d6a
@@ -1615,9 +1888,24 @@ record jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.n1-shared-crossing-probe-parity/2 : evidence {
+    title "N1 shared crossing mathematics: identical probe sequences and byte-identical output"
+    state verified
+    result pass
+    method command
+    observed_at git:760a3e057e5539effe6c4f4f20d4e0531ac50d6a
+    command "python3 .agent/scratch/n0-ladder-extract-20260829/trace_parity.py && python3 .agent/scratch/n0-ladder-extract-20260829/identity_n0.py"
+    summary """
+        After replacing rate.rs's interpolated_rung/two_anchor_target_rung/target_rung_from_slope and quality.rs's log_loss_crossing/geometric_step/alpha fit with navigation.rs, 24/24 cells produced identical probe sequences against e895c32 — every probe's rung, global_scale, hf_mul, effective_scale, score, bytes, structure source and feasibility compared as exact text through JPXL_QUALITY_TRACE (jpxl.quality-trace/2) and JPXL_RATE_TRACE — and 16/16 cells were byte-identical. Cells span both rate presets (default exhaustive bisection and --effort fast's two-anchor anchor-sketch controller, which is the only path through the two-anchor slope fit and the anchored correction), both quality efforts, and the saturated-gradient and text-screenshot tails. cargo test --workspace (1605 passed, 0 failed), clippy --workspace --all-targets -D warnings and fmt --all --check pass at the same commit. No wall measurement: this phase makes no wall claim.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.n1-shared-crossing-probe-parity/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1 : evidence {
     title "N3 confident stop: 490/490 holdout cells byte-identical, 0 floor violations, reconstructions and wall down"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:ea65364f1398914ec619e1c38124e89141f2d0e1
@@ -1626,6 +1914,21 @@ record jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1 : evidence
     summary """
         N3's confident one-probe stop (ea65364), pre-N3 vs N3 interleaved on both reserved holdouts: ext-holdout 350/350 cells and locked mixed holdout 140/140 cells with byte geomean and worst-cell ratio exactly 1.0 (every output byte-identical), 0 floor violations on either arm, total reconstructions 1591 to 1557, wall geomean 0.979/0.985. Sizing on 1652 calibration/development trace cells: the stop fires 88 times, and in all 88 the full search chose exactly the stopped rung; the 1.5-point band admits byte losses (worst +13%) and the ood-only gate admits one saturated-class +5.5% cell, so the shipped rule keeps MET_OVERSHOOT_BAND (1.0) and the strict fallback_reason gate. Firing cells drop to one canonical probe, the 12 MP anchor at q95 included.
         """
+}
+
+record jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/2 : evidence {
+    title "N3 confident stop: 490/490 holdout cells byte-identical, 0 floor violations, reconstructions and wall down"
+    state verified
+    result pass
+    method command
+    observed_at git:ea65364f1398914ec619e1c38124e89141f2d0e1
+    command "python3 JPXL/tools/one_shot_promotion_ab.py --manifest test-set/ext-polart-manifest.json --splits ext-holdout ...; python3 JPXL/tools/one_shot_promotion_ab.py --manifest test-set/quality-corpus.json --splits holdout ..."
+    summary """
+        N3's confident one-probe stop (ea65364), pre-N3 vs N3 interleaved on both reserved holdouts: ext-holdout 350/350 cells and locked mixed holdout 140/140 cells with byte geomean and worst-cell ratio exactly 1.0 (every output byte-identical), 0 floor violations on either arm, total reconstructions 1591 to 1557, wall geomean 0.979/0.985. Sizing on 1652 calibration/development trace cells: the stop fires 88 times, and in all 88 the full search chose exactly the stopped rung; the 1.5-point band admits byte losses (worst +13%) and the ood-only gate admits one saturated-class +5.5% cell, so the shipped rule keeps MET_OVERSHOOT_BAND (1.0) and the strict fallback_reason gate. Firing cells drop to one canonical probe, the 12 MP anchor at q95 included.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.n3-confident-stop-byte-identical-holdouts/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.native-cjxl-match-2026-08-19/1 : evidence {
@@ -1667,7 +1970,7 @@ record jpegxl-rs.evidence.native-tooling-no-codec-change-2026-08-19/1 : evidence
 
 record jpegxl-rs.evidence.near-palette-competition-offline-2026-08-30/1 : evidence {
     title "Offline near-palette competition: -28.7% routed bytes, flips the ZenJXL gap"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4e10611c952b112cf2c6da25c53da35bdd8b0ac1
@@ -1676,6 +1979,21 @@ record jpegxl-rs.evidence.near-palette-competition-offline-2026-08-30/1 : eviden
     summary """
         Offline B3 candidate competition on the 101 routed q85-met screenshots: candidates {VarDCT q85, lossless Modular e5, 256- and 64-colour reduced rasters (undithered) encoded lossless e5}, smallest candidate with canonical SSIMULACRA2 >= 85 wins. Corpus bytes 9.29 MB -> 6.62 MB (-28.7%); per-image geomean 1.43x, med 1.37x, max 5.96x, 71/101 improved, 0 floor violations, never larger than VarDCT by construction. Winners: k64 x51, VarDCT x30, k256 x18, lossless x2. Gap vs ZenJXL at matched-or-better score flips from geomean 1.22x to 0.82x. Cost: extra candidates median 1.94 s / max 7.5 s per routed image (unoptimized: external quantizer + two full lossless e5 encodes) - the in-tree implementation needs a deterministic colour quantizer and early candidate pruning (B4) to fit a wall budget.
         """
+}
+
+record jpegxl-rs.evidence.near-palette-competition-offline-2026-08-30/2 : evidence {
+    title "Offline near-palette competition: -28.7% routed bytes, flips the ZenJXL gap"
+    state verified
+    result pass
+    method command
+    observed_at git:4e10611c952b112cf2c6da25c53da35bdd8b0ac1
+    command "python3 .agent/scratch/text-aware-20260830/b3_ladder.py"
+    summary """
+        Offline B3 candidate competition on the 101 routed q85-met screenshots: candidates {VarDCT q85, lossless Modular e5, 256- and 64-colour reduced rasters (undithered) encoded lossless e5}, smallest candidate with canonical SSIMULACRA2 >= 85 wins. Corpus bytes 9.29 MB -> 6.62 MB (-28.7%); per-image geomean 1.43x, med 1.37x, max 5.96x, 71/101 improved, 0 floor violations, never larger than VarDCT by construction. Winners: k64 x51, VarDCT x30, k256 x18, lossless x2. Gap vs ZenJXL at matched-or-better score flips from geomean 1.22x to 0.82x. Cost: extra candidates median 1.94 s / max 7.5 s per routed image (unoptimized: external quantizer + two full lossless e5 encodes) - the in-tree implementation needs a deterministic colour quantizer and early candidate pruning (B4) to fit a wall budget.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.near-palette-competition-offline-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.opt-b-bulk-bitwriter/1 : evidence {
@@ -5921,7 +6239,7 @@ record jpegxl-rs.evidence.pipeline-metadata-seam-recheck-2026-09-08/1 : evidence
 
 record jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 : evidence {
     title "Hoisting the pooled fourth powers out of the ordered fold removes all scalar FP from accumulate_band and is byte-identical"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
@@ -5938,9 +6256,30 @@ record jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 : evidence {
     ]
 }
 
+record jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2 : evidence {
+    title "Hoisting the pooled fourth powers out of the ordered fold removes all scalar FP from accumulate_band and is byte-identical"
+    state verified
+    result pass
+    method command
+    observed_at git:70626bfc1deec08f10bbd52d24a41061388e2657
+    command """
+        perf record -F 997 -e cpu_core/cycles/ then perf annotate instruction-mix classification; python3 JPXL/tools/quiet_ab.py --arm base=<HEAD> --arm l6=<ROW_LANES=6> --arm pool=<l6 + hoist> --threads 4,6 --reps 16 --identity
+        """
+    summary """
+        pool::accumulate_band_impl computes each pixel's two error terms in a lane-parallel stage, then folds them into six running f64 sums in pixel order -- an ordering the bit-identity contract requires. The fourth powers (d*d*d*d, artifact^4, lost^4) and the two rectifications sat inside that ordered fold, so nine multiplies and two clamps per lane executed one lane at a time. Each depends on its own pixel alone, so they move into the lane-parallel stage as the same expressions on the same values, leaving stage 2 with only the six ordered additions; the addition order is untouched. Instruction mix of accumulate_band_avx2 before and after: scalar-double FP 30.8% to 0.0%, ymm vector work 8.7% to 50.3%, stack spill 4.3% to 0.6%, shuffle 23.9% to 20.6%. The symbol leaves the top six leaves (was 4.73% of wall). Wall, three-arm pinned ABBA A/B at 16 repetitions against unmodified HEAD, with the ROW_LANES=6 blur fix in both candidate arms: l6+hoist gives 0.9579 (4.3 MP t4), 0.9520 (4.3 MP t6), 0.9708 (12 MP t4) and 0.9561 (12 MP t6), all FASTER with intervals excluding 1.0. Dividing out the lane fix isolates the hoist at roughly -2.6% and -1.7% on the 12 MP cells, -1.2% at 4.3 MP t6 and +0.4% at 4.3 MP t4 -- consistent with prediction, since accumulate_band is 4.7% of wall and removing a third of it is worth about 1.5%. The isolated per-cell effect sits near the harness's resolution and is mixed in sign, so the hoist is supported mainly by the unambiguous codegen change and the consistent combined result rather than by any single cell. Codestreams byte-identical. Note one inconsistent reading: the l6 arm measured 0.9968 at 12 MP t4 in this run against 0.9702 and 0.9764 in two earlier runs, while the pool arm containing it measured 0.9708 in the same cell; that l6 cell is treated as an artifact, not a regression. Combined final binary (both changes) against HEAD at t6: 0.9751 (4.3 MP) and 0.9672 (12 MP), byte-identical.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    derived_from [
+        @jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31,
+        @jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31
+    ]
+    supersedes [ @jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.pqc-cost-close-reverification-2026-08-30/1 : evidence {
     title "pqc-usable-efforts-cost closing re-verification at 94e8dc4"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:94e8dc4cb3bf8a82e312eb5a47e57886af447ea1
@@ -5949,6 +6288,21 @@ record jpegxl-rs.evidence.pqc-cost-close-reverification-2026-08-30/1 : evidence 
     summary """
         Closing re-verification of all four pqc-usable-efforts-cost checks at HEAD 94e8dc4: (1) wall-anchors-v2 - quiet-host Balanced/rate ratios ~2.30x (4.3 MP) and ~3.21x (12 MP) at 8 threads with E1-g landed (wall-e1g.json + w1b floors), under the operator-accepted 2.5x/3.5x ceilings; (2) memory-12mp - the 2026-08-25 2.0 GB measurement stands: no allocation-lifetime change since touched the 12 MP Balanced peak (E1-g adds a 65k-entry f32 table ~256 KB; the shadow classifier a transient 2 MiB bitset); (3) production-identity - 16/16 locked cells byte-identical with bit-identical probe scores vs the kept HEAD binary; (4) workspace-gates - release tests, clippy -D warnings, fmt all pass at this commit.
         """
+}
+
+record jpegxl-rs.evidence.pqc-cost-close-reverification-2026-08-30/2 : evidence {
+    title "pqc-usable-efforts-cost closing re-verification at 94e8dc4"
+    state verified
+    result pass
+    method command
+    observed_at git:94e8dc4cb3bf8a82e312eb5a47e57886af447ea1
+    command "python3 .agent/scratch/text-aware-20260830/identity_shadow.py && cd JPXL && cargo test --workspace --release && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all --check"
+    summary """
+        Closing re-verification of all four pqc-usable-efforts-cost checks at HEAD 94e8dc4: (1) wall-anchors-v2 - quiet-host Balanced/rate ratios ~2.30x (4.3 MP) and ~3.21x (12 MP) at 8 threads with E1-g landed (wall-e1g.json + w1b floors), under the operator-accepted 2.5x/3.5x ceilings; (2) memory-12mp - the 2026-08-25 2.0 GB measurement stands: no allocation-lifetime change since touched the 12 MP Balanced peak (E1-g adds a 65k-entry f32 table ~256 KB; the shadow classifier a transient 2 MiB bitset); (3) production-identity - 16/16 locked cells byte-identical with bit-identical probe scores vs the kept HEAD binary; (4) workspace-gates - release tests, clippy -D warnings, fmt all pass at this commit.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.pqc-cost-close-reverification-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.pqc-fused-render-memory-12mp-2026-08-25/1 : evidence {
@@ -6810,7 +7164,7 @@ record jpegxl-rs.evidence.q0-harness-and-sections-2026-08-17/1 : evidence {
 
 record jpegxl-rs.evidence.q0a-cycle-leaf-shares-2026-08-30/1 : evidence {
     title "Q0(a) cycle profile: post-E1-d leaf shares at 12MP Balanced"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
@@ -6819,6 +7173,21 @@ record jpegxl-rs.evidence.q0a-cycle-leaf-shares-2026-08-30/1 : evidence {
     summary """
         12MP Balanced q85 t8 cycle leaf shares (cpu_core): horizontal_band_avx2 15-21%, epf_step_rows_fma 9.6%, planes_to_positive_xyb_avx2 7.3%, render_inner closure#11 = DepthClassifier::linear_at_depth ~7%, choose_run_avx2 5.8%, vert_batch_avx2 4.5-7.3%; PaddedPlane::new_in 1.19% (children); Blur::blur_input (reference-side) 1.8-2.9%, downscale_planes 1.1%.
         """
+}
+
+record jpegxl-rs.evidence.q0a-cycle-leaf-shares-2026-08-30/2 : evidence {
+    title "Q0(a) cycle profile: post-E1-d leaf shares at 12MP Balanced"
+    state verified
+    result pass
+    method command
+    observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
+    command "bash .agent/scratch/phase0-remainder-20260830/q0a_perf.sh (perf record -F 997, perf_event_paranoid=1)"
+    summary """
+        12MP Balanced q85 t8 cycle leaf shares (cpu_core): horizontal_band_avx2 15-21%, epf_step_rows_fma 9.6%, planes_to_positive_xyb_avx2 7.3%, render_inner closure#11 = DepthClassifier::linear_at_depth ~7%, choose_run_avx2 5.8%, vert_batch_avx2 4.5-7.3%; PaddedPlane::new_in 1.19% (children); Blur::blur_input (reference-side) 1.8-2.9%, downscale_planes 1.1%.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.q0a-cycle-leaf-shares-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.q0b-identity-safety-2026-08-17/1 : evidence {
@@ -7598,7 +7967,7 @@ record jpegxl-rs.evidence.quality-q9-workspace-gates-2026-08-19/1 : evidence {
 
 record jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1 : evidence {
     title "R1 render-scratch reuse: byte-identical, 4.3 MP wall and RSS down, 12 MP within 1.2% under the memory ceiling"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:8f3192e76f95b38924f8c47de6ed9153d1430579
@@ -7607,6 +7976,21 @@ record jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1 : evidence {
     summary """
         R1 (a9d421c + 8f3192e) is exact and measured: 16/16 cells byte-identical vs the e895c32 baseline CLI (both quality efforts and the rate path), and every A/B run's output byte-identical run for run. Quiet-host interleaved A/B vs pre-R1 c41a705, --threads 4: 4.3 MP quality wall 1.121 s to 1.097 s (-2.2%), max RSS 1059 MiB to 1011 MiB (-48 MiB); 12 MP quality wall 2.939 s to 2.974 s (+1.2%), max RSS 2008 MiB to 2022 MiB, under the 2 GiB ceiling. The 12 MP residual is attributed: ~30 ms/encode is release_scratch's serial munmaps of the ~900 MB frame scratch each probe, kept because retaining the scratch across probes measured 2284 MiB peak, over the ceiling; render-stage timings themselves are equal to baseline. 1605 tests, clippy -D warnings, fmt --check green.
         """
+}
+
+record jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/2 : evidence {
+    title "R1 render-scratch reuse: byte-identical, 4.3 MP wall and RSS down, 12 MP within 1.2% under the memory ceiling"
+    state verified
+    result pass
+    method command
+    observed_at git:8f3192e76f95b38924f8c47de6ed9153d1430579
+    command "python3 .agent/scratch/n0-ladder-extract-20260829/identity_n0.py; python3 .agent/scratch/r1-render-scratch-20260829/wall_ab_r1.py"
+    summary """
+        R1 (a9d421c + 8f3192e) is exact and measured: 16/16 cells byte-identical vs the e895c32 baseline CLI (both quality efforts and the rate path), and every A/B run's output byte-identical run for run. Quiet-host interleaved A/B vs pre-R1 c41a705, --threads 4: 4.3 MP quality wall 1.121 s to 1.097 s (-2.2%), max RSS 1059 MiB to 1011 MiB (-48 MiB); 12 MP quality wall 2.939 s to 2.974 s (+1.2%), max RSS 2008 MiB to 2022 MiB, under the 2 GiB ceiling. The 12 MP residual is attributed: ~30 ms/encode is release_scratch's serial munmaps of the ~900 MB frame scratch each probe, kept because retaining the scratch across probes measured 2284 MiB peak, over the ceiling; render-stage timings themselves are equal to baseline. 1605 tests, clippy -D warnings, fmt --check green.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.r1-render-scratch-exact-and-measured/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.readme-current-state-2026-08-25/1 : evidence {
@@ -7673,7 +8057,7 @@ record jpegxl-rs.evidence.retire-handoff-tombstone-2026-08-11/1 : evidence {
 
 record jpegxl-rs.evidence.rt1-fused-trial-pricing-closed-2026-08-30/1 : evidence {
     title "RT1 fused multi-rung trial pricing has no viable premise or magnitude"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -7684,9 +8068,24 @@ record jpegxl-rs.evidence.rt1-fused-trial-pricing-closed-2026-08-30/1 : evidence
         """
 }
 
+record jpegxl-rs.evidence.rt1-fused-trial-pricing-closed-2026-08-30/2 : evidence {
+    title "RT1 fused multi-rung trial pricing has no viable premise or magnitude"
+    state verified
+    result pass
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "python3 .agent/scratch/phase0-remainder-20260830/b0_rate_diag.py"
+    summary """
+        48-cell grid (8 images x 0.5/1/2 bpp x fast/balanced, bench vardct-rate --diag): every cell prices exactly 2 serially dependent rungs (bracket=2, bisect=0), so no rung pair exists to fuse without a predictor; fused-kernel ceiling U=0.35*(quantize_ms/2)/wall is median 1.14%, p90 2.07%, max 2.66% - all under the 3% close threshold. RT1 closes on independent structural and magnitude grounds.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.rt1-fused-trial-pricing-closed-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.rt2-j2b-slope-not-learnable-2026-08-30/1 : evidence {
     title "RT2 J2b: the rate slope is not learnable at band precision; the skip closes"
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -7697,9 +8096,24 @@ record jpegxl-rs.evidence.rt2-j2b-slope-not-learnable-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.rt2-j2b-slope-not-learnable-2026-08-30/2 : evidence {
+    title "RT2 J2b: the rate slope is not learnable at band precision; the skip closes"
+    state verified
+    result fail
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "python3 .agent/scratch/phase0-remainder-20260830/j2b_learnability.py && python3 .agent/scratch/phase0-remainder-20260830/j2b_conditional.py"
+    summary """
+        472-ladder corpus (236 images x 2 presets x 8 rungs, quality-corpus + ext-polart cal+dev), ridge fit of the anchor1->crossing secant on 974 calibration cells, evaluated on 589 image-disjoint development cells: median slope error 11.5% (gate <=10%), p90 37%. Bias-free arm comparison on the same ladder curve: the skip finalist differs from today's two-anchor finalist by median 7.8% of bytes (p75 21%) against a +-3% acceptance band; P(skip hits band | today's arm hits band) = 38% vs the 80% kill floor. Even oracle-best 60% selection still pays a correction on 73% of cells, and a correction is an exact price - it consumes the anchor the skip saved. The second anchor's job is a LOCAL slope measurement near the target; a global feature model cannot match it at 2-3% precision. RT2-4/5 close before any bitstream change; the rate-ladder sweep (4a12436) stays as the measurement instrument, and a re-attempt is only worth opening if the tolerance band is ever loosened materially.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.rt2-j2b-slope-not-learnable-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.rt2-second-anchor-headroom-2026-08-30/1 : evidence {
     title "RT2 J2a: the second anchor is a median 22.6% of the rate-search wall"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
@@ -7708,6 +8122,21 @@ record jpegxl-rs.evidence.rt2-second-anchor-headroom-2026-08-30/1 : evidence {
     summary """
         Same 48-cell grid: second-anchor marginal cost ((quantize+entropy)/2 + count/2 + tape/2) is median 22.6% of search wall, p10 16.8%, over the 12% proceed gate. Two low outliers (2.6%/4.5%) are 2 bpp balanced cells dominated by entropy-tier work. RT2 proceeds to the J2b offline learnability gate.
         """
+}
+
+record jpegxl-rs.evidence.rt2-second-anchor-headroom-2026-08-30/2 : evidence {
+    title "RT2 J2a: the second anchor is a median 22.6% of the rate-search wall"
+    state verified
+    result pass
+    method command
+    observed_at git:4a12436b862e710d5c7d38bb5db5c0aa03c6be54
+    command "python3 .agent/scratch/phase0-remainder-20260830/b0_rate_diag.py"
+    summary """
+        Same 48-cell grid: second-anchor marginal cost ((quantize+entropy)/2 + count/2 + tape/2) is median 22.6% of search wall, p10 16.8%, over the 12% proceed gate. Two low outliers (2.6%/4.5%) are 2 bpp balanced cells dominated by entropy-tier work. RT2 proceeds to the J2b offline learnability gate.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.rt2-second-anchor-headroom-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.rulings-captured/1 : evidence {
@@ -7724,7 +8153,7 @@ record jpegxl-rs.evidence.rulings-captured/1 : evidence {
 
 record jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1 : evidence {
     title "S1 holdout gate: floor 0/0, bytes parity, canonical probes down where routed, feature-off byte-identical"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:767f0809577ca164d980339a2d47e624201d996f
@@ -7735,9 +8164,24 @@ record jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/2 : evidence {
+    title "S1 holdout gate: floor 0/0, bytes parity, canonical probes down where routed, feature-off byte-identical"
+    state verified
+    result pass
+    method command
+    observed_at git:767f0809577ca164d980339a2d47e624201d996f
+    command "python3 JPXL/tools/one_shot_promotion_ab.py --manifest test-set/ext-polart-manifest.json --splits ext-holdout ... ; python3 JPXL/tools/one_shot_promotion_ab.py --manifest test-set/quality-corpus.json --splits holdout ... ; python3 .agent/scratch/s1-surrogate-20260829/mispropose_sweep.py"
+    summary """
+        S1 promotion gate over both reserved holdouts (490 cells, surrogate-navigation build vs default build at 767f080): 0 floor violations on both arms in both sweeps; bytes geomean 1.0002 (ext) and 1.0000 (locked), worst cell +3.8%; canonical metric evaluations 1029 to 961 on ext-holdout with the engaged target-90 population at -27%; wall geomean 1.000 (ext) / 1.031 (locked) under a raw-autotune-loaded host; 97/490 cells engaged, mispropose 14.4%, each bounded to one canonical correction. Feature off: 16/16 identity cells byte-identical vs e895c32.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.s1-surrogate-navigation-holdout-gate/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1 : evidence {
     title "S1 shadow-corpus sizing: surrogate cost 0.171, ln-loss slope model 89.6% transfer"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:767f0809577ca164d980339a2d47e624201d996f
@@ -7746,6 +8190,21 @@ record jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1 : evidence {
     summary """
         S1 sizing on 1127 paired shadow cells (calibration+development): the half-resolution surrogate costs 0.171 of the canonical evaluator wall; a per-cell score offset fails at expansion distances, while the ln-loss slope model (per-band k 1.26/1.60/1.74/2.05, calibrated at the first paired canonical probe) reaches 89.6% feasibility transfer with median estimate error 0.76 points; error is 0.70 at target 85 versus 5.8 at target 30, which fixes the routing floor at 85.
         """
+}
+
+record jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/2 : evidence {
+    title "S1 shadow-corpus sizing: surrogate cost 0.171, ln-loss slope model 89.6% transfer"
+    state verified
+    result pass
+    method command
+    observed_at git:767f0809577ca164d980339a2d47e624201d996f
+    command "python3 .agent/scratch/s1-surrogate-20260829/collect_shadow.py && python3 .agent/scratch/s1-surrogate-20260829/analyze_shadow.py"
+    summary """
+        S1 sizing on 1127 paired shadow cells (calibration+development): the half-resolution surrogate costs 0.171 of the canonical evaluator wall; a per-cell score offset fails at expansion distances, while the ln-loss slope model (per-band k 1.26/1.60/1.74/2.05, calibrated at the first paired canonical probe) reaches 89.6% feasibility transfer with median estimate error 0.76 points; error is 0.70 at target 85 versus 5.8 at target 30, which fixes the routing floor at 85.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.s1-surrogate-sizing-shadow-corpus/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.s2-decimated-surrogate-holdout-gate/1 : evidence {
@@ -7786,7 +8245,7 @@ record jpegxl-rs.evidence.s2-exact-banded-metric-identity-and-rss/1 : evidence {
 
 record jpegxl-rs.evidence.s3-default-path-identity/1 : evidence {
     title "S3 default path 20/20 byte-identical vs the kept S2 baseline (quality + rate cells) with bit-identical canonical probe scores; shadow surrogate scores changed 8/8 (the fold's f32 rounding + odd-edge rule), and are bit-identical across the i32 hoist."
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:d2aede324d0a80e7be307039445df4281937b7d4
@@ -7797,9 +8256,24 @@ record jpegxl-rs.evidence.s3-default-path-identity/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.s3-default-path-identity/2 : evidence {
+    title "S3 default path 20/20 byte-identical vs the kept S2 baseline (quality + rate cells) with bit-identical canonical probe scores; shadow surrogate scores changed 8/8 (the fold's f32 rounding + odd-edge rule), and are bit-identical across the i32 hoist."
+    state verified
+    result pass
+    method command
+    observed_at git:d2aede324d0a80e7be307039445df4281937b7d4
+    command "python3 .agent/scratch/s3-coeff-surrogate-20260829/identity_s3_surrogate.py"
+    summary """
+        S3 default path 20/20 byte-identical vs the kept S2 baseline (quality + rate cells) with bit-identical canonical probe scores; shadow surrogate scores changed 8/8 (the fold's f32 rounding + odd-edge rule), and are bit-identical across the i32 hoist.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.s3-default-path-identity/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.s3-k1-economics-verdict/1 : evidence {
     title "K1 fired: S3 surrogate render+metric cost measured 0.316x canonical aggregate but 0.331x at the routed t>=90 band (the low-pass fast path is cold where quantization keeps high frequencies) — survival alpha 0.66 vs the 0.30 kill threshold; the validated paired model predicts pooled engaged wall 1.004-1.010 against the pre-registered <=0.980 gate, so the recalibration loop and holdout A/Bs were not run and surrogate-navigation stays default-off. Third cost point (0.6x, 0.398x, 0.316x) with wall never leaving ~1.0."
-    state verified
+    state superseded
     result fail
     method command
     observed_at git:d2aede324d0a80e7be307039445df4281937b7d4
@@ -7808,6 +8282,21 @@ record jpegxl-rs.evidence.s3-k1-economics-verdict/1 : evidence {
     summary """
         K1 fired: S3 surrogate render+metric cost measured 0.316x canonical aggregate but 0.331x at the routed t>=90 band (the low-pass fast path is cold where quantization keeps high frequencies) — survival alpha 0.66 vs the 0.30 kill threshold; the validated paired model predicts pooled engaged wall 1.004-1.010 against the pre-registered <=0.980 gate, so the recalibration loop and holdout A/Bs were not run and surrogate-navigation stays default-off. Third cost point (0.6x, 0.398x, 0.316x) with wall never leaving ~1.0.
         """
+}
+
+record jpegxl-rs.evidence.s3-k1-economics-verdict/2 : evidence {
+    title "K1 fired: S3 surrogate render+metric cost measured 0.316x canonical aggregate but 0.331x at the routed t>=90 band (the low-pass fast path is cold where quantization keeps high frequencies) — survival alpha 0.66 vs the 0.30 kill threshold; the validated paired model predicts pooled engaged wall 1.004-1.010 against the pre-registered <=0.980 gate, so the recalibration loop and holdout A/Bs were not run and surrogate-navigation stays default-off. Third cost point (0.6x, 0.398x, 0.316x) with wall never leaving ~1.0."
+    state verified
+    result fail
+    method command
+    observed_at git:d2aede324d0a80e7be307039445df4281937b7d4
+    command "python3 .agent/scratch/s3-coeff-surrogate-20260829/predict_wall.py (K0 0.34%); c_rm from .agent/scratch/s3-coeff-surrogate-20260829/shadow-traces.jsonl (173 cells)"
+    summary """
+        K1 fired: S3 surrogate render+metric cost measured 0.316x canonical aggregate but 0.331x at the routed t>=90 band (the low-pass fast path is cold where quantization keeps high frequencies) — survival alpha 0.66 vs the 0.30 kill threshold; the validated paired model predicts pooled engaged wall 1.004-1.010 against the pre-registered <=0.980 gate, so the recalibration loop and holdout A/Bs were not run and surrogate-navigation stays default-off. Third cost point (0.6x, 0.398x, 0.316x) with wall never leaving ~1.0.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.s3-k1-economics-verdict/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.s8-cover-lane-simd-postcommit/1 : evidence {
@@ -7943,7 +8432,7 @@ record jpegxl-rs.evidence.s8-phase-d-prune-wired-verified-postcommit/1 : evidenc
 
 record jpegxl-rs.evidence.screenshot-corpus-three-way-gap-2026-08-30/1 : evidence {
     title "Screenshot-corpus three-way byte gap at matched-or-better score"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:4e10611c952b112cf2c6da25c53da35bdd8b0ac1
@@ -7952,6 +8441,21 @@ record jpegxl-rs.evidence.screenshot-corpus-three-way-gap-2026-08-30/1 : evidenc
     summary """
         Real-screenshot corpus (121 of the operator's PNGs, >=64k px): JPXL Balanced q85 bytes vs the smallest matched-or-better competitor stream: geomean 1.15x / p90 2.12x / max 4.66x vs ZenJXL (black box), 1.39x / 2.36x / 4.72x vs cjxl e7; 0 encode failures. Pure lossless (min e1/e5) beats q85 on only 11/121. On the worst image ZenJXL's winning stream decodes to 21k colours from a 252-colour source: the competitor win is a lossy smooth representation, not palette; cjxl lossless e9 (159 KB) vs JPXL lossless e9 (208 KB) bounds our Modular density deficit at ~1.3x on that image.
         """
+}
+
+record jpegxl-rs.evidence.screenshot-corpus-three-way-gap-2026-08-30/2 : evidence {
+    title "Screenshot-corpus three-way byte gap at matched-or-better score"
+    state verified
+    result pass
+    method command
+    observed_at git:4e10611c952b112cf2c6da25c53da35bdd8b0ac1
+    command "python3 .agent/scratch/text-aware-20260830/sweep.py"
+    summary """
+        Real-screenshot corpus (121 of the operator's PNGs, >=64k px): JPXL Balanced q85 bytes vs the smallest matched-or-better competitor stream: geomean 1.15x / p90 2.12x / max 4.66x vs ZenJXL (black box), 1.39x / 2.36x / 4.72x vs cjxl e7; 0 encode failures. Pure lossless (min e1/e5) beats q85 on only 11/121. On the worst image ZenJXL's winning stream decodes to 21k colours from a 252-colour source: the competitor win is a lossy smooth representation, not palette; cjxl lossless e9 (159 KB) vs JPXL lossless e9 (208 KB) bounds our Modular density deficit at ~1.3x on that image.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.screenshot-corpus-three-way-gap-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.spine-builds/1 : evidence {
@@ -7981,7 +8485,7 @@ record jpegxl-rs.evidence.spine-conventions/1 : evidence {
 
 record jpegxl-rs.evidence.text-routing-b4-wall-bound-2026-08-30/1 : evidence {
     title "B4 pruning bounds the routed premium: trace attribution showed candidate encode = 96% of competition wall (~1 s/encode vs ~35 ms/score probe), so the ladder is score-first with one shared colour histogram and exactly one encode per frame at Modular effort 2 (lowest level trialing the palette transform; candidate bytes byte-identical at e2/e3/e5 on all 121 frames). Corpus A/B at cf94f5f: routed bytes identical per image to the shipped ladder (-21.0%, 69 smaller/0 grew, 0 external floor violations), overhead median 0.77->0.58 s, p90 2.27->1.33 s, max 7.20->2.30 s; unchanged-frame (VarDCT-wins) premium median 1.07->0.75 s, max 7.20->2.30 s. Flag-off default 16/16 byte+score identical; workspace tests/clippy/fmt clean."
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:cf94f5f3539a2d1633777718ef762f8bec686c1b
@@ -7992,9 +8496,24 @@ record jpegxl-rs.evidence.text-routing-b4-wall-bound-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.text-routing-b4-wall-bound-2026-08-30/2 : evidence {
+    title "B4 pruning bounds the routed premium: trace attribution showed candidate encode = 96% of competition wall (~1 s/encode vs ~35 ms/score probe), so the ladder is score-first with one shared colour histogram and exactly one encode per frame at Modular effort 2 (lowest level trialing the palette transform; candidate bytes byte-identical at e2/e3/e5 on all 121 frames). Corpus A/B at cf94f5f: routed bytes identical per image to the shipped ladder (-21.0%, 69 smaller/0 grew, 0 external floor violations), overhead median 0.77->0.58 s, p90 2.27->1.33 s, max 7.20->2.30 s; unchanged-frame (VarDCT-wins) premium median 1.07->0.75 s, max 7.20->2.30 s. Flag-off default 16/16 byte+score identical; workspace tests/clippy/fmt clean."
+    state verified
+    result pass
+    method command
+    observed_at git:cf94f5f3539a2d1633777718ef762f8bec686c1b
+    command "python3 .agent/scratch/text-aware-20260830/ab_routing_b4.py && python3 .agent/scratch/text-aware-20260830/analyze_b4.py"
+    summary """
+        B4 pruning bounds the routed premium: trace attribution showed candidate encode = 96% of competition wall (~1 s/encode vs ~35 ms/score probe), so the ladder is score-first with one shared colour histogram and exactly one encode per frame at Modular effort 2 (lowest level trialing the palette transform; candidate bytes byte-identical at e2/e3/e5 on all 121 frames). Corpus A/B at cf94f5f: routed bytes identical per image to the shipped ladder (-21.0%, 69 smaller/0 grew, 0 external floor violations), overhead median 0.77->0.58 s, p90 2.27->1.33 s, max 7.20->2.30 s; unchanged-frame (VarDCT-wins) premium median 1.07->0.75 s, max 7.20->2.30 s. Flag-off default 16/16 byte+score identical; workspace tests/clippy/fmt clean.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.text-routing-b4-wall-bound-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.text-routing-shipped-ab-2026-08-30/1 : evidence {
     title "Shipped text-routing A/B: -21% corpus bytes, 0 violations, 0 growth"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:94e8dc4cb3bf8a82e312eb5a47e57886af447ea1
@@ -8003,6 +8522,21 @@ record jpegxl-rs.evidence.text-routing-shipped-ab-2026-08-30/1 : evidence {
     summary """
         Shipped --text-routing competition (commit 94e8dc4), A/B over the 121-screenshot corpus at q85 Balanced: 69 outputs smaller, 52 unchanged, 0 grew; every changed stream decoded with djxl and independently re-scored - 0 floor violations, 0 decode failures; corpus bytes 11.81 -> 9.32 MB (-21.0%), per-image geomean 1.33x, max 5.96x. Photo negative control byte-identical with the flag on (12 MP-class photo pays ~3 ms census). Flag-off default path byte-identical: 16/16 identity cells vs the kept HEAD binary. Reported-vs-decoded score deltas up to ~1.0 exist only on unchanged VarDCT streams (pre-existing in-loop vs djxl reconstruction difference); routed lossless streams agree exactly. Wall on routed frames is unoptimized: median +0.77 s, p90 +2.3 s (median ratio 3.2x on these small fast frames) - candidate pruning (B4) is required before any default-on proposal.
         """
+}
+
+record jpegxl-rs.evidence.text-routing-shipped-ab-2026-08-30/2 : evidence {
+    title "Shipped text-routing A/B: -21% corpus bytes, 0 violations, 0 growth"
+    state verified
+    result pass
+    method command
+    observed_at git:94e8dc4cb3bf8a82e312eb5a47e57886af447ea1
+    command "python3 .agent/scratch/text-aware-20260830/ab_routing.py"
+    summary """
+        Shipped --text-routing competition (commit 94e8dc4), A/B over the 121-screenshot corpus at q85 Balanced: 69 outputs smaller, 52 unchanged, 0 grew; every changed stream decoded with djxl and independently re-scored - 0 floor violations, 0 decode failures; corpus bytes 11.81 -> 9.32 MB (-21.0%), per-image geomean 1.33x, max 5.96x. Photo negative control byte-identical with the flag on (12 MP-class photo pays ~3 ms census). Flag-off default path byte-identical: 16/16 identity cells vs the kept HEAD binary. Reported-vs-decoded score deltas up to ~1.0 exist only on unchanged VarDCT streams (pre-existing in-loop vs djxl reconstruction difference); routed lossless streams agree exactly. Wall on routed frames is unoptimized: median +0.77 s, p90 +2.3 s (median ratio 3.2x on these small fast frames) - candidate pruning (B4) is required before any default-on proposal.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.text-routing-shipped-ab-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.three-way-clean-room-boundary-2026-08-29/1 : evidence {
@@ -8030,7 +8564,7 @@ record jpegxl-rs.evidence.three-way-clippy-preexisting-failure-2026-08-29/1 : ev
 
 record jpegxl-rs.evidence.three-way-five-image-run-2026-08-29/1 : evidence {
     title "All 45 cells succeeded across five 0.26-12 MP images, three operating points, three best-of fresh-process timed runs, four threads, and common djxl plus ssimulacra2-jpxl-1 grading; raw JSONL, streams, host state, hashes, and limitations are retained."
-    state verified
+    state superseded
     result pass
     method observation
     observed_at git:146fbd5e960825768fbb5e4e200230c4d7b5eef4
@@ -8038,6 +8572,20 @@ record jpegxl-rs.evidence.three-way-five-image-run-2026-08-29/1 : evidence {
     summary """
         All 45 cells succeeded across five 0.26-12 MP images, three operating points, three best-of fresh-process timed runs, four threads, and common djxl plus ssimulacra2-jpxl-1 grading; raw JSONL, streams, host state, hashes, and limitations are retained.
         """
+}
+
+record jpegxl-rs.evidence.three-way-five-image-run-2026-08-29/2 : evidence {
+    title "All 45 cells succeeded across five 0.26-12 MP images, three operating points, three best-of fresh-process timed runs, four threads, and common djxl plus ssimulacra2-jpxl-1 grading; raw JSONL, streams, host state, hashes, and limitations are retained."
+    state verified
+    result pass
+    method observation
+    observed_at git:146fbd5e960825768fbb5e4e200230c4d7b5eef4
+    summary """
+        All 45 cells succeeded across five 0.26-12 MP images, three operating points, three best-of fresh-process timed runs, four threads, and common djxl plus ssimulacra2-jpxl-1 grading; raw JSONL, streams, host state, hashes, and limitations are retained.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.three-way-five-image-run-2026-08-29/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.three-way-followup-memo-clean-room-2026-08-29/1 : evidence {
@@ -8088,7 +8636,7 @@ record jpegxl-rs.evidence.three-way-followup-source-registered-2026-08-29/1 : ev
 
 record jpegxl-rs.evidence.three-way-harness-smoke-2026-08-29/1 : evidence {
     title "The external ZenJXL adapter built against pinned zenjxl 0.2.1; shell syntax/help passed; one three-way smoke cell produced valid JPXL, ZenJXL, and cjxl JSONL rows after common djxl decode and SSIMULACRA2 scoring."
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:146fbd5e960825768fbb5e4e200230c4d7b5eef4
@@ -8097,6 +8645,21 @@ record jpegxl-rs.evidence.three-way-harness-smoke-2026-08-29/1 : evidence {
     summary """
         The external ZenJXL adapter built against pinned zenjxl 0.2.1; shell syntax/help passed; one three-way smoke cell produced valid JPXL, ZenJXL, and cjxl JSONL rows after common djxl decode and SSIMULACRA2 scoring.
         """
+}
+
+record jpegxl-rs.evidence.three-way-harness-smoke-2026-08-29/2 : evidence {
+    title "The external ZenJXL adapter built against pinned zenjxl 0.2.1; shell syntax/help passed; one three-way smoke cell produced valid JPXL, ZenJXL, and cjxl JSONL rows after common djxl decode and SSIMULACRA2 scoring."
+    state verified
+    result pass
+    method command
+    observed_at git:146fbd5e960825768fbb5e4e200230c4d7b5eef4
+    command "bash -n JPXL/tools/bench_vs_libjxl.sh JPXL/tools/setup-zenjxl-bench.sh && JPXL/tools/setup-zenjxl-bench.sh && JPXL/tools/bench_vs_libjxl.sh --quality 85 --distance 1.5 --runs 1 --threads 4 ..."
+    summary """
+        The external ZenJXL adapter built against pinned zenjxl 0.2.1; shell syntax/help passed; one three-way smoke cell produced valid JPXL, ZenJXL, and cjxl JSONL rows after common djxl decode and SSIMULACRA2 scoring.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.three-way-harness-smoke-2026-08-29/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.three-way-workspace-tests-2026-08-29/1 : evidence {
@@ -8113,7 +8676,7 @@ record jpegxl-rs.evidence.three-way-workspace-tests-2026-08-29/1 : evidence {
 
 record jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/1 : evidence {
     title "W1b inputs: quiet-host floors and derived ceiling constants"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
@@ -8124,9 +8687,24 @@ record jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/2 : evidence {
+    title "W1b inputs: quiet-host floors and derived ceiling constants"
+    state verified
+    result pass
+    method command
+    observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
+    command "python3 .agent/scratch/phase0-remainder-20260830/q0_wall.py (interleaved quality/rate, load 1.3-1.8)"
+    summary """
+        Quiet-host Balanced ratios at HEAD (post E1-b1/d): 4.3MP 6.84/2.87/2.36 (t1/4/8), 12MP 12.03/4.31/3.30. Derived single-probe floors 1.42x (4.3MP t8) and 2.04x (12MP t8); per-probe shares 0.33/0.31; formula ceilings 2.5x and 3.5x (t8), 3.0x and 4.5x (t4).
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.w1b-quiet-host-floors-2026-08-30/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/1 : evidence {
     title "E1-b1+E1-d wall claim: -1.5-1.7% at 12MP Balanced"
-    state verified
+    state superseded
     result pass
     method command
     observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
@@ -8135,6 +8713,21 @@ record jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/1 : evidence {
     summary """
         Landed E1-b1+E1-d vs baseline 146fbd5: quality wall ratio 0.983 (12MP t8), 0.985 (12MP t4), 0.996 (4.3MP t8) — a ~1.5-1.7% cut at 12MP Balanced.
         """
+}
+
+record jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/2 : evidence {
+    title "E1-b1+E1-d wall claim: -1.5-1.7% at 12MP Balanced"
+    state verified
+    result pass
+    method command
+    observed_at git:afebb8b4cacd413aadc784cf0ad3741a54353541
+    command "python3 .agent/scratch/phase0-remainder-20260830/wall_ab3.py (interleaved base/head/e1a, 7 reps, load 0.7-3.7)"
+    summary """
+        Landed E1-b1+E1-d vs baseline 146fbd5: quality wall ratio 0.983 (12MP t8), 0.985 (12MP t4), 0.996 (4.3MP t8) — a ~1.5-1.7% cut at 12MP Balanced.
+        The scratch artefact is no longer cited; it was removed with the disposable scratch entry.
+        """
+    supersedes [ @jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.evidence.workspace-gates-2026-08-25/1 : evidence {
