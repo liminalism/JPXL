@@ -2,10 +2,10 @@ akr-lock 0.1
 project jpegxl-rs
 
 build {
-    tool "akr 0.8.2"
+    tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:f2d5ba20640b9a448ca1863dff7b95ac2f5ba4109cfd6d3934cdbca9a00042a9"
+    source_graph "sha256:fa267be195004ca12a8de4578f2881b52b26b33260cef019c8d4d404146a4e03"
 }
 
 source ".akr/project.akr" {
@@ -24,13 +24,13 @@ source ".akr/records/jpegxl-rs/constraints.akr" {
 }
 
 source ".akr/records/jpegxl-rs/decisions.akr" {
-    hash "sha256:4e07e2e150cae7561eeec8e0e49bc990abe46467da3b6247e01e630d7dff4e28"
-    records 34
+    hash "sha256:1186f29ffc109da327bd9e23a034c412dca131a1634902bd46ff2fc8757e2f7f"
+    records 37
 }
 
 source ".akr/records/jpegxl-rs/evidence.akr" {
-    hash "sha256:78b999cbe14cd920b93aa2830bec59e5570210715b4e2805e3a804319dcb499a"
-    records 703
+    hash "sha256:b447e3bda12b31675a805805a12c9e370f25f98fea1c612d39f1fb7f11427e76"
+    records 709
 }
 
 source ".akr/records/jpegxl-rs/milestones.akr" {
@@ -69,7 +69,7 @@ source ".akr/records/jpegxl-rs/tracks.akr" {
 }
 
 source ".akr/records/jpegxl-rs/work.akr" {
-    hash "sha256:6cb5b8e881adb8336f0ca342b2a14b304a1ec6749e75b412415c49dba3ab5b71"
+    hash "sha256:0f53e7f4f4a6854df2fef6eda422c1e0bde07b3aad1418c9f5b02108d868cd76"
     records 228
 }
 
@@ -4768,7 +4768,7 @@ resolution @jpegxl-rs.work.general-use-api-cli/2 {
 resolution @jpegxl-rs.work.jpeg-recompression-facade-api/1 {
     slot after
     to @jpegxl-rs.work.jpeg-bitstream-recompression/1
-    hash "sha256:ce616b19024606096184638ad3f0be1dbf6722457c9dc026f2810e9351b012b7"
+    hash "sha256:b8d4adec3d189c4c1e0b105fda9104da981a06f327d82089ff3967f4fdda67c3"
 }
 
 resolution @jpegxl-rs.work.jpeg-recompression-facade-api/1 {
@@ -5581,6 +5581,11 @@ seal @jpegxl-rs.assessment.two-probe-path-is-predictor-bound-2026-09-02/1 {
     hash "sha256:2a237b2b6d736b3ed8506fdf3285b46749ec2ac73b640fea948de21acd306444"
 }
 
+seal @jpegxl-rs.decision.brotli-dependency-for-part2-boxes-2026-12-17/1 {
+    state active
+    hash "sha256:169cc1b62d0fede43136b41450b2e070adcc73a0fd6862efebf9cf4d9a972b28"
+}
+
 seal @jpegxl-rs.decision.delta-palette-nb-deltas-zero-interoperability-2026-11-28/1 {
     state active
     hash "sha256:bcb9fb0c9f6227e1038d9cca12119930f16f58cef918b01ec924b400a077f5d5"
@@ -5594,6 +5599,11 @@ seal @jpegxl-rs.decision.encoder-architecture-phases/1 {
 seal @jpegxl-rs.decision.encoder-architecture-phases/2 {
     state active
     hash "sha256:dd22de6cd5dfd38f6d9d3f4d2dd492581cffaabee4b478c3850b11f9a0225dd8"
+}
+
+seal @jpegxl-rs.decision.hybrid-metric-remains-opt-in-2026-12-17/1 {
+    state active
+    hash "sha256:7e85bd6899429163be70589c987124543f8e1f1d7bd540ee41e47725fb611321"
 }
 
 seal @jpegxl-rs.decision.image-io-at-cli-boundary/1 {
@@ -5664,6 +5674,11 @@ seal @jpegxl-rs.decision.ssimulacra2-canonical-repair-and-hybrid-guard-2026-11-2
 seal @jpegxl-rs.decision.ssimulacra2-is-the-primary-promotion-metric/1 {
     state active
     hash "sha256:9aa847d339b8d732eb49a5f6bbd48a6c4e41819fd3824400c8c4681d7b4f8549"
+}
+
+seal @jpegxl-rs.decision.text-routing-cleared-for-default-promotion-2026-12-17/1 {
+    state active
+    hash "sha256:c437247b0ca75dbf8d93d708990878ea320aa5314a9913ea8f376a08a3a54496"
 }
 
 seal @jpegxl-rs.evidence.ans-identity-matrix-2026-09-01/1 {
@@ -5874,6 +5889,36 @@ seal @jpegxl-rs.evidence.cli-netpbm-subtypes-2026-08-21/1 {
 seal @jpegxl-rs.evidence.cli-netpbm-workspace-gates-2026-08-21/1 {
     state verified
     hash "sha256:48a5ec34bc10a4d82dd2cb325034c1caa683b5672c0361ce0f2fd629641e23e5"
+}
+
+seal @jpegxl-rs.evidence.colab-track-a-vardct-rd-2026-12-17/1 {
+    state verified
+    hash "sha256:057de3139807963ee1e5c0af7f956e8b446df916fffd2e50bd80f698fe233300"
+}
+
+seal @jpegxl-rs.evidence.colab-track-b-quality-ctrl-2026-12-17/1 {
+    state verified
+    hash "sha256:6b56c59e3ed63397a1ba648501207c171bb71bb4a41f92e4784eefaa1dc4c5b8"
+}
+
+seal @jpegxl-rs.evidence.colab-track-e-modular-lossless-2026-12-17/1 {
+    state verified
+    hash "sha256:d72d6335b45566a85b880f9dcbeea34b6bb2c0bd2e89a1bfa9a0ed15089a555d"
+}
+
+seal @jpegxl-rs.evidence.colab-track-f-abba-speed-rss-2026-12-17/1 {
+    state verified
+    hash "sha256:d8b8d47a1f91013ed84395e303385d9e9a2b1dffd12b0ce815311fbe1bde6ffa"
+}
+
+seal @jpegxl-rs.evidence.colab-tracks-cd-policy-gates-2026-12-17/1 {
+    state verified
+    hash "sha256:d32c2270e6cee69d08c5228d0f96f42d0a3e5ebdad99dc22e8683434fe782941"
+}
+
+seal @jpegxl-rs.evidence.conformance-40-of-40-and-jpeg-interop-2026-12-17/1 {
+    state verified
+    hash "sha256:6d3577fbdcbd837f14c88dfad192f2ae1140c2f0742dd87ac6ce9d81e0a976c7"
 }
 
 seal @jpegxl-rs.evidence.content-classifier-shadow-2026-08-30/1 {
@@ -11071,6 +11116,11 @@ seal @jpegxl-rs.work.arch-s8-phase-d-prune-wired/1 {
     hash "sha256:9540dde47255eb372eef807f864fcaeaf5381e92a255d1291eaf5f15db4ae86f"
 }
 
+seal @jpegxl-rs.work.benchmark-post-remediation-ab/1 {
+    state completed
+    hash "sha256:25034d6c96e15d8b023334b273e1c114e08f2451c224422efefe71c86f86b360"
+}
+
 seal @jpegxl-rs.work.certified-rejection-shadow-2026-09-01/1 {
     state completed
     hash "sha256:395250aa7bc1af276b2ed7602cca623e727f11e8fcddb3162c38afc7fa922882"
@@ -11178,7 +11228,12 @@ seal @jpegxl-rs.work.general-use-api-cli/2 {
 
 seal @jpegxl-rs.work.jpeg-bitstream-recompression/1 {
     state active
-    hash "sha256:ce616b19024606096184638ad3f0be1dbf6722457c9dc026f2810e9351b012b7"
+    hash "sha256:b8d4adec3d189c4c1e0b105fda9104da981a06f327d82089ff3967f4fdda67c3"
+}
+
+seal @jpegxl-rs.work.jpeg-recompression-facade-api/1 {
+    state completed
+    hash "sha256:92c2d438b0eff29cbaba11ba87561785af04e2546af120f1b9b61003dc00e15b"
 }
 
 seal @jpegxl-rs.work.ladder-navigator-unification/1 {
@@ -11543,7 +11598,7 @@ seal @jpegxl-rs.work.text-aware-routing/3 {
 
 seal @jpegxl-rs.work.text-aware-routing/4 {
     state active
-    hash "sha256:71cc5a260d327c889556a233ac55da950e49da061c4002592b2e4a14ecd6be5e"
+    hash "sha256:d6ccc76cdbe5b520772eb747db51fce42a0da11efb8aca45c3207f0d909360f9"
 }
 
 seal @jpegxl-rs.work.three-way-encoder-benchmark/1 {

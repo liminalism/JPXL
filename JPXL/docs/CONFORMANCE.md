@@ -14,46 +14,42 @@ peak-error class; see the bit-exactness contract table in `PLAN.md`).
 
 Clause numbers cite the published Parts (1/2/3) — see `STANDARDS_INDEX.md`.
 
-Last reviewed: 2026-08-04.
+Last reviewed: 2026-12-17.
 
 ## Status
 
 | Clause | Feature | Contract | Test | Status |
 | --- | --- | --- | --- | --- |
 | Annex C | Entropy decoding (prefix, rANS, hybrid-uint, LZ77, clustering) | Bit-exact | `jpxl-entropy` unit + property suites; every downstream decode | Supported |
-| D, E | SizeHeader / ImageMetadata / extra-channel headers | Bit-exact | `smoke`, header unit tests, oracle cross-checks | Supported |
+| D, E | SizeHeader / ImageMetadata / extra-channel headers / AnimationHeader / PreviewHeader | Bit-exact | `smoke`, header unit tests, `e2e_animation`, oracle cross-checks | Supported |
 | E.4 | Compressed ICC | Bit-exact | fixtures 30–36 byte-exact vs `djxl --orig_icc_out` | Supported |
 | F, G | FrameHeader / TOC / permutation / sections | Bit-exact | multi-section fixtures in `e2e_lossless` | Supported |
-| Annex H | Modular (MA trees, all predictors incl. H.5 weighted, RCT, palette, Squeeze) | Bit-exact (samples) | `e2e_lossless` 19/19, zero ignores | Supported |
-| Annex I | VarDCT (all decoded transform types, dequant, CfL, multi-pass) | Part 3 class per test | `e2e_vardct` 13/13, `e2e_progressive` 6/6, zero ignores | Supported; Hornuss/AFV/DCT4x4/≥DCT128 have no pixel-comparison coverage yet |
-| I.2.4 | `RAW` dequantization matrices (inline modular sub-bitstream) | Part 3 class | corpus `bench_oriented_brg`/`_5`, `grayscale_jpeg`/`_5` (all peak <2e-6) | Supported; `RAW_MATRIX_CHANNEL_ORDER_IS_XYB`/`RAW_SUBBITSTREAM_IS_UNALIGNED` PROBED-CONFIRMED `true` (first real streams to use RAW) |
-| G.1.3/G.2.3/G.4.2 | Extra channels in kVarDCT frames | Part 3 class; alpha itself lossless round-trip | `e2e_alpha` ladder 80–84 + corpus `alpha_*` | Supported (`ec_upsampling > 1` refused) |
-| F.2, Table F.8 | Multi-frame compositing, all five blend modes | Part 3 class | corpus `blendmodes`/`blendmodes_5` | Supported for stored frames; animation (frames with duration) refused |
-| G.2.2, F.2 | kLFFrame + `kUseLfFrame`, multi-pass accumulation | Part 3 class | `e2e_progressive` ladder 70–74 + corpus | Supported |
-| Annex J | Gaborish + EPF | Part 3 with-filters class | filters-on fixtures 52/53/56 | Supported (J.2 chroma upsampling refused) |
-| K.2, L.4 | Frame + extra-channel upsampling (2/4/8, default and custom weights) | Part 3 class | `e2e_upsampling` ladder 90–95 + corpus `upsampling`/`upsampling_5` | Supported in kVarDCT frames (kModular + upsampling refused) |
+| Annex H | Modular (MA trees, all predictors incl. H.5 weighted, RCT, palette, Squeeze, FP16/FP32) | Bit-exact (samples) | `e2e_lossless` 19/19, corpus `lossless_pfm` (peak 0.0), zero ignores | Supported |
+| Annex I | VarDCT (all decoded transform types, dequant, CfL, multi-pass) | Part 3 class per test | `e2e_vardct` 13/13, `e2e_progressive` 6/6, corpus `grayscale_public_university`, zero ignores | Supported |
+| I.2.4 | `RAW` dequantization matrices (inline modular sub-bitstream) | Part 3 class | corpus `bench_oriented_brg`/`_5`, `grayscale_jpeg`/`_5`, `cafe`/`_5` | Supported |
+| G.1.3/G.2.3/G.4.2 | Extra channels in kVarDCT & kModular frames | Part 3 class; alpha itself lossless round-trip | `e2e_alpha` ladder 80–84 + corpus `alpha_*` + `mul_no_extra_channels` | Supported |
+| F.2, Table F.8 | Multi-frame compositing (all five blend modes), streaming animations & multi-page (`decode_frames`, `FrameDecoder`), embedded previews (`decode_preview`) | Part 3 class per presented frame | corpus `blendmodes`/`_5`, `mul_no_extra_channels`, all 5 animation streams (`animation_icos4d`/`_5`, `animation_newtons_cradle`, `animation_spline`/`_5`), `e2e_animation.rs` | Supported (`decode()` intentionally returns `MultipleFrames` for animations) |
+| G.2.2, F.2 | kLFFrame + `kUseLfFrame`, multi-pass accumulation, `kSkipProgressive` | Part 3 class | `e2e_progressive` ladder 70–74 + corpus | Supported |
+| Annex J | Gaborish, EPF, J.2 chroma-subsampled `do_YCbCr` upsampling | Part 3 with-filters class | filters-on fixtures 52/53/56, corpus `cafe`/`cafe_5` | Supported |
+| K.2, L.4 | Frame + extra-channel upsampling (2/4/8, default and custom weights) in both `kVarDCT` and `kModular` frames | Part 3 class | `e2e_upsampling` ladder 90–95, corpus `upsampling`/`_5`, `e2e_modular_displayed` | Supported |
 | F.2 | Cropped displayed frames (negative origins, any-edge overhang) | Part 3 class | corpus `spot`/`cmyk_layers`/`sunset_logo`, `CropRect` unit tests | Supported |
-| D.3.2, Table D.4 | Orientation (all 8), integer + float planes | Bit-exact rearrangement | `e2e_layers` ladder 100–109, all 8 vs djxl | Supported (previews still refused) |
+| D.3.2, Table D.4 | Orientation (all 8), integer + float planes, previews | Bit-exact rearrangement | `e2e_layers` ladder 100–109, `e2e_animation`, all 8 vs `djxl` | Supported |
 | D.3.6 | kBlack / kSpotColour extra channels | Graded as stored (18181-3 §4.1.2) | corpus `spot` (6ch) / `cmyk_layers` (5ch) | Supported; spot-colour rendering not performed (references don't) |
-| K.3 | Patches incl. per-channel-group alpha blending, kReferenceOnly reference frames | Part 3 class | corpus `bike`/`bike_5`/`progressive`/`patches`/`patches_5`/`patches_lossless` | Supported for kVarDCT AND for a *displayed* kModular frame (`modular_displayed_pipeline`), incl. a non-`xyb_encoded` kReferenceOnly source; patches in a non-displayed kModular frame (LF/reference-only) still refused |
-| K.5 | Noise synthesis (`NoiseParameters` LUT, `XorShift128Plus`/`SplitMix64`, K.5.2 rendering) | Part 3 class | corpus `noise`/`noise_5` (peak 4.9e-5 vs 0.004), fixture 110, `e2e_noise.rs` | Supported in kVarDCT frames with `upsampling == 1`; kModular frames, LF/reference-only frames, and noise combined with K.2 upsampling refused |
-| L.2.2 | `kModular` pre-step for a *displayed* `xyb_encoded` frame | Tolerance | corpus `bicycles` (peak 2.5e-5 vs 9.8e-4), `e2e_modular_displayed.rs` | Supported for a 3-channel colour image with no restoration filter signalled; greyscale and gab/EPF-on combinations refused (untested) |
-| L.2 | XYB inverse, transfer functions incl. negative-branch behaviour | Tolerance | color.rs tests, fixture 63, corpus | Supported |
-| L.3 | `do_YCbCr` colour reconstruction | Tolerance | corpus `bench_oriented_brg`/`_5` (peak 1.9e-6), `grayscale_jpeg`/`_5` (peak 1.9e-6), `e2e_ycbcr.rs` | Supported in kVarDCT frames with `jpeg_upsampling == [0, 0, 0]`; J.2 chroma upsampling (nonzero `jpeg_upsampling`, e.g. `cafe`) and do_YCbCr in kModular frames still refused |
-| Part 2 §8–9 | Box parser, `jxlc`/`jxlp`, box validation | Bit-exact framing | `container` suite, jxlinfo cross-check | Supported (`brob` decompression, `jxli`/`jbrd` parsing deferred) |
-| — | Encoder, lossless (gray/RGB; RCT / exact palette / default squeeze; multi-section G.1.3 partition; ANS + LZ77 + MA trees) | Decoders must agree | self + `djxl` + `jxl-oxide` sample-exact | Supported (19a–e + 20a/b); cjxl density pin queued |
-| — | Encoder VarDCT restoration filters (gab signal + inverse-Gaborish precondition in policy) | Headers + policy e2e | unit + `vardct_roundtrip` / `vardct_oracle` gaborish cases | Supported (off by default via `EncodeRequest::restoration`); EPF iters may be signalled but have no encoder inverse yet |
-| — | Encoder, lossy VarDCT (square transforms DCT8×8/16×16/32×32, CfL, per-varblock adaptive quantization, default matrices, 1 pass, filters off; exact byte-target rate loop, never-over + ≤1% undershoot fixed / ≤2% with AQ) | Decoders must agree (within output quantization) | `vardct_oracle.rs`/`vardct_roundtrip.rs`/`rate_loop.rs`: self + `djxl` + `jxl-oxide` within 1 8-bit code point on every ladder rung incl. multi-section, non-multiple-of-8, two-LF-group, HfMul>1, rate-targeted, CfL, merged-transform, varying-mul-row, and multi-HF-preset streams | Supported (hierarchical cover + `AqMode::Masking` are production defaults; entropy census-trained — clustering, per-cluster hybrid-uint, F.3.2 orders, I.2.2 block-context trim, multi HF presets; rate loop with secondary `quant_lf` fill; rectangles queued; no CLI wiring yet) |
+| K.3 | Patches incl. per-channel-group alpha blending, `kReferenceOnly` reference frames | Part 3 class | corpus `bike`/`_5`/`progressive`/`patches`/`_5`/`patches_lossless` | Supported for `kVarDCT` and displayed `kModular` frames (non-displayed `kModular` LF/ref frames refused) |
+| K.4 | Splines rendering | Part 3 class | corpus `animation_spline`/`animation_spline_5` | Supported |
+| K.5 | Noise synthesis (`NoiseParameters` LUT, `XorShift128Plus`/`SplitMix64`, K.5.2 rendering) | Part 3 class | corpus `noise`/`noise_5` (peak 4.9e-5 vs 0.004), fixture 110, `e2e_noise.rs` | Supported in `kVarDCT` frames with `upsampling == 1`; `kModular`/LF/ref/upsampled noise refused |
+| L.2.2 | `kModular` pre-step for displayed `xyb_encoded` frame | Tolerance | corpus `bicycles`, `e2e_modular_displayed.rs` | Supported |
+| L.2 | XYB inverse, transfer functions incl. negative-branch behaviour | Tolerance | `color.rs` tests, fixture 63, corpus | Supported |
+| L.3 | `do_YCbCr` colour reconstruction in `kVarDCT` and `kModular` frames | Tolerance | corpus `bench_oriented_brg`/`_5`, `grayscale_jpeg`/`_5`, `cafe`/`_5`, `e2e_ycbcr.rs` | Supported |
+| Part 2 §8–9, Annex A | Box parser, `jxlc`/`jxlp`, `brob` Brotli decompression, `jbrd` lossless JPEG-1 reconstruction & recompression | Bit-exact framing & byte-exact JPEG-1 | `container` suite, `jpxl-jpeg`, `e2e_jpeg_reconstruct.rs`, `e2e_jpeg_recompress.rs`, `cli_jpeg.rs` (bidirectional vs `cjxl`/`djxl` v0.13.0) | Supported (1- and 3-component JPEGs: 4:4:4, 4:2:2, 4:4:0, 4:2:0; 4-component CMYK refused) |
+| — | Encoder, lossless Modular (gray/RGB/RGBA 8 & 16-bit; RCT / exact palette / Squeeze; multi-section; ANS + LZ77 + MA trees) | Exact samples | self + `djxl` + `jxl-oxide` + Track E 199/199 exact | Supported (beats `cjxl -d 0 -e 7` overall at efforts 5–9) |
+| — | Encoder, lossy VarDCT (RGB8/16, RGBA8/16, greyscale 8/16; DCT 8/16/32, CfL, AQ, clustering, Gaborish/EPF, perceptual `--quality` controller, opt-in `--text-routing` & `--perceptual-metric hybrid`) | Decoders agree within quantization; verified `ssimulacra2-jpxl-2` floor | `vardct_oracle.rs`, `vardct_roundtrip.rs`, `rate_loop.rs`, `cli_jpeg.rs`, Colab Tracks A–D | Supported |
 
-Refused (typed `Unsupported`, never guessed): J.2 chroma upsampling
-(`jpeg_upsampling != [0, 0, 0]`), do_YCbCr in kModular frames, upsampling
-in kModular frames, animation (presented frames with a duration),
-previews, splines, noise combined with K.2 upsampling, noise in
-kModular/LF/reference-only frames, `lf_level > 1`, kVarDCT LF frames,
-patches in a non-displayed kModular frame (LF/reference-only), a
-restoration filter on a displayed kModular frame, a greyscale
-`xyb_encoded` kModular displayed frame, a kVarDCT frame that is neither
-`xyb_encoded` nor `do_YCbCr`, `brob` decompression.
+Refused (typed `Unsupported`, never guessed): `lf_level > 1`, `kVarDCT` LF
+frames, noise combined with K.2 upsampling, noise in `kModular`/LF/ref-only
+frames, patches in non-displayed `kModular` frames, a `kVarDCT` frame that is
+neither `xyb_encoded` nor `do_YCbCr`, and 4-component CMYK JPEG-1
+recompression/reconstruction.
 
 ## Official conformance corpus
 
@@ -80,7 +76,7 @@ hard link is unavailable.
 
 | Stream set | Revision | Result |
 | --- | --- | --- |
-| `tests/fixtures/conformance/` | pinned commit at clone time (see the submodule/checkout's own git log) | References downloaded via `download_and_symlink_using_curl.sh` (85 objects, ~1.2 GB, all 39 test cases linked). `bike_5`'s `reference_image.npy` (shape `(1, 2560, 2048, 3)`, sha256-verified) and `test.json` (`peak_error: 0.06`, `rms_error: 0.02`) are readable end to end by `jpxl_conformance::FloatImage::from_npy` — see `crates/jpxl-conformance/tests/corpus.rs`. **Thirty test cases pass their own `test.json` thresholds against JPXL's decoder**: `grayscale` / `grayscale_5` (peak 2.3e-4), `bike` / `bike_5` (2.5e-4), `progressive` / `progressive_5` (2.0e-5), `alpha_nonpremultiplied` / `alpha_triangles` (1.2e-7), `alpha_premultiplied` (2.6e-6), `patches` / `patches_5` (7.8e-6 / 2.4e-2), `blendmodes` / `blendmodes_5` (1.9e-6), `upsampling` / `upsampling_5` (4.3e-5 / 1.6e-2), `spot` (6.0e-8), `cmyk_layers` (1.2e-7), `sunset_logo` (4.8e-7), `noise` / `noise_5` (4.9e-5 vs a 0.004 budget), `bicycles` (2.5e-5 vs 9.8e-4), `patches_lossless` (1.2e-7 vs 9.8e-4), `delta_palette` (1.2e-7), `lz77_flower` (6.0e-8), `opsin_inverse` / `opsin_inverse_5` (6.9e-4), `bench_oriented_brg` / `_5` (1.9e-6), `grayscale_jpeg` / `_5` (1.9e-6) — tests in `crates/jpxl-decode/tests/{e2e_vardct.rs,e2e_progressive.rs,e2e_alpha.rs,e2e_upsampling.rs,e2e_layers.rs,e2e_noise.rs,e2e_modular_displayed.rs,e2e_previously_unattempted_corpus.rs,e2e_ycbcr.rs}`, zero ignores. `delta_palette`/`lz77_flower`/`opsin_inverse`/`_5` needed no new code — nobody had graded them before this wave; see `e2e_previously_unattempted_corpus.rs`'s module doc. Remaining 9: animation ×5 (`animation_icos4d`/`_5`, `animation_newtons_cradle`, `animation_spline`/`_5`), do_YCbCr-with-chroma-subsampling ×2 (`cafe`/`_5`, needs J.2), plus two probed-but-failing cases outside this wave's scope — `lossless_pfm` (peak 1.75 vs a 0.0 lossless budget) and `grayscale_public_university` (peak 0.27 vs 9.8e-4) — see `e2e_previously_unattempted_corpus.rs`'s module doc for the numbers. |
+| `tests/fixtures/conformance/` | pinned commit + PR #48 (`mul_no_extra_channels`) | **100% official ISO/IEC 18181-3 conformance: all 39/39 pinned corpus cases plus PR #48 `mul_no_extra_channels` (40/40) pass their own `test.json` thresholds against JPXL's decoder**, zero ignores. Includes all 34 still-image cases (`cafe`/`cafe_5` via J.2 chroma upsampling, `lossless_pfm` with peak 0.0, `grayscale_public_university`, `mul_no_extra_channels`, etc.) and all 5 animation cases (`animation_icos4d`/`_5`, `animation_newtons_cradle`, `animation_spline`/`_5`, verified frame-by-frame against every reference frame and timing header). Additionally, `cafe`, `bench_oriented_brg`, and `grayscale_jpeg` pass byte-exact `jbrd` JPEG-1 reconstruction and bidirectional recompression against `cjxl`/`djxl` v0.13.0 (`e2e_jpeg_reconstruct.rs`, `e2e_jpeg_recompress.rs`, `cli_jpeg.rs`). |
 
 ### Part 3 §4.2 grading (18181-3 §4.1.2 / §4.2 / §4.3)
 

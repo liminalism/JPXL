@@ -107,10 +107,9 @@ rounding. Two hosts must produce identical output for identical input.
 
 Do not add these without a decision recorded here first:
 
-- JPEG recompression and reconstruction (`jbrd` beyond passthrough)
-- Animation playback semantics
-- Progressive / partial decoding as a feature (the syntax must parse; the
-  streaming API does not exist yet)
+- Animation encoding (decoding is admitted & shipped)
+- 4-component CMYK JPEG-1 recompression/reconstruction (1- and 3-component JPEGs are admitted & shipped)
+- Progressive / partial streaming decode API (multi-pass syntax decodes completely)
 - GPU anything
 
 ## Dependency decisions (AGENTS.md §6)
@@ -121,8 +120,23 @@ Do not add these without a decision recorded here first:
   on the conformance path. Same terms as the harness metrics: the crate pulls
   thiserror/num-traits/cfg-if transitively, so the default build must not fetch
   it. Pinned exact so the resize kernel cannot drift under callers.
+- **`brotli-decompressor = "6.4"` (`jpxl-decode`) and `brotli = "9.1"`
+  (`jpxl-encode`) (admitted 2026-12-17, user-approved).** Pure safe Rust,
+  BSD-3-Clause / MIT licensed, zero C dependencies, zero `thiserror`/`anyhow`.
+  Required by ISO/IEC 18181-2 for `brob` Brotli-compressed boxes and `jbrd`
+  lossless JPEG-1 reconstruction metadata streams. All decoder decompression
+  output is metered through `AllocGuard` and `Limits::max_alloc_bytes` before
+  buffering.
 
 ## Admitted formerly-out-of-scope items
+
+- **Streaming animation & preview decoding, `brob`, and lossless JPEG-1
+  recompression/reconstruction (admitted 2026-12-17).** Delivered across Phases
+  1–4 of the gap-remediation plan: 100% official ISO/IEC 18181-3 conformance
+  (40/40 including PR #48 `mul_no_extra_channels`), `decode_frames` /
+  `FrameDecoder` / `decode_preview`, Part 2 `brob` decompression, and
+  bidirectional byte-exact `recompress_jpeg` / `reconstruct_jpeg` interop with
+  `cjxl`/`djxl` v0.13.0.
 
 - **Threading and SIMD in the decoder (admitted 2026-10-06).** The VarDCT
   decode path is conformant with its scalar reference paths locked, so its

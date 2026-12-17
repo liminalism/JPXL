@@ -62,14 +62,18 @@ an expression is an `OR`, the project may elect the MIT arm when one is offered.
 ### 3.1 Default build (`cargo build --workspace`, no optional features)
 
 These are the crates a normal build and the shipped CLI actually pull. All but
-two offer MIT directly; the two that do not (`moxcms`, `pxfm`) offer
-BSD-3-Clause, which is permissive and MIT-compatible.
+four offer MIT directly (`alloc-no-stdlib`, `alloc-stdlib`, `moxcms`, `pxfm`
+offer BSD-3-Clause, which is permissive and MIT-compatible).
 
 | Crate | License (SPDX) | MIT arm? |
 |---|---|---|
 | adler2 | 0BSD OR MIT OR Apache-2.0 | yes |
+| **alloc-no-stdlib** | **BSD-3-Clause** | **no (BSD-3-Clause)** |
+| **alloc-stdlib** | **BSD-3-Clause** | **no (BSD-3-Clause)** |
 | autocfg | Apache-2.0 OR MIT | yes |
 | bitflags | MIT OR Apache-2.0 | yes |
+| brotli | BSD-3-Clause AND MIT | yes (permissive BSD-3-Clause + MIT) |
+| brotli-decompressor | BSD-3-Clause/MIT | yes |
 | bytemuck | Zlib OR Apache-2.0 OR MIT | yes |
 | byteorder-lite | Unlicense OR MIT | yes |
 | cfg-if | MIT OR Apache-2.0 | yes |

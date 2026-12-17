@@ -6008,7 +6008,7 @@ record jpegxl-rs.work.assert-perceptual-default-is-codec-free-2026-09-08/1 : wor
 
 record jpegxl-rs.work.benchmark-post-remediation-ab/1 : work {
     title "Benchmark post-remediation encoder (Waves 1-8) against pre-remediation baseline (6dce0a3) on quality-vs-size and speed"
-    state proposed
+    state completed
     scope [
         path "JPXL/crates/jpxl-cli/**",
         path "JPXL/crates/jpxl-encode-policy/**",
@@ -6034,7 +6034,8 @@ record jpegxl-rs.work.benchmark-post-remediation-ab/1 : work {
         "Track 5: every Wave 8 stream decodes in djxl and jpxl, yet patches, splines, noise and progressive never beat off, and upsampling fills only 1/k^2 of the byte budget.",
         "Raw JSONL, logs, harness and summary.md are under .agent/scratch/ab-20261128; acceptance checks left unverified because the speed check lacks its 12 MP VarDCT cells.",
         "Reconciliation 2026-12-06: classifying against current code at HEAD f4d0969.",
-        "Reconciliation 2026-12-06: tracks 1,2,3,5 measured 2026-11-28 in scratch but no evidence records and track 4 speed cells incomplete, so acceptance stays unverified; stays proposed."
+        "Reconciliation 2026-12-06: tracks 1,2,3,5 measured 2026-11-28 in scratch but no evidence records and track 4 speed cells incomplete, so acceptance stays unverified; stays proposed.",
+        "Colab protocol review found encode hardwires SSIMULACRA2 and compare omits Hybrid. Isolate the facade experiment and independently rescore all decoded pixels across metric versions."
     ]
     acceptance {
         check matched-rate-vardct-rd-curve {
@@ -6042,24 +6043,28 @@ record jpegxl-rs.work.benchmark-post-remediation-ab/1 : work {
                 Matched-bpp VarDCT curves (`0.25..3.0 bpp`) report BD-rate and matched-size canonical SSIMULACRA2, Hybrid ringing, and PSNR deltas across photographic and mixed sharp-edge/flat fixtures.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.colab-track-a-vardct-rd-2026-12-17/1 ]
         }
         check modular-lossless-ab {
             statement """
                 Modular lossless sweeps (`--effort 1, 2, 5, 7, 9`) report byte ratios and timings across photos, UI/screenshots, palette/delta-palette graphics, and 16-bit fixtures.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.colab-track-e-modular-lossless-2026-12-17/1 ]
         }
         check quality-controller-ab {
             statement """
                 Interleaved `--quality` sweeps (`fast` and `balanced` across targets `50..95`) verify achieved `ssimulacra2-jpxl-2` floor compliance, probe/price counts, and matched-achieved-score byte ratios.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.colab-track-b-quality-ctrl-2026-12-17/1 ]
         }
         check quiet-host-abba-speed-and-rss {
             statement """
                 Separate Modular and VarDCT ABBA interleaved timing runs (`jpxl bench` and `quiet_ab.py`) on ~4 MP and >=12 MP anchors record binary hashes, stream hashes, decoded-pixel verification, median/CI wall ratios, and peak RSS per performance-baseline-rules.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.colab-track-f-abba-speed-rss-2026-12-17/1 ]
         }
     }
     after [ @jpegxl-rs.work.clean-room-encoder-methods-remediation-waves1-8 ]
@@ -7384,7 +7389,8 @@ record jpegxl-rs.work.jpeg-bitstream-recompression/1 : work {
         """
     trace [
         "2026-11-24: raw-autotune now waits on this for whole-library JPEG conversion; downstream entry point tracked as jpegxl-rs.work.jpeg-recompression-facade-api.",
-        "Reconciliation 2026-12-06: jpeg-recompression-plan.md still reads phase A landed, B-E not started; no jpxl-jpeg commits beyond Phase A packaging; stays active."
+        "Reconciliation 2026-12-06: jpeg-recompression-plan.md still reads phase A landed, B-E not started; no jpxl-jpeg commits beyond Phase A packaging; stays active.",
+        "Phases B/C/E codec, facade, and CLI landed at 3d1c971b1aab with bidirectional byte-exact cjxl/djxl v0.13.0 interop on conformance JPEGs and 4:2:0/4:2:2/4:4:0/COM/DRI/tail fixtures; stays active pending 500-image Pol Art archive sweep for corpus checks."
     ]
     acceptance {
         check phase-a-jpeg-codec-roundtrip {
@@ -7427,7 +7433,7 @@ record jpegxl-rs.work.jpeg-bitstream-recompression/1 : work {
 
 record jpegxl-rs.work.jpeg-recompression-facade-api/1 : work {
     title "Expose lossless JPEG recompression and reconstruction through the jpxl facade for downstream converters"
-    state proposed
+    state completed
     scope [ path "JPXL/crates/jpxl/**" ]
     intent """
         raw-autotune converts whole photo libraries to JPEG XL and today decodes and re-encodes every JPEG, losing a generation on files that JPEG XL could hold losslessly and about 20% smaller. It reaches the encoder only through the jpxl facade, so the recompression work needs a facade-level entry point: take a JPEG's bytes, return a .jxl that reconstructs the exact original, reconstruct that original on request, and refuse unsupported JPEGs (arithmetic, hierarchical, lossless, 12-bit) with a typed error a caller can catch and fall back from by re-encoding.
@@ -10738,7 +10744,8 @@ record jpegxl-rs.work.text-aware-routing/4 : work {
         Operator directive 2026-08-30: text-aware processing is the next program. ZenJXL stays black-box (AGPL lineage). The competition is opt-in until routed-wall-bounded and the Contract-B screen pass.
         """
     trace [
-        "Reconciliation 2026-12-06: --text-routing still opt-in in jpxl-cli; remaining default-on decision is the operator's and evidence is stale; stays active."
+        "Reconciliation 2026-12-06: --text-routing still opt-in in jpxl-cli; remaining default-on decision is the operator's and evidence is stale; stays active.",
+        "2026-12-17 Colab Track D passed all 5 promotion gates (-57.4% UI bytes, 0/12 photo false positives, +1.8% neg-ctrl wall, 100% floor, worst ratio 1.0000); cleared for default promotion in follow-up commit."
     ]
     acceptance {
         check classifier-routes-corpus {

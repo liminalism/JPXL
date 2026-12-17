@@ -7,37 +7,48 @@
 //!
 //! # What is implemented
 //!
-//! End-to-end decoding of **lossless modular** codestreams: [`decode`] takes a
-//! naked codestream or a Part 2 container and returns pixels.
+//! Full ISO/IEC 18181-1/2/3 decoding (100% pass on the official conformance
+//! test suite, 40/40 including PR #48 `mul_no_extra_channels`): [`decode`]
+//! takes a naked codestream or a Part 2 container and returns still pixels;
+//! [`decode_frames`] / [`FrameDecoder`] stream multi-frame animations and
+//! multi-page images; [`decode_preview`] decodes embedded previews;
+//! [`reconstruct_jpeg`] recovers byte-exact JPEG-1 files from `jbrd`
+//! containers.
 //!
 //! * Annex D image headers — signature (D.1), `SizeHeader` (D.2),
 //!   `ImageMetadata` (D.3) and everything it nests, including `ColourEncoding`
-//!   (Annex E) and `OpsinInverseMatrix` (L.2.1).
+//!   (Annex E), `AnimationHeader`, preview metadata, and `OpsinInverseMatrix`
+//!   (L.2.1).
 //! * Annex F frames — `FrameHeader` with its conditional forest, `TOC` with
-//!   the entropy-coded permutation, group and section geometry.
+//!   the entropy-coded permutation, group and section geometry, multi-frame
+//!   blending/compositing (all five blend modes), and animation timing.
 //! * Annex G sections — `LfGlobal`/`GlobalModular` (G.1.3), `ModularLfGroup`
 //!   (G.2.3) and `Modular group data` (G.4.2), sharing one channel list across
 //!   the frame as the annex requires.
 //! * Annex H modular — MA trees, all fourteen predictors including the
 //!   self-correcting one, and the RCT, palette and squeeze inverses.
+//! * Annex I VarDCT — all transform types, dequantization (including `RAW`
+//!   matrices), CfL, multi-pass accumulation, and LF frames.
 //! * Annex E.4 embedded ICC profiles — the compressed representation carried
 //!   in the codestream when `want_icc` is set, decoded to the exact profile
 //!   bytes ([`extract_icc_profile`]).
 //! * Annex C entropy coding, via [`jpxl_entropy`].
-//!
-//! * Annex J restoration filters, K.2 non-separable upsampling (for both
-//!   `upsampling` and `ec_upsampling`), K.3 patches, and Annex L colour
-//!   transforms.
-//!
+//! * Annex J restoration filters (Gaborish, EPF, J.2 chroma-subsampled YCbCr
+//!   upsampling), Annex K image features (K.2 non-separable upsampling for
+//!   both `kVarDCT` and `kModular` frames and extra channels, K.3 patches,
+//!   K.4 splines, K.5 noise synthesis), and Annex L colour transforms (XYB
+//!   and `do_YCbCr` in both `kVarDCT` and `kModular` frames).
+//! * Part 2 containers — `jxlc`, `jxlp`, `brob` Brotli-compressed boxes,
+//!   and `jbrd` lossless JPEG-1 reconstruction.
 //! * LF-only previews: [`decode_lf`] decodes a VarDCT frame's LF image at 1/8
 //!   resolution without touching any HF section. Anything LF cannot represent
 //!   is a typed `Unsupported` so callers fall back to [`decode`] plus a
 //!   downsample.
 //!
-//! Not implemented: J.2 simple upsampling (`do_YCbCr` chroma subsampling),
-//! YCbCr reconstruction, splines, noise, animation, and upsampling in a
-//! `kModular` frame. Each is a typed [`DecodeError::Unsupported`] naming its
-//! clause — never wrong pixels.
+//! Rare unexercised combinations (`lf_level > 1`, `kVarDCT` LF frames, noise
+//! in `kModular` or upsampled frames, patches in non-displayed `kModular`
+//! frames) return a typed [`DecodeError::Unsupported`] naming the clause —
+//! never wrong pixels.
 //!
 //! ```
 //! use jpxl_bitstream::BitReader;

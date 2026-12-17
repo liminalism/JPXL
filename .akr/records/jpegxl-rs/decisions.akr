@@ -20,6 +20,28 @@ record jpegxl-rs.decision.annex-h-corrected-constants/1 : decision {
     author "GitHub Uploader"
 }
 
+record jpegxl-rs.decision.brotli-dependency-for-part2-boxes-2026-12-17/1 : decision {
+    title "Admit pure-Rust brotli-decompressor 6.4 and brotli 9.1 for ISO/IEC 18181-2 brob and jbrd boxes"
+    state active
+    scope [
+        path "JPXL/Cargo.toml",
+        path "JPXL/crates/jpxl-decode/**",
+        path "JPXL/crates/jpxl-encode/**"
+    ]
+    topic part2-brotli-dependency
+    decision """
+        Admit brotli-decompressor = 6.4 in jpxl-decode and brotli = 9.1 in jpxl-encode as the pure-Rust Brotli codecs for Part 2 brob compressed boxes and jbrd lossless JPEG-1 reconstruction metadata streams, with all decoded output metered through AllocGuard and Limits::max_alloc_bytes.
+        """
+    context """
+        User explicitly approved adding pure-Rust Brotli under AGENTS.md section 6. Both crates are pure safe Rust with no C dependencies, no thiserror/anyhow, and permissive BSD-3-Clause / MIT licensing. Writing a clean-room Brotli encoder/decoder from scratch would add high complexity unrelated to JPEG XL codec semantics.
+        """
+    consequences """
+        JPXL remains pure Rust and MIT-compatible (all transitive crates alloc-no-stdlib and alloc-stdlib are BSD-3-Clause). Recorded in JPXL/docs/PLAN.md Dependency decisions and JPXL/docs/LICENSING-AUDIT.md.
+        """
+    supported_by [ @jpegxl-rs.evidence.conformance-40-of-40-and-jpeg-interop-2026-12-17/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.decision.c26-alias-mapping/1 : decision {
     title "C.2.6 alias mapping is symbols[u] = o, not 0"
     state proposed
@@ -153,6 +175,24 @@ record jpegxl-rs.decision.encoder-architecture-phases/2 : decision {
             Adopts the roadmap ordering while keeping each recommendation subject to JPXL evidence.
             """
     }
+}
+
+record jpegxl-rs.decision.hybrid-metric-remains-opt-in-2026-12-17/1 : decision {
+    title "Keep --perceptual-metric hybrid opt-in after Track C equal-byte gate fails"
+    state active
+    scope [ path "JPXL/crates/jpxl-cli/**", path "JPXL/crates/jpxl/**" ]
+    topic hybrid-perceptual-metric-default
+    decision """
+        Keep --perceptual-metric hybrid (Encoder::with_hybrid_perceptual_score) opt-in rather than promoting it to the default perceptual quality controller metric.
+        """
+    context """
+        Colab Track C (144 encodes across 12 edge, difficult-photo, and UI/diagram images) showed that Hybrid spends +14.6% to +19.6% more bytes at equal requested --quality N to cut Butteraugli by 20-26%, but produces near-zero equal-byte BD-rate shift (+0.02% ssimulacra2_jpxl, -0.09% butteraugli_pnorm3, -0.30% butteraugli max), failing the >=2% pnorm3 / >=3% max promotion gate.
+        """
+    consequences """
+        SSIMULACRA2 (ssimulacra2-jpxl-2) remains the default --quality metric so JPXL does not silently inflate file sizes by 15-20% to chase Butteraugli. Callers needing stricter edge-ringing protection can explicitly select --perceptual-metric hybrid.
+        """
+    supported_by [ @jpegxl-rs.evidence.colab-tracks-cd-policy-gates-2026-12-17/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.decision.image-io-at-cli-boundary/1 : decision {
@@ -838,6 +878,28 @@ record jpegxl-rs.decision.ssimulacra2-is-the-primary-promotion-metric/1 : decisi
         @jpegxl-rs.evidence.phase6-5-quality-screen-2026-08-12,
         @jpegxl-rs.evidence.phase7-0-quality-screen-2026-08-12
     ]
+}
+
+record jpegxl-rs.decision.text-routing-cleared-for-default-promotion-2026-12-17/1 : decision {
+    title "Text routing (--text-routing) passes all 5 promotion gates and is cleared for default promotion"
+    state active
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl/**"
+    ]
+    topic text-routing-default-promotion
+    decision """
+        Clear --text-routing for promotion to default-on in a dedicated follow-up commit; do not silently flip the default inside the benchmark-freeze commit so published Track A/B/F binary hashes stay reproducible.
+        """
+    context """
+        Colab Track D (88 encodes: 8 UI/diagram targets + 3 photo negative controls across quality 75..95) passed all five preregistered Astra 6.3 promotion gates: -57.4% geometric-mean UI/diagram bytes (gate >=5%), 100% floor compliance (44/44), 0/12 photo false positives (byte-identical 1.0000x), +1.8% negative-control wall overhead, and zero size expansions (worst ratio 1.0000x).
+        """
+    consequences """
+        A follow-up commit may flip text routing on by default in the quality controller with a fresh regression test, closing the pure-VarDCT synthetic-UI density gap (+43% to +456% BD-rate vs cjxl) without affecting photographic encodes.
+        """
+    supported_by [ @jpegxl-rs.evidence.colab-tracks-cd-policy-gates-2026-12-17/1 ]
+    author "dk"
 }
 
 record jpegxl-rs.decision.xyb-inverse-matrix-normative/1 : decision {

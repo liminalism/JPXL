@@ -26,17 +26,25 @@ let lossy = Encoder::new()
 `--quality` is a minimum score in `0..=100` (100 = lossless), not a distance:
 `cjxl -d` targets Butteraugli, a different and inverted scale.
 
-The builder also accepts RGB16, greyscale 8/16-bit, explicit thread limits,
-Part 2 containers, Exif, target byte counts, and custom decoder limits. The
-lower-level `jpxl-decode`, `jpxl-encode` and `jpxl-encode-policy` crates stay
-public for callers that need syntax-level or research controls.
+The builder also accepts RGB16, RGBA8/RGBA16 (associated and unassociated
+alpha), greyscale 8/16-bit (lossless and lossy), explicit thread limits,
+Part 2 containers, Exif, target byte counts, `--text-routing`, opt-in Hybrid
+perceptual scoring, and custom decoder limits. Streaming animations
+(`decode_frames`, `Decoder::frames`, `decode_first_frame`), embedded previews
+(`decode_preview`), and byte-exact lossless JPEG-1 recompression/reconstruction
+(`recompress_jpeg`, `reconstruct_jpeg`) are exposed directly on the facade. The
+lower-level `jpxl-decode`, `jpxl-encode`, `jpxl-encode-policy`, and `jpxl-jpeg`
+crates stay public for callers that need syntax-level or research controls.
 
 ## Status
 
-Ready for application integration within the supported feature set, not a
-drop-in replacement for every libjxl feature. The decoder returns a typed
-`Unsupported` error for syntax it does not implement rather than guessing, and
-the encoder does not yet write alpha. See the
+100% conformant on the official ISO/IEC 18181-3 test suite (40/40 streams
+including PR #48 `mul_no_extra_channels`) and ready for application
+integration. `decode()` deliberately returns `DecodeError::MultipleFrames` on
+animations so still-image callers never silently discard frames; use
+`decode_frames()` or `decode_first_frame()` for animated inputs. Rare
+unimplemented syntax combinations return a typed `Unsupported` error rather
+than guessing. See the
 [repository README](https://github.com/LegeApp/JPXL#readme) and
 `JPXL/docs/CONFORMANCE.md` for the test-backed feature matrix.
 
