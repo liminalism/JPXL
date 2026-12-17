@@ -326,7 +326,7 @@ checksum = "89194689a993ab15268672e99e7b0e19da2da3268ac682e8f02d29d4d1434cd7"
 
 [[package]]
 name = "jpxl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jpxl-bitstream",
  "jpxl-core",
@@ -338,11 +338,11 @@ dependencies = [
 
 [[package]]
 name = "jpxl-bitstream"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "jpxl-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "jpxl",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-conformance"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "butteraugli",
  "jpxl-core",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jpxl-bitstream",
  "wide",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-decode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "brotli-decompressor",
  "fast_image_resize",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-encode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "brotli",
  "jpxl-bitstream",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-encode-policy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jpxl-conformance",
  "jpxl-core",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-entropy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jpxl-bitstream",
  "jpxl-core",
@@ -422,11 +422,11 @@ dependencies = [
 
 [[package]]
 name = "jpxl-jpeg"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "jpxl-perceptual"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jpxl-core",
  "jpxl-encode",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "jpxl-plan-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jpxl-core",
  "jpxl-decode",

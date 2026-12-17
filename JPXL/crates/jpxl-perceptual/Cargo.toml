@@ -1,6 +1,6 @@
 [package]
 name = "jpxl-perceptual"
-description = "In-tree perceptual metric for the JPXL quality controller: a clean-room SSIMULACRA2 with a precomputed reference and deterministic reductions"
+description = "In-tree perceptual metrics for JPXL: clean-room SSIMULACRA2 and Hybrid ringing guard with deterministic reductions (codec-free by default)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,10 +21,10 @@ categories.workspace = true
 # by jp2lam. `jpxl-core` is only for the JXL plan-render evaluator (sRGB
 # linearisation); AVX2 dispatch uses this crate's own `cpu` module.
 [dependencies]
-jpxl-core = { path = "../jpxl-core", version = "0.3.0", optional = true, default-features = false }
-jpxl-encode = { path = "../jpxl-encode", version = "0.3.0", optional = true, default-features = false }
-jpxl-encode-policy = { path = "../jpxl-encode-policy", version = "0.3.0", optional = true, default-features = false }
-jpxl-plan-render = { path = "../jpxl-plan-render", version = "0.3.0", optional = true }
+jpxl-core = { path = "../jpxl-core", version = "0.4.0", optional = true, default-features = false }
+jpxl-encode = { path = "../jpxl-encode", version = "0.4.0", optional = true, default-features = false }
+jpxl-encode-policy = { path = "../jpxl-encode-policy", version = "0.4.0", optional = true, default-features = false }
+jpxl-plan-render = { path = "../jpxl-plan-render", version = "0.4.0", optional = true }
 ssimulacra2 = { workspace = true, optional = true }
 
 [features]

@@ -13,6 +13,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/), semantic versioning.
 
 ## Unreleased
 
+## [0.4.0] - 2026-12-17
+
+- **100% official ISO/IEC 18181-3 conformance (40/40):** all 39 pinned official conformance streams (including `cafe`/`cafe_5` via J.2 chroma-subsampled `do_YCbCr`, `lossless_pfm` with 0.0 peak error, `grayscale_public_university`, and all 5 animation cases) plus PR #48 `mul_no_extra_channels` pass their published thresholds.
+- **Streaming animations & embedded previews:** added `FrameDecoder`, `decode_frames`, `decode_first_frame`, `decode_preview`, `DecodedSequence`, `DecodedFrame`, `FrameDuration`, and `DecodeError::MultipleFrames` (keeping `decode()` strict for still images), plus CLI `--frame`, `--all-frames`, and `--preview`.
+- **Part 2 `brob` decompression & lossless JPEG-1 recompression/reconstruction:** added pure-Rust `brotli-decompressor`/`brotli` support for `brob` boxes and `jbrd` streams (`recompress_jpeg`, `reconstruct_jpeg`, CLI `--lossless-jpeg`, `--reconstruct-jpeg`, and automatic `.jpg` reconstruction), verified 100% byte-exact bidirectionally against `cjxl`/`djxl` v0.13.0 across 172 valid JPEGs (including 3-component RGB, `ffmpeg` redundant 2× sampling, `0xFF` fill bytes, and multi-chunk ICC).
+- **Alpha & lossy greyscale encoding:** CLI now preserves alpha channels natively by default on both lossless and lossy paths (`--background` remains optional for explicit flattening), and lossy VarDCT now encodes 8- and 16-bit greyscale directly.
+- **Opt-in HDR display tone mapping:** added BT.2100 PQ/HLG transfer functions, BT.2020/P3/sRGB gamut conversion, and `Rec2408`/`Reinhard`/`Hable` display tone mapping (`DecodedImage::tone_map_to_srgb`, `Decoder::with_tone_mapping`, `Decoder::with_display_nits`, CLI `--tone-map` and `--display-nits`), leaving default conformance decoding as-stored.
+- **Default text/UI routing & retrained `ssimulacra2-jpxl-2` quality predictor:** promoted text/UI routing to default-on (`--no-text-routing` / `with_text_routing(false)` opts out; −57.4% geometric-mean UI/diagram bytes with 0 photo false positives), added opt-in `--perceptual-metric hybrid`, and retrained the one-shot predictor (`24 → 75` real + synthetic cases; −53.4% blind MAE, zero `rescued_fresh_structure` fallbacks).
+- **Major encode & decode speed and memory wins:** lossy VarDCT decode is **3×–9× faster** (`16.3–26.6 MP/s` on 4 cores) with **−49% peak RSS** (`561 → 287 MB` on 11 MP), Modular effort-1 encode is **4×–6× faster** (`4.2–4.7 MP/s`, beating `cjxl -d 0 -e 7` on 3/4 anchors) with **−500 MB peak RSS**, Modular effort-7 stays **−7.2% smaller than `cjxl -d 0 -e 7`**, and `Balanced` VarDCT matches `cjxl -e 7` on SSIMULACRA2 BD-rate (−0.6%).
+- **Perceptual crate isolation:** added `jpxl-perceptual/tests/boundary.rs` asserting `default = []` stays codec-free for downstream consumers.
+
+## [0.3.0] - 2026-09-03 (earlier history below)
+
 - 2026-08-25 — Large-frame `--quality` probes are faster: the varblock
   reconstruction and the transfer-curve linearization — previously serial
   on every probe — now run banded across the worker pool with byte-identical

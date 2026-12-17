@@ -1,6 +1,6 @@
 [package]
 name = "jpxl-decode"
-description = "JPEG XL decoder"
+description = "Clean-room ISO/IEC 18181 JPEG XL decoder: 100% conformant, streaming animations/previews, HDR tone mapping, and lossless JPEG-1 reconstruction"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

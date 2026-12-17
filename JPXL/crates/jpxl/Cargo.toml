@@ -1,6 +1,6 @@
 [package]
 name = "jpxl"
-description = "High-level, dependency-light Rust API for the JPXL JPEG XL codec"
+description = "Clean-room, pure-Rust JPEG XL (ISO/IEC 18181) decoder and encoder: 100% conformant, streaming animations, HDR tone mapping, and lossless JPEG-1 recompression"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,11 +12,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-jpxl-core = { path = "../jpxl-core", version = "0.3.0", default-features = false }
+jpxl-core = { path = "../jpxl-core", version = "0.4.0", default-features = false }
 jpxl-decode.workspace = true
-jpxl-encode = { path = "../jpxl-encode", version = "0.3.0", default-features = false }
-jpxl-encode-policy = { path = "../jpxl-encode-policy", version = "0.3.0", default-features = false }
-jpxl-perceptual = { path = "../jpxl-perceptual", version = "0.3.0", features = ["evaluator"] }
+jpxl-encode = { path = "../jpxl-encode", version = "0.4.0", default-features = false }
+jpxl-encode-policy = { path = "../jpxl-encode-policy", version = "0.4.0", default-features = false }
+jpxl-perceptual = { path = "../jpxl-perceptual", version = "0.4.0", features = ["evaluator"] }
 
 [dev-dependencies]
 jpxl-bitstream.workspace = true

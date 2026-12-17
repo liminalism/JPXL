@@ -1,6 +1,6 @@
 [package]
 name = "jpxl-bitstream"
-description = "Bit-level reader primitives for the JPEG XL codestream"
+description = "Bit-level reader and writer primitives for the JPEG XL codestream"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "jpxl-entropy"
-description = "Entropy decoding for JPEG XL: ANS, prefix codes, hybrid-uint, LZ77 (18181-1 Annex C)"
+description = "Entropy coding (encode and decode) for JPEG XL: ANS, prefix codes, hybrid-uint, LZ77 (ISO/IEC 18181-1 Annex C)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

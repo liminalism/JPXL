@@ -1,6 +1,6 @@
 [package]
 name = "jpxl-cli"
-description = "Command-line front end for the JPXL codec"
+description = "Pure-Rust JPEG XL (ISO/IEC 18181) command-line encoder, decoder, and lossless JPEG-1 transcoder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 image.workspace = true
-jpxl = { path = "../jpxl", version = "0.3.0", default-features = false }
+jpxl = { path = "../jpxl", version = "0.4.0", default-features = false }
 jpxl-bitstream.workspace = true
 jpxl-core = { workspace = true }
 jpxl-decode.workspace = true

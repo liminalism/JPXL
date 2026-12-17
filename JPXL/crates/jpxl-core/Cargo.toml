@@ -1,6 +1,6 @@
 [package]
 name = "jpxl-core"
-description = "Shared JPEG XL primitives: errors, limits, geometry, XYB color, DCT"
+description = "Shared JPEG XL primitives: errors, limits, geometry, XYB/HDR colour, display tone mapping, and SIMD DCT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
