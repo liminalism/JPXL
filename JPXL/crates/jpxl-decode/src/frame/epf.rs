@@ -551,6 +551,33 @@ pub fn epf_step(
     )
 }
 
+/// Runs one J.4 step into caller-supplied output buffers `out`, avoiding
+/// per-step full-frame allocations when reusing a ping-pong scratch buffer.
+///
+/// # Errors
+///
+/// As [`epf_step`].
+pub fn epf_step_into(
+    step: EpfStep,
+    input: [&[f32]; 3],
+    guide: [&[f32]; 3],
+    out: &mut [Vec<f32>; 3],
+    dims: PlaneDims,
+    params: &EpfParams,
+    sigma: &SigmaField<'_>,
+) -> Result<()> {
+    epf_step_into_with_workers(
+        step,
+        input,
+        guide,
+        out,
+        dims,
+        params,
+        sigma,
+        crate::parallel::worker_count(dims.height, crate::parallel::MIN_ROWS_PER_WORKER),
+    )
+}
+
 /// [`epf_step`] with an explicit worker count.
 ///
 /// `1` runs the serial loop inline; anything larger bands the rows. The
@@ -569,8 +596,35 @@ pub(crate) fn epf_step_with_workers(
     sigma: &SigmaField<'_>,
     workers: usize,
 ) -> Result<[Vec<f32>; 3]> {
+    let mut out = [
+        vec![0.0f32; dims.len()],
+        vec![0.0f32; dims.len()],
+        vec![0.0f32; dims.len()],
+    ];
+    epf_step_into_with_workers(step, input, guide, &mut out, dims, params, sigma, workers)?;
+    Ok(out)
+}
+
+/// [`epf_step_into`] with an explicit worker count.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors epf_step_with_workers plus the caller's reusable output planes"
+)]
+pub(crate) fn epf_step_into_with_workers(
+    step: EpfStep,
+    input: [&[f32]; 3],
+    guide: [&[f32]; 3],
+    out: &mut [Vec<f32>; 3],
+    dims: PlaneDims,
+    params: &EpfParams,
+    sigma: &SigmaField<'_>,
+    workers: usize,
+) -> Result<()> {
     for plane in input.iter().chain(guide.iter()).copied() {
         dims.check(plane, "epf plane length", "J.4")?;
+    }
+    for plane in out.iter() {
+        dims.check(plane, "epf output plane length", "J.4")?;
     }
     let (bx_count, by_count) = block_grid(dims);
     if (sigma.blocks_x(), sigma.blocks_y()) != (bx_count, by_count) {
@@ -589,11 +643,6 @@ pub(crate) fn epf_step_with_workers(
         step,
     };
     let kernel = step.kernel();
-    let mut out = [
-        vec![0.0f32; dims.len()],
-        vec![0.0f32; dims.len()],
-        vec![0.0f32; dims.len()],
-    ];
 
     let row_bands = crate::parallel::bands(dims.height, workers);
     // Every band but the last holds exactly `band_len` rows, so `chunks_mut`
@@ -605,7 +654,7 @@ pub(crate) fn epf_step_with_workers(
     if row_bands.len() <= 1 || band_cells == 0 {
         let planes = out.each_mut().map(Vec::as_mut_slice);
         epf_step_rows(&ctx, sigma, kernel, 0..dims.height, planes);
-        return Ok(out);
+        return Ok(());
     }
     std::thread::scope(|scope| {
         let [chunks0, chunks1, chunks2] = out.each_mut().map(|plane| plane.chunks_mut(band_cells));
@@ -623,7 +672,7 @@ pub(crate) fn epf_step_with_workers(
         }
     });
 
-    Ok(out)
+    Ok(())
 }
 
 /// Filters one band of rows, writing into the band's slices.
@@ -632,9 +681,9 @@ pub(crate) fn epf_step_with_workers(
 /// rows, so writes index relative to the band start (`rel_y`). Everything
 /// else is the J.4.1–J.4.4 loop unchanged.
 ///
-/// Dispatched to an AVX2+FMA build where the host supports it; the builds
-/// are bit-identical — same IEEE operations in the same order, and
-/// `mul_add` is a single rounding whether the hardware fuses it or the
+/// Dispatched to an explicit AVX2+FMA interior kernel where the host supports
+/// it; the builds are bit-identical — same IEEE operations in the same order,
+/// and `mul_add` is a single rounding whether the hardware fuses it or the
 /// baseline's `fmaf` libcall emulates it — and
 /// `fma_build_matches_scalar_bitwise` pins that.
 fn epf_step_rows(
@@ -657,11 +706,9 @@ fn epf_step_rows(
     epf_step_rows_impl(ctx, sigma, kernel, band, out);
 }
 
-/// [`epf_step_rows_lanes`] compiled for AVX2+FMA.
+/// Monomorphized AVX2+FMA band dispatcher for [`epf_step_rows`].
 ///
-/// The lane path's fixed eight-wide loops become packed AVX2 arithmetic and
-/// its `mul_add`s hardware FMAs (the baseline build calls the `fmaf` libcall
-/// per tap). Calling it is `unsafe` unless the host supports AVX2+FMA (see
+/// Calling it is `unsafe` unless the host supports AVX2+FMA (see
 /// [`jpxl_core::cpu::has_fma`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -672,7 +719,306 @@ fn epf_step_rows_fma(
     band: std::ops::Range<usize>,
     out: [&mut [f32]; 3],
 ) {
-    epf_step_rows_lanes(ctx, sigma, kernel, band, out);
+    match ctx.step {
+        EpfStep::Step0 => epf_step_rows_avx2::<0>(ctx, sigma, kernel, band, out),
+        EpfStep::Step1 => epf_step_rows_avx2::<1>(ctx, sigma, kernel, band, out),
+        EpfStep::Step2 => epf_step_rows_avx2::<2>(ctx, sigma, kernel, band, out),
+    }
+}
+
+/// Explicit 8-wide AVX2+FMA interior EPF kernel, monomorphized by step
+/// (`0 = Step0`, `1 = Step1`, `2 = Step2`).
+///
+/// Hoists plane base pointers and channel scales outside the row/block loops,
+/// preloads the reference pixel's cross (or pixel for Step 2) once per 8-pixel
+/// block row, skips tap `(0, 0)` (exact weight 1.0), and executes every IEEE
+/// operation (`sub`, `andnot(-0.0)` abs, `fmadd`, `max(v, 0)`, `blendv`,
+/// `div`) in the exact scalar tap/channel/cross order so the output is
+/// bit-identical to [`epf_step_rows_impl`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "all arrays here have fixed size 3 or 5 and are indexed by compile-time constants"
+)]
+fn epf_step_rows_avx2<const STEP: u8>(
+    ctx: &StepCtx,
+    sigma: &SigmaField,
+    kernel: &[(i64, i64)],
+    band: std::ops::Range<usize>,
+    mut out: [&mut [f32]; 3],
+) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _mm256_add_ps, _mm256_andnot_ps, _mm256_blendv_ps, _mm256_cmp_ps,
+        _mm256_div_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_mul_ps,
+        _mm256_set1_ps, _mm256_setr_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    };
+
+    let dims = ctx.dims;
+    let w = dims.width;
+    let h = dims.height;
+    let plane_len = dims.len();
+    let band_needed = band.len().saturating_mul(w);
+    // Self-contained buffer length check so every pointer offset below is
+    // proven in bounds regardless of caller.
+    let valid_buffers = ctx.input.iter().all(|p| p.len() == plane_len)
+        && ctx.guide.iter().all(|p| p.len() == plane_len)
+        && out.iter().all(|p| p.len() >= band_needed);
+    if !valid_buffers || !EPF_BORDER_SAD_AT_REFERENCE_PIXEL {
+        epf_step_rows_lanes(ctx, sigma, kernel, band, out);
+        return;
+    }
+
+    let step = match STEP {
+        0 => EpfStep::Step0,
+        1 => EpfStep::Step1,
+        _ => EpfStep::Step2,
+    };
+    let margin: usize = match STEP {
+        0 => 3,
+        1 => 2,
+        _ => 1,
+    };
+    let step_taps: &[(isize, isize)] = match STEP {
+        0 => &[
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 1),
+            (-1, 1),
+            (-1, -1),
+            (-2, 0),
+            (2, 0),
+            (0, 2),
+            (0, -2),
+        ],
+        _ => &[(-1, 0), (1, 0), (0, -1), (0, 1)],
+    };
+
+    let zero = _mm256_set1_ps(0.0);
+    let one = _mm256_set1_ps(1.0);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let scale0 = _mm256_set1_ps(ctx.channel_scale(0));
+    let scale1 = _mm256_set1_ps(ctx.channel_scale(1));
+    let scale2 = _mm256_set1_ps(ctx.channel_scale(2));
+    let border_mul = ctx.params.border_sad_mul;
+    let pm_edge_row = _mm256_set1_ps(border_mul);
+    let pm_inner_row = _mm256_setr_ps(border_mul, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, border_mul);
+
+    let g0_base = ctx.guide[0].as_ptr();
+    let g1_base = ctx.guide[1].as_ptr();
+    let g2_base = ctx.guide[2].as_ptr();
+    let i0_base = ctx.input[0].as_ptr();
+    let i1_base = ctx.input[1].as_ptr();
+    let i2_base = ctx.input[2].as_ptr();
+
+    let w_lim = w.saturating_sub(margin);
+    let h_lim = h.saturating_sub(margin);
+
+    for (rel_y, y) in band.enumerate() {
+        let row_interior = y >= margin && y < h_lim;
+        if !row_interior {
+            for x in 0..w {
+                filter_pixel(ctx, sigma, kernel, x, y, rel_y, &mut out);
+            }
+            continue;
+        }
+
+        let by = y / BLOCK_DIM;
+        let row_on_edge = matches!(y % BLOCK_DIM, 0 | 7);
+        let pm = if row_on_edge {
+            pm_edge_row
+        } else {
+            pm_inner_row
+        };
+        let out_row_off = rel_y * w;
+
+        let mut x0 = 0usize;
+        while x0 < w {
+            let end = x0.saturating_add(LANES).min(w);
+            if end - x0 != LANES || x0 < margin || end > w_lim {
+                for x in x0..end {
+                    filter_pixel(ctx, sigma, kernel, x, y, rel_y, &mut out);
+                }
+                x0 = end;
+                continue;
+            }
+
+            let bx = x0 / BLOCK_DIM;
+            if sigma.skip_sigma_at(bx, by) < EPF_SIGMA_SKIP_THRESHOLD {
+                // SAFETY: `y < h`, `x0 + 8 <= w`, `rel_y * w + x0 + 8 <= out[c].len()`,
+                // and host AVX2+FMA is verified by the caller.
+                #[allow(unsafe_code, reason = "proven in-bounds by interior margin checks")]
+                unsafe {
+                    let src_off = y * w + x0;
+                    let dst_off = out_row_off + x0;
+                    _mm256_storeu_ps(
+                        out[0].as_mut_ptr().add(dst_off),
+                        _mm256_loadu_ps(i0_base.add(src_off)),
+                    );
+                    _mm256_storeu_ps(
+                        out[1].as_mut_ptr().add(dst_off),
+                        _mm256_loadu_ps(i1_base.add(src_off)),
+                    );
+                    _mm256_storeu_ps(
+                        out[2].as_mut_ptr().add(dst_off),
+                        _mm256_loadu_ps(i2_base.add(src_off)),
+                    );
+                }
+                x0 = end;
+                continue;
+            }
+
+            let inv_sigma = epf_inv_sigma(sigma.sigma_at(bx, by), step, ctx.params);
+            let neg_inv_sigma = _mm256_set1_ps(-inv_sigma);
+
+            // SAFETY: For every tap `(cx, cy)` and cross offset `(ix, iy)`:
+            // `|cx + ix| <= margin` and `|cy + iy| <= margin`. Since
+            // `margin <= y < h - margin` and `margin <= x0` with
+            // `x0 + 8 <= w - margin`, every `(y + dy) * w + (x0 + dx)` load
+            // of 8 floats lies strictly inside `0..plane_len`, and
+            // `out_row_off + x0 + 8 <= out[c].len()`.
+            #[allow(unsafe_code, reason = "proven in-bounds by interior margin checks")]
+            unsafe {
+                let centre_off = y * w + x0;
+                // Tap (0, 0): distance is identically 0, weight is 1.0.
+                // `+ 0.0` normalizes `-0.0` to `+0.0`, matching `mul_add(1.0, 0.0)`.
+                let mut sum_w = one;
+                let mut sum0 = _mm256_add_ps(_mm256_loadu_ps(i0_base.add(centre_off)), zero);
+                let mut sum1 = _mm256_add_ps(_mm256_loadu_ps(i1_base.add(centre_off)), zero);
+                let mut sum2 = _mm256_add_ps(_mm256_loadu_ps(i2_base.add(centre_off)), zero);
+
+                if STEP == 2 {
+                    let r0 = _mm256_loadu_ps(g0_base.add(centre_off));
+                    let r1 = _mm256_loadu_ps(g1_base.add(centre_off));
+                    let r2 = _mm256_loadu_ps(g2_base.add(centre_off));
+
+                    for &(cx, cy) in step_taps {
+                        let ty = y.wrapping_add_signed(cy);
+                        let tx = x0.wrapping_add_signed(cx);
+                        let tap_off = ty * w + tx;
+
+                        let d0 = _mm256_andnot_ps(
+                            sign_mask,
+                            _mm256_sub_ps(r0, _mm256_loadu_ps(g0_base.add(tap_off))),
+                        );
+                        let mut dist = _mm256_fmadd_ps(d0, scale0, zero);
+                        let d1 = _mm256_andnot_ps(
+                            sign_mask,
+                            _mm256_sub_ps(r1, _mm256_loadu_ps(g1_base.add(tap_off))),
+                        );
+                        dist = _mm256_fmadd_ps(d1, scale1, dist);
+                        let d2 = _mm256_andnot_ps(
+                            sign_mask,
+                            _mm256_sub_ps(r2, _mm256_loadu_ps(g2_base.add(tap_off))),
+                        );
+                        dist = _mm256_fmadd_ps(d2, scale2, dist);
+
+                        let scaled = _mm256_mul_ps(pm, dist);
+                        let w_raw = _mm256_fmadd_ps(scaled, neg_inv_sigma, one);
+                        let w_pos = _mm256_max_ps(w_raw, zero);
+                        let is_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(scaled, zero);
+                        let weight = _mm256_blendv_ps(w_pos, one, is_zero);
+
+                        sum_w = _mm256_add_ps(sum_w, weight);
+                        sum0 = _mm256_fmadd_ps(_mm256_loadu_ps(i0_base.add(tap_off)), weight, sum0);
+                        sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(i1_base.add(tap_off)), weight, sum1);
+                        sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(i2_base.add(tap_off)), weight, sum2);
+                    }
+                } else {
+                    // Preload the 5-pixel reference cross once per block row for all 3 channels.
+                    let up_off = (y - 1) * w + x0;
+                    let dn_off = (y + 1) * w + x0;
+                    let r0 = [
+                        _mm256_loadu_ps(g0_base.add(centre_off)),
+                        _mm256_loadu_ps(g0_base.add(centre_off - 1)),
+                        _mm256_loadu_ps(g0_base.add(centre_off + 1)),
+                        _mm256_loadu_ps(g0_base.add(up_off)),
+                        _mm256_loadu_ps(g0_base.add(dn_off)),
+                    ];
+                    let r1 = [
+                        _mm256_loadu_ps(g1_base.add(centre_off)),
+                        _mm256_loadu_ps(g1_base.add(centre_off - 1)),
+                        _mm256_loadu_ps(g1_base.add(centre_off + 1)),
+                        _mm256_loadu_ps(g1_base.add(up_off)),
+                        _mm256_loadu_ps(g1_base.add(dn_off)),
+                    ];
+                    let r2 = [
+                        _mm256_loadu_ps(g2_base.add(centre_off)),
+                        _mm256_loadu_ps(g2_base.add(centre_off - 1)),
+                        _mm256_loadu_ps(g2_base.add(centre_off + 1)),
+                        _mm256_loadu_ps(g2_base.add(up_off)),
+                        _mm256_loadu_ps(g2_base.add(dn_off)),
+                    ];
+
+                    for &(cx, cy) in step_taps {
+                        let ty = y.wrapping_add_signed(cy);
+                        let tx = x0.wrapping_add_signed(cx);
+                        let t_mid = ty * w + tx;
+                        let t_up = (ty - 1) * w + tx;
+                        let t_dn = (ty + 1) * w + tx;
+
+                        // Exact CROSS_COORDS order: (0,0), (-1,0), (1,0), (0,-1), (0,1).
+                        let mut dist = zero;
+                        let acc_cross = |base: *const f32,
+                                         refs: [core::arch::x86_64::__m256; 5],
+                                         scale: core::arch::x86_64::__m256,
+                                         mut d: core::arch::x86_64::__m256|
+                         -> core::arch::x86_64::__m256 {
+                            let d0 = _mm256_andnot_ps(
+                                sign_mask,
+                                _mm256_sub_ps(refs[0], _mm256_loadu_ps(base.add(t_mid))),
+                            );
+                            d = _mm256_fmadd_ps(d0, scale, d);
+                            let d1 = _mm256_andnot_ps(
+                                sign_mask,
+                                _mm256_sub_ps(refs[1], _mm256_loadu_ps(base.add(t_mid - 1))),
+                            );
+                            d = _mm256_fmadd_ps(d1, scale, d);
+                            let d2 = _mm256_andnot_ps(
+                                sign_mask,
+                                _mm256_sub_ps(refs[2], _mm256_loadu_ps(base.add(t_mid + 1))),
+                            );
+                            d = _mm256_fmadd_ps(d2, scale, d);
+                            let d3 = _mm256_andnot_ps(
+                                sign_mask,
+                                _mm256_sub_ps(refs[3], _mm256_loadu_ps(base.add(t_up))),
+                            );
+                            d = _mm256_fmadd_ps(d3, scale, d);
+                            let d4 = _mm256_andnot_ps(
+                                sign_mask,
+                                _mm256_sub_ps(refs[4], _mm256_loadu_ps(base.add(t_dn))),
+                            );
+                            _mm256_fmadd_ps(d4, scale, d)
+                        };
+                        dist = acc_cross(g0_base, r0, scale0, dist);
+                        dist = acc_cross(g1_base, r1, scale1, dist);
+                        dist = acc_cross(g2_base, r2, scale2, dist);
+
+                        let scaled = _mm256_mul_ps(pm, dist);
+                        let w_raw = _mm256_fmadd_ps(scaled, neg_inv_sigma, one);
+                        let w_pos = _mm256_max_ps(w_raw, zero);
+                        let is_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(scaled, zero);
+                        let weight = _mm256_blendv_ps(w_pos, one, is_zero);
+
+                        sum_w = _mm256_add_ps(sum_w, weight);
+                        sum0 = _mm256_fmadd_ps(_mm256_loadu_ps(i0_base.add(t_mid)), weight, sum0);
+                        sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(i1_base.add(t_mid)), weight, sum1);
+                        sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(i2_base.add(t_mid)), weight, sum2);
+                    }
+                }
+
+                let dst_off = out_row_off + x0;
+                _mm256_storeu_ps(out[0].as_mut_ptr().add(dst_off), _mm256_div_ps(sum0, sum_w));
+                _mm256_storeu_ps(out[1].as_mut_ptr().add(dst_off), _mm256_div_ps(sum1, sum_w));
+                _mm256_storeu_ps(out[2].as_mut_ptr().add(dst_off), _mm256_div_ps(sum2, sum_w));
+            }
+
+            x0 = end;
+        }
+    }
 }
 
 /// Lane count of [`epf_step_rows_lanes`]: one block row.
@@ -788,9 +1134,29 @@ fn filter_block_row(
         usize::try_from(at).ok()
     };
 
-    let mut sum_weights = [0.0f32; LANES];
+    // Tap (0, 0) has identically zero distance and weight 1.0; skip its
+    // distance calculation while keeping `-0.0 + 0.0 == +0.0` bit-identical to
+    // `input.mul_add(1.0, 0.0)`.
+    debug_assert_eq!(kernel.first(), Some(&(0, 0)));
+    let mut sum_weights = [1.0f32; LANES];
     let mut sum_channels = [[0.0f32; LANES]; 3];
-    for (cx, cy) in kernel.iter().copied() {
+    let Some(centre_at) = offset(0, 0) else {
+        return false;
+    };
+    for (c, acc) in sum_channels.iter_mut().enumerate() {
+        let Some(input) = ctx
+            .input
+            .get(c)
+            .copied()
+            .and_then(|p| lanes_at(p, centre_at))
+        else {
+            return false;
+        };
+        for l in 0..LANES {
+            acc[l] = input[l] + 0.0;
+        }
+    }
+    for (cx, cy) in kernel.iter().skip(1).copied() {
         let mut dist = [0.0f32; LANES];
         for (c, scale) in scales.iter().copied().enumerate() {
             let Some(guide) = ctx.guide.get(c).copied() else {
@@ -925,9 +1291,16 @@ fn filter_pixel(
     let (xi, yi) = (as_i64(x), as_i64(y));
     let reference_at_border = at_block_border(xi, yi);
 
-    let mut sum_weights = 0.0f32;
-    let mut sum_channels = [0.0f32; 3];
-    for (ix, iy) in kernel.iter().copied() {
+    // Tap (0, 0) has identically zero distance and weight 1.0; skip its
+    // distance calculation while matching `input.mul_add(1.0, 0.0)` bit-for-bit.
+    debug_assert_eq!(kernel.first(), Some(&(0, 0)));
+    let mut sum_weights = 1.0f32;
+    let mut sum_channels = [
+        ctx.input_at(0, xi, yi, interior) + 0.0,
+        ctx.input_at(1, xi, yi, interior) + 0.0,
+        ctx.input_at(2, xi, yi, interior) + 0.0,
+    ];
+    for (ix, iy) in kernel.iter().skip(1).copied() {
         let distance = ctx.distance(xi, yi, ix, iy, interior);
         let at_border = if EPF_BORDER_SAD_AT_REFERENCE_PIXEL {
             reference_at_border
@@ -952,6 +1325,66 @@ fn filter_pixel(
     }
 }
 
+/// Applies the whole edge-preserving filter (J.4) in place on owned planes,
+/// ping-ponging with a single caller-supplied `scratch` buffer across all
+/// active steps (avoiding per-step full-frame clones and allocations).
+///
+/// On return, `planes` holds the filtered result and `scratch` retains its
+/// allocated capacity for reuse or drop.
+///
+/// # Errors
+///
+/// As [`epf_step`].
+pub fn epf_in_place(
+    planes: &mut [Vec<f32>; 3],
+    scratch: &mut [Vec<f32>; 3],
+    dims: PlaneDims,
+    params: &EpfParams,
+    sigma: &SigmaField<'_>,
+) -> Result<()> {
+    for plane in planes.iter() {
+        dims.check(plane, "epf plane length", "J.4")?;
+    }
+    let steps = epf_steps(params.iters);
+    if steps.is_empty() {
+        return Ok(());
+    }
+
+    for buf in scratch.iter_mut() {
+        if buf.len() != dims.len() {
+            buf.resize(dims.len(), 0.0f32);
+        }
+    }
+
+    // Only materialized under the two-buffer reading of J.4.2/J.4.4.
+    let original: Option<[Vec<f32>; 3]> = if EPF_DISTANCE_USES_STEP_INPUT {
+        None
+    } else {
+        Some(planes.clone())
+    };
+
+    let workers = crate::parallel::worker_count(dims.height, crate::parallel::MIN_ROWS_PER_WORKER);
+    for step in steps.iter().copied() {
+        let current_refs: [&[f32]; 3] = planes.each_ref().map(Vec::as_slice);
+        let guide_refs: [&[f32]; 3] = original
+            .as_ref()
+            .map_or(current_refs, |o| o.each_ref().map(Vec::as_slice));
+        epf_step_into_with_workers(
+            step,
+            current_refs,
+            guide_refs,
+            scratch,
+            dims,
+            params,
+            sigma,
+            workers,
+        )?;
+        std::mem::swap(planes, scratch);
+    }
+
+    Ok(())
+}
+
 /// Applies the whole edge-preserving filter (J.4) to the three colour planes
 /// `[X, Y, B]`.
 ///
@@ -969,29 +1402,9 @@ pub fn epf(
     for plane in input {
         dims.check(plane, "epf plane length", "J.4")?;
     }
-
     let mut current: [Vec<f32>; 3] = input.map(<[f32]>::to_vec);
-    let steps = epf_steps(params.iters);
-    if steps.is_empty() {
-        return Ok(current);
-    }
-
-    // Only materialized under the two-buffer reading of J.4.2/J.4.4.
-    let original: Option<[Vec<f32>; 3]> = if EPF_DISTANCE_USES_STEP_INPUT {
-        None
-    } else {
-        Some(current.clone())
-    };
-
-    for step in steps.iter().copied() {
-        let current_refs: [&[f32]; 3] = current.each_ref().map(Vec::as_slice);
-        let guide_refs: [&[f32]; 3] = original
-            .as_ref()
-            .map_or(current_refs, |o| o.each_ref().map(Vec::as_slice));
-        let next = epf_step(step, current_refs, guide_refs, dims, params, sigma)?;
-        current = next;
-    }
-
+    let mut scratch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    epf_in_place(&mut current, &mut scratch, dims, params, sigma)?;
     Ok(current)
 }
 

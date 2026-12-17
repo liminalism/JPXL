@@ -47,6 +47,8 @@
 //! relied on, no platform intrinsics, no fast-math. Results are reproducible
 //! across targets.
 
+use std::sync::OnceLock;
+
 /// `[provisional]` Opsin bias `b`, modelling spontaneous opsin activation.
 ///
 /// The paper gives `0.00379307325527544933`; this is the nearest `f32`.
@@ -247,6 +249,94 @@ mod avx2 {
             *rp = x;
             *gp = y;
             *bp = bb;
+        }
+    }
+
+    /// AVX2 8-lane [`super::linear_to_srgb_slice`], bit-identical to
+    /// [`super::linear_to_srgb_fast`].
+    #[target_feature(enable = "avx2")]
+    pub(super) fn linear_to_srgb_slice_avx2(values: &mut [f32]) {
+        let zero = F32x8::splat(0.0);
+        let one = F32x8::splat(1.0);
+        let thresh = F32x8::splat(0.003_130_8);
+        let slope = F32x8::splat(12.92);
+        let scale = F32x8::splat(1.055);
+        let offset = F32x8::splat(0.055);
+        let exp = 1.0f32 / 2.4;
+        let signed_linear = super::NEGATIVES_TAKE_THE_LINEAR_SEGMENT[0];
+
+        let mut chunks = values.chunks_exact_mut(8);
+        for chunk in &mut chunks {
+            let v = F32x8::load(chunk);
+            if signed_linear {
+                let is_lin = v.cmp_le(thresh);
+                let v_safe = is_lin.blend(one, v);
+                if let Some(p) = v_safe.powf_pos(exp) {
+                    let out = is_lin.blend(slope * v, scale * p - offset);
+                    out.store(chunk);
+                    continue;
+                }
+            } else {
+                let a = v.abs();
+                let is_lin = a.cmp_le(thresh);
+                let a_safe = is_lin.blend(one, a);
+                if let Some(p) = a_safe.powf_pos(exp) {
+                    let encoded = is_lin.blend(slope * a, scale * p - offset);
+                    let out = v.cmp_lt(zero).blend(zero - encoded, encoded);
+                    out.store(chunk);
+                    continue;
+                }
+            }
+            for slot in chunk.iter_mut() {
+                *slot = super::linear_to_srgb_fast(*slot);
+            }
+        }
+        for slot in chunks.into_remainder() {
+            *slot = super::linear_to_srgb_fast(*slot);
+        }
+    }
+
+    /// AVX2 8-lane [`super::linear_to_rec709_slice`], bit-identical to
+    /// [`super::linear_to_rec709_fast`].
+    #[target_feature(enable = "avx2")]
+    pub(super) fn linear_to_rec709_slice_avx2(values: &mut [f32]) {
+        let zero = F32x8::splat(0.0);
+        let one = F32x8::splat(1.0);
+        let thresh = F32x8::splat(0.018);
+        let slope = F32x8::splat(4.5);
+        let scale = F32x8::splat(1.099);
+        let offset = F32x8::splat(0.099);
+        let exp = 0.45f32;
+        let signed_linear = super::NEGATIVES_TAKE_THE_LINEAR_SEGMENT[1];
+
+        let mut chunks = values.chunks_exact_mut(8);
+        for chunk in &mut chunks {
+            let v = F32x8::load(chunk);
+            if signed_linear {
+                let is_lin = v.cmp_lt(thresh);
+                let v_safe = is_lin.blend(one, v);
+                if let Some(p) = v_safe.powf_pos(exp) {
+                    let out = is_lin.blend(slope * v, scale * p - offset);
+                    out.store(chunk);
+                    continue;
+                }
+            } else {
+                let a = v.abs();
+                let is_lin = a.cmp_lt(thresh);
+                let a_safe = is_lin.blend(one, a);
+                if let Some(p) = a_safe.powf_pos(exp) {
+                    let encoded = is_lin.blend(slope * a, scale * p - offset);
+                    let out = v.cmp_lt(zero).blend(zero - encoded, encoded);
+                    out.store(chunk);
+                    continue;
+                }
+            }
+            for slot in chunk.iter_mut() {
+                *slot = super::linear_to_rec709_fast(*slot);
+            }
+        }
+        for slot in chunks.into_remainder() {
+            *slot = super::linear_to_rec709_fast(*slot);
         }
     }
 }
@@ -580,6 +670,461 @@ pub fn linear_to_rec709(v: f32) -> f32 {
 pub fn linear_to_gamma(v: f32, exponent: f32) -> f32 {
     let encoded = v.abs().powf(exponent);
     if v < 0.0 { -encoded } else { encoded }
+}
+
+/// Fast, host-independent reproducible IEC 61966-2-1 (sRGB) OETF.
+///
+/// Uses [`crate::simd::reproducible_powf_pos`] instead of host `libm::powf`,
+/// achieving `< 1e-6` max error relative to [`linear_to_srgb`] across `[0, 1]`
+/// (and out-of-gamut / HDR values) while staying bit-identical across scalar
+/// and AVX2 builds ([`linear_to_srgb_slice`]). Honors
+/// [`NEGATIVES_TAKE_THE_LINEAR_SEGMENT`] entry 0.
+#[must_use]
+pub fn linear_to_srgb_fast(v: f32) -> f32 {
+    if NEGATIVES_TAKE_THE_LINEAR_SEGMENT[0] && v <= 0.003_130_8 {
+        return 12.92 * v;
+    }
+    let a = v.abs();
+    let encoded = if a <= 0.003_130_8 {
+        12.92 * a
+    } else {
+        1.055 * crate::simd::reproducible_powf_pos(a, 1.0 / 2.4) - 0.055
+    };
+    if v < 0.0 { -encoded } else { encoded }
+}
+
+/// Applies [`linear_to_srgb_fast`] to every element of `values` in place.
+///
+/// Uses 8-lane AVX2 on hosts that support it; the output is bit-identical to
+/// mapping [`linear_to_srgb_fast`] element by element.
+pub fn linear_to_srgb_slice(values: &mut [f32]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::cpu::has_avx2() {
+        // SAFETY: `linear_to_srgb_slice_avx2` only requires AVX2, confirmed above.
+        #[allow(unsafe_code)]
+        unsafe {
+            avx2::linear_to_srgb_slice_avx2(values);
+        }
+        return;
+    }
+    for slot in values.iter_mut() {
+        *slot = linear_to_srgb_fast(*slot);
+    }
+}
+
+/// Fast, host-independent reproducible ITU-R BT.709-6 OETF.
+///
+/// Matches [`linear_to_rec709`] to `< 1e-6` while remaining bit-identical
+/// between scalar and AVX2 ([`linear_to_rec709_slice`]). Honors
+/// [`NEGATIVES_TAKE_THE_LINEAR_SEGMENT`] entry 1.
+#[must_use]
+pub fn linear_to_rec709_fast(v: f32) -> f32 {
+    if NEGATIVES_TAKE_THE_LINEAR_SEGMENT[1] && v < 0.018 {
+        return 4.5 * v;
+    }
+    let a = v.abs();
+    let encoded = if a < 0.018 {
+        4.5 * a
+    } else {
+        1.099 * crate::simd::reproducible_powf_pos(a, 0.45) - 0.099
+    };
+    if v < 0.0 { -encoded } else { encoded }
+}
+
+/// Applies [`linear_to_rec709_fast`] to every element of `values` in place.
+///
+/// Uses 8-lane AVX2 on hosts that support it; bit-identical to mapping
+/// [`linear_to_rec709_fast`] element by element.
+pub fn linear_to_rec709_slice(values: &mut [f32]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::cpu::has_avx2() {
+        // SAFETY: `linear_to_rec709_slice_avx2` only requires AVX2, confirmed above.
+        #[allow(unsafe_code)]
+        unsafe {
+            avx2::linear_to_rec709_slice_avx2(values);
+        }
+        return;
+    }
+    for slot in values.iter_mut() {
+        *slot = linear_to_rec709_fast(*slot);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact zero-powf 8-bit sRGB quantization
+// ---------------------------------------------------------------------------
+
+/// IEEE-754 bit pattern of `2^-9` (`exponent = 118`), the base of the 8-bit
+/// sRGB power-branch lookup table (covers `[2^-9, 1.0)` which includes all of
+/// `[0.0031308, 1.0)`).
+const SRGB_U8_BASE_BITS: u32 = 118 << 23;
+/// Number of 7-bit mantissa bins across exponents `118..=126` (`9 * 128`).
+const SRGB_U8_BINS: usize = 9 * 128;
+
+struct SrgbU8Table {
+    /// Exact linear threshold `srgb_to_linear((q + 0.5) / 255.0)` for
+    /// `q in 0..255`, plus `f32::INFINITY` at index 255.
+    thresholds: [f32; 256],
+    /// Lower-bound `u8` code point at the start of each mantissa bin. Because
+    /// the sRGB derivative is bounded by `0.66` code points per bin, every
+    /// input in bin `idx` quantizes to either `bin_low[idx]` or
+    /// `bin_low[idx] + 1`, settled by one comparison against `thresholds`.
+    bin_low: [u8; SRGB_U8_BINS],
+}
+
+static SRGB_U8_TABLE: OnceLock<SrgbU8Table> = OnceLock::new();
+
+fn srgb_u8_table() -> &'static SrgbU8Table {
+    SRGB_U8_TABLE.get_or_init(|| {
+        let mut thresholds = [f32::INFINITY; 256];
+        for (q, slot) in thresholds.iter_mut().take(255).enumerate() {
+            #[allow(clippy::cast_precision_loss, reason = "q is in 0..255, exact in f64")]
+            let mid = (q as f64 + 0.5) / 255.0;
+            let lin = if mid <= 12.92 * 0.003_130_8 {
+                mid / 12.92
+            } else {
+                ((mid + 0.055) / 1.055).powf(2.4)
+            };
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "intentional rounding of exact f64 threshold to f32"
+            )]
+            {
+                *slot = lin as f32;
+            }
+        }
+
+        let mut bin_low = [0u8; SRGB_U8_BINS];
+        for (idx, slot) in bin_low.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation, reason = "idx < 1152, fits in u32")]
+            let base = SRGB_U8_BASE_BITS + ((idx as u32) << 16);
+            let v_min = f32::from_bits(base);
+            let v_max = f32::from_bits(base + 0xffff);
+            let q_min = thresholds.partition_point(|&t| v_min >= t);
+            let q_max = thresholds.partition_point(|&t| v_max >= t);
+            debug_assert!(
+                q_max <= q_min + 1,
+                "sRGB u8 bin {idx} spans more than one step: {q_min}..={q_max}"
+            );
+            #[allow(clippy::cast_possible_truncation, reason = "q_min is in 0..=255")]
+            {
+                *slot = q_min as u8;
+            }
+        }
+
+        SrgbU8Table {
+            thresholds,
+            bin_low,
+        }
+    })
+}
+
+/// Converts one linear-sRGB `f32` value to an 8-bit sRGB `u8` sample using
+/// exact monotonic `srgb_to_linear` midpoint thresholds, with zero `powf`
+/// calls.
+///
+/// Values `<= 0.0` (and `NaN`) map to `0`; values `>= 1.0` map to `255`.
+#[must_use]
+#[inline]
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    linear_to_srgb_u8_with_table(v, srgb_u8_table())
+}
+
+#[inline(always)]
+fn linear_to_srgb_u8_with_table(v: f32, table: &SrgbU8Table) -> u8 {
+    if v <= 0.0 || v.is_nan() {
+        return 0;
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    if v <= 0.003_130_8 {
+        // `3294.0 * v` stays strictly below `12.92 * 255.0 * v = 3294.6 * v`
+        // across `(0, 0.0031308]`, so `q` is guaranteed to be either the exact
+        // code point or one below it, settled by the exact threshold table.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0 < v <= 0.0031308 so 3294.0 * v is in (0, 10.32)"
+        )]
+        let q = (3294.0 * v) as u8;
+        let thresh = table
+            .thresholds
+            .get(usize::from(q))
+            .copied()
+            .unwrap_or(f32::INFINITY);
+        return q + u8::from(v >= thresh);
+    }
+    let idx = ((v.to_bits().saturating_sub(SRGB_U8_BASE_BITS)) >> 16) as usize;
+    let q = table.bin_low.get(idx).copied().unwrap_or(255);
+    let thresh = table
+        .thresholds
+        .get(usize::from(q))
+        .copied()
+        .unwrap_or(f32::INFINITY);
+    q + u8::from(v >= thresh)
+}
+
+/// Converts a slice of linear-sRGB `f32` samples to 8-bit sRGB `u8` samples
+/// using [`linear_to_srgb_u8`] (zero `powf` calls, monotonic, exact midpoint
+/// thresholds).
+///
+/// Writes `linear.len().min(out.len())` samples.
+pub fn linear_to_srgb_u8_slice(linear: &[f32], out: &mut [u8]) {
+    let table = srgb_u8_table();
+    for (&v, dst) in linear.iter().zip(out.iter_mut()) {
+        *dst = linear_to_srgb_u8_with_table(v, table);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ITU-R BT.2100 HDR transfer functions (PQ and HLG)
+// ---------------------------------------------------------------------------
+
+/// Peak display luminance represented by `1.0` in normalized PQ linear light:
+/// 10,000 cd/m² (nits), per SMPTE ST 2084 / ITU-R BT.2100 Table 4.
+pub const PQ_MAX_NITS: f32 = 10_000.0;
+
+/// ITU-R BT.2100 Table 4 PQ constants (exact rational fractions in `f64`).
+const PQ_M1: f64 = 2610.0 / 16384.0;
+const PQ_M2: f64 = 2523.0 / 32.0;
+const PQ_C1: f64 = 3424.0 / 4096.0;
+const PQ_C2: f64 = 2413.0 / 128.0;
+const PQ_C3: f64 = 2392.0 / 128.0;
+
+/// ITU-R BT.2100 Table 4 PQ EOTF (SMPTE ST 2084).
+///
+/// Maps a non-linear PQ signal `v` in `[0.0, 1.0]` to display-referred linear
+/// luminance normalized so **`1.0` = 10,000 nits** ([`PQ_MAX_NITS`]). Inputs
+/// outside `[0.0, 1.0]` are clamped (`<= 0.0 -> 0.0`, `>= 1.0 -> 1.0`).
+#[must_use]
+pub fn pq_eotf(v: f32) -> f32 {
+    if v <= 0.0 || v.is_nan() {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    let p = f64::from(v).powf(1.0 / PQ_M2);
+    let num = (p - PQ_C1).max(0.0);
+    let den = PQ_C2 - PQ_C3 * p;
+    if den <= 0.0 {
+        return 1.0;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional f64-to-f32 narrowing of normalized [0, 1] luminance"
+    )]
+    {
+        (num / den).powf(1.0 / PQ_M1) as f32
+    }
+}
+
+/// ITU-R BT.2100 Table 4 PQ inverse EOTF (OETF / encoding curve).
+///
+/// Maps display-referred linear luminance `nits_norm` (normalized so **`1.0` =
+/// 10,000 nits**, [`PQ_MAX_NITS`]) to a non-linear PQ signal in `[0.0, 1.0]`.
+/// Non-positive or NaN inputs return `0.0`.
+#[must_use]
+pub fn pq_oetf(nits_norm: f32) -> f32 {
+    if nits_norm <= 0.0 || nits_norm.is_nan() {
+        return 0.0;
+    }
+    let y = f64::from(nits_norm).powf(PQ_M1);
+    let signal = ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional f64-to-f32 narrowing of PQ signal"
+    )]
+    {
+        signal as f32
+    }
+}
+
+/// Convenience wrapper around [`pq_eotf`] returning absolute luminance in nits
+/// (`[0.0, 10_000.0]`).
+#[must_use]
+pub fn pq_eotf_nits(v: f32) -> f32 {
+    pq_eotf(v) * PQ_MAX_NITS
+}
+
+/// Convenience wrapper around [`pq_oetf`] taking absolute luminance in nits.
+#[must_use]
+pub fn pq_oetf_nits(nits: f32) -> f32 {
+    pq_oetf(nits / PQ_MAX_NITS)
+}
+
+/// ITU-R BT.2100 Table 5 HLG constants.
+const HLG_A: f64 = 0.178_832_77;
+const HLG_B: f64 = 1.0 - 4.0 * HLG_A;
+const HLG_C: f64 = 0.559_910_73;
+
+/// ITU-R BT.2100 Table 5 HLG OETF.
+///
+/// Maps normalized scene-referred linear light `scene` in `[0.0, 1.0]` to the
+/// non-linear HLG signal in `[0.0, 1.0]`. Non-positive or NaN inputs return
+/// `0.0`.
+#[must_use]
+pub fn hlg_oetf(scene: f32) -> f32 {
+    if scene <= 0.0 || scene.is_nan() {
+        return 0.0;
+    }
+    let e = f64::from(scene);
+    let signal = if e <= 1.0 / 12.0 {
+        (3.0 * e).sqrt()
+    } else {
+        HLG_A * (12.0 * e - HLG_B).ln() + HLG_C
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional f64-to-f32 narrowing of HLG signal"
+    )]
+    {
+        signal as f32
+    }
+}
+
+/// ITU-R BT.2100 Table 5 HLG inverse OETF.
+///
+/// Maps a non-linear HLG signal `signal` in `[0.0, 1.0]` back to normalized
+/// scene-referred linear light in `[0.0, 1.0]`. Non-positive or NaN inputs
+/// return `0.0`.
+#[must_use]
+pub fn hlg_inverse_oetf(signal: f32) -> f32 {
+    if signal <= 0.0 || signal.is_nan() {
+        return 0.0;
+    }
+    let ep = f64::from(signal);
+    let scene = if ep <= 0.5 {
+        (ep * ep) / 3.0
+    } else {
+        (((ep - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional f64-to-f32 narrowing of HLG scene light"
+    )]
+    {
+        scene as f32
+    }
+}
+
+/// HLG OOTF system gamma as a function of peak display luminance `L_W` in nits,
+/// per ISO/IEC 18181-1 §E.2 NOTE 4: `gamma = 1.2 * 1.111^(log2(L_W / 1000))`.
+///
+/// Non-positive or non-finite `intensity_target` falls back to the 1000-nit
+/// reference (`gamma = 1.2`).
+#[must_use]
+pub fn hlg_system_gamma(intensity_target: f32) -> f32 {
+    let lw = if intensity_target.is_finite() && intensity_target > 0.0 {
+        f64::from(intensity_target)
+    } else {
+        1000.0
+    };
+    let gamma = 1.2 * 1.111f64.powf((lw / 1000.0).log2());
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional f64-to-f32 narrowing of HLG system gamma"
+    )]
+    {
+        gamma as f32
+    }
+}
+
+/// ITU-R BT.2100 Table 5 HLG Opto-Optical Transfer Function (OOTF) on linear
+/// BT.2020 scene-referred RGB.
+///
+/// Uses BT.2020 luminance `Y_S = 0.2627 R + 0.6780 G + 0.0593 B` and the
+/// ISO/IEC 18181-1 §E.2 NOTE 4 system gamma
+/// `gamma = 1.2 * 1.111^(log2(intensity_target / 1000))`, returning normalized
+/// display-referred linear RGB (`1.0 = intensity_target` nits).
+#[must_use]
+pub fn hlg_ootf_rgb(r: f32, g: f32, b: f32, intensity_target: f32) -> [f32; 3] {
+    let y = 0.2627 * f64::from(r) + 0.6780 * f64::from(g) + 0.0593 * f64::from(b);
+    if y <= 0.0 || y.is_nan() {
+        return [0.0, 0.0, 0.0];
+    }
+    let gamma = f64::from(hlg_system_gamma(intensity_target));
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "intentional f64-to-f32 narrowing of positive luminance scale"
+    )]
+    let scale = y.powf(gamma - 1.0) as f32;
+    [r * scale, g * scale, b * scale]
+}
+
+// ---------------------------------------------------------------------------
+// 3x3 chromaticity / gamut conversion matrices (CIE 1931 xy, D65 white point)
+// ---------------------------------------------------------------------------
+//
+// Derived from standard CIE xy primaries with D65 (0.3127, 0.3290):
+// * sRGB / Rec.709: R(0.640, 0.330), G(0.300, 0.600), B(0.150, 0.060)
+// * BT.2020:        R(0.708, 0.292), G(0.170, 0.797), B(0.131, 0.046)
+// * Display P3:     R(0.680, 0.320), G(0.265, 0.690), B(0.150, 0.060)
+// Every row sums to 1.0 so D65 white `[1, 1, 1]` is an exact fixed point.
+
+/// Linear sRGB/Rec.709 (D65) to linear ITU-R BT.2020 (D65), row-major.
+pub const SRGB_TO_BT2020: [[f32; 3]; 3] = [
+    [0.627_403_9, 0.329_283_03, 0.043_313_067],
+    [0.069_097_29, 0.919_540_4, 0.011_362_315],
+    [0.016_391_44, 0.088_013_31, 0.895_595_25],
+];
+
+/// Linear ITU-R BT.2020 (D65) to linear sRGB/Rec.709 (D65), row-major.
+pub const BT2020_TO_SRGB: [[f32; 3]; 3] = [
+    [1.660_491, -0.587_641_1, -0.072_849_86],
+    [-0.124_550_48, 1.132_899_9, -0.008_349_422],
+    [-0.018_150_764, -0.100_578_9, 1.118_729_7],
+];
+
+/// Linear sRGB/Rec.709 (D65) to linear Display P3 (D65), row-major.
+pub const SRGB_TO_P3: [[f32; 3]; 3] = [
+    [0.822_461_96, 0.177_538_04, 0.0],
+    [0.033_194_2, 0.966_805_8, 0.0],
+    [0.017_082_632, 0.072_397_44, 0.910_519_96],
+];
+
+/// Linear Display P3 (D65) to linear sRGB/Rec.709 (D65), row-major.
+pub const P3_TO_SRGB: [[f32; 3]; 3] = [
+    [1.224_940_2, -0.224_940_18, 0.0],
+    [-0.042_056_955, 1.042_056_9, 0.0],
+    [-0.019_637_555, -0.078_636_04, 1.098_273_6],
+];
+
+/// Applies a row-major 3x3 chromaticity conversion matrix to one linear RGB
+/// triple.
+#[must_use]
+#[inline]
+pub fn apply_3x3_matrix(matrix: &[[f32; 3]; 3], rgb: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb;
+    let [m0, m1, m2] = *matrix;
+    [
+        m0[0] * r + m0[1] * g + m0[2] * b,
+        m1[0] * r + m1[1] * g + m1[2] * b,
+        m2[0] * r + m2[1] * g + m2[2] * b,
+    ]
+}
+
+/// Applies a row-major 3x3 chromaticity conversion matrix to three planar
+/// linear RGB channels in place.
+///
+/// Processes `r.len().min(g.len()).min(b.len())` pixels.
+pub fn apply_3x3_matrix_planes(
+    matrix: &[[f32; 3]; 3],
+    r: &mut [f32],
+    g: &mut [f32],
+    b: &mut [f32],
+) {
+    debug_assert!(
+        r.len() == g.len() && g.len() == b.len(),
+        "planar 3x3 matrix conversion expects equally sized planes"
+    );
+    for ((rp, gp), bp) in r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut()) {
+        let [nr, ng, nb] = apply_3x3_matrix(matrix, [*rp, *gp, *bp]);
+        *rp = nr;
+        *gp = ng;
+        *bp = nb;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,6 +1726,208 @@ mod tests {
                 assert!(y >= prev_y, "Y decreased at {v}: {prev_y} -> {y}");
             }
             prev_y = y;
+        }
+    }
+
+    #[test]
+    fn fast_srgb_and_rec709_match_reference_and_slices_are_bit_identical() {
+        let mut samples = Vec::new();
+        for i in -500i32..=2500 {
+            #[allow(clippy::cast_precision_loss)]
+            let v = i as f32 / 1000.0;
+            samples.push(v);
+        }
+        samples.extend_from_slice(&[
+            -0.0,
+            0.0,
+            1e-6,
+            0.003_130_7,
+            0.003_130_8,
+            0.003_130_9,
+            0.017_999,
+            0.018,
+            0.018_001,
+            10.0,
+            -10.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ]);
+
+        let mut srgb_slice = samples.clone();
+        linear_to_srgb_slice(&mut srgb_slice);
+        let mut rec709_slice = samples.clone();
+        linear_to_rec709_slice(&mut rec709_slice);
+
+        let mut max_srgb_err = 0.0f32;
+        let mut max_709_err = 0.0f32;
+        for (i, &v) in samples.iter().enumerate() {
+            let fs = linear_to_srgb_fast(v);
+            let f7 = linear_to_rec709_fast(v);
+            let ss = srgb_slice.get(i).copied().unwrap_or(0.0);
+            let s7 = rec709_slice.get(i).copied().unwrap_or(0.0);
+            if v.is_nan() {
+                assert!(fs.is_nan() && ss.is_nan(), "srgb NaN at {i}");
+                assert!(f7.is_nan() && s7.is_nan(), "709 NaN at {i}");
+            } else {
+                assert_eq!(fs.to_bits(), ss.to_bits(), "srgb slice vs scalar at {v}");
+                assert_eq!(f7.to_bits(), s7.to_bits(), "709 slice vs scalar at {v}");
+                if v.is_finite() {
+                    let ref_s = linear_to_srgb(v);
+                    let ref_7 = linear_to_rec709(v);
+                    let es = (fs - ref_s).abs();
+                    let e7 = (f7 - ref_7).abs();
+                    max_srgb_err = max_srgb_err.max(es);
+                    max_709_err = max_709_err.max(e7);
+                }
+            }
+        }
+        assert!(max_srgb_err < 1e-5, "max srgb error {max_srgb_err}");
+        assert!(max_709_err < 1e-5, "max rec709 error {max_709_err}");
+    }
+
+    #[test]
+    fn linear_to_srgb_u8_matches_exact_thresholds_and_is_monotonic() {
+        assert_eq!(linear_to_srgb_u8(-1.0), 0);
+        assert_eq!(linear_to_srgb_u8(-0.0), 0);
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(f32::NAN), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        assert_eq!(linear_to_srgb_u8(2.5), 255);
+
+        let table = srgb_u8_table();
+        // Verify exact step transitions at every midpoint threshold.
+        for q in 0..255usize {
+            let t = table.thresholds.get(q).copied().unwrap_or(0.0);
+            let below = f32::from_bits(t.to_bits() - 1);
+            let above = f32::from_bits(t.to_bits() + 1);
+            #[allow(clippy::cast_possible_truncation)]
+            let q_u8 = q as u8;
+            assert_eq!(linear_to_srgb_u8(below), q_u8, "just below threshold {q}");
+            assert_eq!(linear_to_srgb_u8(t), q_u8 + 1, "at threshold {q}");
+            assert_eq!(
+                linear_to_srgb_u8(above),
+                q_u8 + 1,
+                "just above threshold {q}"
+            );
+        }
+
+        // Dense sweep: monotonicity + agreement with reference `linear_to_srgb`.
+        let n = 65_536usize;
+        let linear: Vec<f32> = (0..=n)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let v = i as f32 / n as f32;
+                v
+            })
+            .collect();
+        let mut out = vec![0u8; linear.len()];
+        linear_to_srgb_u8_slice(&linear, &mut out);
+        let mut prev = 0u8;
+        for (&v, &got) in linear.iter().zip(out.iter()) {
+            assert!(got >= prev, "non-monotonic at {v}: {prev} -> {got}");
+            prev = got;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ref_u8 = (linear_to_srgb(v).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            assert_eq!(got, ref_u8, "mismatch at linear {v}");
+        }
+    }
+
+    #[test]
+    fn pq_and_hlg_landmarks_and_round_trips() {
+        // PQ endpoints and ITU-R BT.2100 landmarks (100 nits ~ 0.5081, 1000 nits ~ 0.7518).
+        assert_eq!(pq_eotf(0.0), 0.0);
+        assert_eq!(pq_eotf(-0.1), 0.0);
+        assert_eq!(pq_eotf(1.0), 1.0);
+        assert_eq!(pq_eotf(1.5), 1.0);
+        assert_eq!(pq_oetf(0.0), 0.0);
+        assert_eq!(pq_oetf(-0.1), 0.0);
+        assert!((pq_oetf(1.0) - 1.0).abs() < 1e-6);
+        assert!((pq_oetf_nits(100.0) - 0.508_078_4).abs() < 1e-4);
+        assert!((pq_oetf_nits(1000.0) - 0.751_827).abs() < 1e-4);
+        assert!((pq_eotf_nits(pq_oetf_nits(100.0)) - 100.0).abs() < 1e-3);
+
+        for i in 0..=200u32 {
+            #[allow(clippy::cast_precision_loss)]
+            let v = i as f32 / 200.0;
+            let lin = pq_eotf(v);
+            let back = pq_oetf(lin);
+            assert!(
+                (back - v).abs() < 1e-5,
+                "PQ EOTF->OETF {v} -> {lin} -> {back}"
+            );
+        }
+
+        // HLG endpoints, continuity at 1/12 <-> 0.5, and round-trip.
+        assert_eq!(hlg_oetf(0.0), 0.0);
+        assert_eq!(hlg_oetf(-0.5), 0.0);
+        assert!((hlg_oetf(1.0 / 12.0) - 0.5).abs() < 1e-6);
+        assert!((hlg_oetf(1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(hlg_inverse_oetf(0.0), 0.0);
+        assert!((hlg_inverse_oetf(0.5) - 1.0 / 12.0).abs() < 1e-6);
+        assert!((hlg_inverse_oetf(1.0) - 1.0).abs() < 1e-6);
+
+        for i in 0..=200u32 {
+            #[allow(clippy::cast_precision_loss)]
+            let e = i as f32 / 200.0;
+            let sig = hlg_oetf(e);
+            let back = hlg_inverse_oetf(sig);
+            assert!(
+                (back - e).abs() < 1e-5,
+                "HLG OETF->inv {e} -> {sig} -> {back}"
+            );
+        }
+
+        // HLG OOTF: gamma == 1.2 at 1000 nits, white stays white, black stays black.
+        assert!((hlg_system_gamma(1000.0) - 1.2).abs() < 1e-6);
+        assert!(hlg_system_gamma(2000.0) > 1.2);
+        assert!(hlg_system_gamma(500.0) < 1.2);
+        assert_eq!(hlg_ootf_rgb(0.0, 0.0, 0.0, 1000.0), [0.0, 0.0, 0.0]);
+        let white = hlg_ootf_rgb(1.0, 1.0, 1.0, 1000.0);
+        for c in white {
+            assert!((c - 1.0).abs() < 1e-6, "HLG OOTF white {white:?}");
+        }
+        let mid = hlg_ootf_rgb(0.5, 0.5, 0.5, 1000.0);
+        let want_mid = 0.5f32.powf(1.2);
+        for c in mid {
+            assert!((c - want_mid).abs() < 1e-5, "HLG OOTF mid {mid:?}");
+        }
+    }
+
+    #[test]
+    fn gamut_matrices_invert_and_preserve_d65_white() {
+        for (fwd, inv, name) in [
+            (&SRGB_TO_BT2020, &BT2020_TO_SRGB, "sRGB<->BT.2020"),
+            (&SRGB_TO_P3, &P3_TO_SRGB, "sRGB<->P3"),
+        ] {
+            // Each row sums to 1 (D65 white preservation).
+            for (r, row) in fwd.iter().enumerate() {
+                let sum: f32 = row.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-5, "{name} fwd row {r} sum {sum}");
+            }
+            for (r, row) in inv.iter().enumerate() {
+                let sum: f32 = row.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-5, "{name} inv row {r} sum {sum}");
+            }
+            // Round-trip over RGB cube corners.
+            for rgb in [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.25, 0.5, 0.75],
+            ] {
+                let mid = apply_3x3_matrix(fwd, rgb);
+                let back = apply_3x3_matrix(inv, mid);
+                for c in 0..3 {
+                    let a = rgb.get(c).copied().unwrap_or(0.0);
+                    let b = back.get(c).copied().unwrap_or(0.0);
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "{name} round-trip {rgb:?} -> {back:?}"
+                    );
+                }
+            }
         }
     }
 }

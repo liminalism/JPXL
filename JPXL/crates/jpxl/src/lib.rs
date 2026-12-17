@@ -45,8 +45,8 @@ use std::fmt;
 pub use jpxl_core::limits::Limits;
 pub use jpxl_decode::decode::FloatPlane;
 pub use jpxl_decode::{
-    AnimationHeader, DecodeError, DecodedFrame, DecodedImage, DecodedSequence, FrameDecoder,
-    FrameDuration, Plane,
+    AnimationHeader, ColourEncoding, DecodeError, DecodedFrame, DecodedImage, DecodedSequence,
+    DisplayToneMapOptions, FrameDuration, Plane, ToneMapMethod, ToneMapParams, ToneMapping,
 };
 pub use jpxl_encode::ColourSpace;
 pub use jpxl_encode_policy::RateStatus;
@@ -189,14 +189,68 @@ pub fn recompress_jpeg(jpeg: &[u8]) -> Result<Vec<u8>> {
     Encoder::new().recompress_jpeg(jpeg)
 }
 
-/// A decoder configured with explicit resource limits.
+/// Streaming decoder yielding presented frames one at a time without retaining
+/// earlier outputs.
+pub struct FrameDecoder<'a> {
+    inner: jpxl_decode::FrameDecoder<'a>,
+    tone_mapping: Option<DisplayToneMapOptions>,
+}
+
+impl<'a> FrameDecoder<'a> {
+    /// Opens a naked codestream or Part 2 container for streaming frame decode.
+    pub fn new(data: &'a [u8], limits: &Limits) -> Result<Self> {
+        Ok(Self {
+            inner: jpxl_decode::FrameDecoder::new(data, limits)?,
+            tone_mapping: None,
+        })
+    }
+
+    /// Animation metadata, if the codestream carries an `AnimationHeader`.
+    #[must_use]
+    pub const fn animation(&self) -> Option<&AnimationHeader> {
+        self.inner.animation()
+    }
+
+    /// Parsed image headers.
+    #[must_use]
+    pub const fn headers(&self) -> &jpxl_decode::ImageHeaders {
+        self.inner.headers()
+    }
+
+    /// Whether the final frame (`is_last == true`) has been consumed.
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+
+    /// Decodes and returns the next presented frame, or `Ok(None)` once the
+    /// codestream has ended.
+    ///
+    /// When opened through [`Decoder::frames`] with display tone mapping
+    /// enabled, each yielded frame is tone-mapped onto sRGB via
+    /// [`DecodedImage::tone_map_to_srgb`].
+    pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>> {
+        let Some(mut frame) = self.inner.next_frame()? else {
+            return Ok(None);
+        };
+        if let Some(opts) = self.tone_mapping {
+            frame.image = frame.image.tone_map_to_srgb(opts)?;
+        }
+        Ok(Some(frame))
+    }
+}
+
+/// A decoder configured with explicit resource limits and optional HDR display
+/// tone mapping.
 #[derive(Debug, Clone, Default)]
 pub struct Decoder {
     limits: Limits,
+    tone_mapping: Option<DisplayToneMapOptions>,
 }
 
 impl Decoder {
-    /// Construct a decoder with [`Limits::default`].
+    /// Construct a decoder with [`Limits::default`] and as-stored conformance
+    /// output (no display tone mapping).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -209,31 +263,82 @@ impl Decoder {
         self
     }
 
+    /// Enable opt-in HDR-to-display tone mapping onto an sRGB display.
+    ///
+    /// By default (`None`), decoded images remain untouched (as-stored) for
+    /// ISO/IEC 18181-3 conformance. When enabled, [`DecodedImage::tone_map_to_srgb`]
+    /// is applied to every decoded frame.
+    #[must_use]
+    pub const fn with_tone_mapping(mut self, options: DisplayToneMapOptions) -> Self {
+        self.tone_mapping = Some(options);
+        self
+    }
+
+    /// Enable opt-in HDR-to-display tone mapping for a display with peak
+    /// luminance `nits` (using [`DisplayToneMapOptions::default`]'s curve and
+    /// hue-preservation settings, or updating `display_nits` if tone mapping
+    /// was already configured).
+    ///
+    /// Rejects non-finite or non-positive values with [`Error::InvalidOption`].
+    pub fn with_display_nits(mut self, nits: f32) -> Result<Self> {
+        if !nits.is_finite() || nits <= 0.0 {
+            return Err(Error::InvalidOption(
+                "display peak luminance (nits) must be finite and greater than zero",
+            ));
+        }
+        self.tone_mapping = Some(DisplayToneMapOptions {
+            display_nits: nits,
+            ..self.tone_mapping.unwrap_or_default()
+        });
+        Ok(self)
+    }
+
+    fn maybe_tone_map(&self, image: DecodedImage) -> Result<DecodedImage> {
+        match self.tone_mapping {
+            Some(opts) => Ok(image.tone_map_to_srgb(opts)?),
+            None => Ok(image),
+        }
+    }
+
     /// Decode one still image from a naked codestream or Part 2 container
     /// (rejects multi-frame animations with [`DecodeError::MultipleFrames`]).
     pub fn decode(&self, data: &[u8]) -> Result<DecodedImage> {
-        Ok(jpxl_decode::decode(data, &self.limits)?)
+        let image = jpxl_decode::decode(data, &self.limits)?;
+        self.maybe_tone_map(image)
     }
 
     /// Decode only the first presented frame of a still image, animation, or
     /// multi-page codestream.
     pub fn decode_first_frame(&self, data: &[u8]) -> Result<DecodedImage> {
-        Ok(jpxl_decode::decode_first_frame(data, &self.limits)?)
+        let image = jpxl_decode::decode_first_frame(data, &self.limits)?;
+        self.maybe_tone_map(image)
     }
 
     /// Decode the embedded preview frame (18181-1 A.1), if present.
     pub fn decode_preview(&self, data: &[u8]) -> Result<Option<DecodedImage>> {
-        Ok(jpxl_decode::decode_preview(data, &self.limits)?)
+        match jpxl_decode::decode_preview(data, &self.limits)? {
+            Some(image) => Ok(Some(self.maybe_tone_map(image)?)),
+            None => Ok(None),
+        }
     }
 
     /// Decode all presented frames into a bounded [`DecodedSequence`].
     pub fn decode_frames(&self, data: &[u8]) -> Result<DecodedSequence> {
-        Ok(jpxl_decode::decode_frames(data, &self.limits)?)
+        let mut seq = jpxl_decode::decode_frames(data, &self.limits)?;
+        if let Some(opts) = self.tone_mapping {
+            for frame in &mut seq.frames {
+                frame.image = frame.image.tone_map_to_srgb(opts)?;
+            }
+        }
+        Ok(seq)
     }
 
     /// Open a streaming [`FrameDecoder`] over `data`.
     pub fn frames<'a>(&self, data: &'a [u8]) -> Result<FrameDecoder<'a>> {
-        Ok(FrameDecoder::new(data, &self.limits)?)
+        Ok(FrameDecoder {
+            inner: jpxl_decode::FrameDecoder::new(data, &self.limits)?,
+            tone_mapping: self.tone_mapping,
+        })
     }
 
     /// Losslessly reconstruct the byte-exact original JPEG-1 bitstream from a
@@ -505,7 +610,7 @@ impl Default for Encoder {
             quality_fallback: QualityFallback::Refuse,
             colour_space: ColourSpace::Srgb,
             exif: None,
-            text_routing: false,
+            text_routing: true,
             modular_max_error: 0,
             premultiplied_alpha: false,
             progressive: false,
@@ -752,7 +857,7 @@ impl Encoder {
         self
     }
 
-    /// Enable the text/UI routed candidate competition (experimental).
+    /// Control the text/UI routed candidate competition (enabled by default).
     ///
     /// On a lossy encode whose source the content classifier labels
     /// `TextUiLineArt` (census-sparse screenshots, diagrams, line art), the
@@ -761,6 +866,9 @@ impl Encoder {
     /// the smallest stream that holds the requested SSIMULACRA2 floor. The
     /// competition can only shrink the output or leave it unchanged;
     /// classifier-negative sources are untouched.
+    ///
+    /// Defaults to `true`. Pass `false` to opt out and force VarDCT even on
+    /// classifier-positive text/UI/line-art frames.
     #[must_use]
     pub const fn with_text_routing(mut self, enabled: bool) -> Self {
         self.text_routing = enabled;
@@ -1681,7 +1789,7 @@ impl Encoder {
                 )
             }
         };
-        let frame = jpxl_encode_policy::preprocess_frame_for_request(&raw_frame, &request)?;
+        let frame = jpxl_encode_policy::preprocess_frame_owned(raw_frame, &request)?;
         let mut evaluator = evaluator.with_metric(target.metric);
         let atlas = jpxl_encode_policy::AnalysisAtlas::analyze(&frame);
         let outcome = jpxl_encode_policy::search_frame_perceptual(
@@ -1698,12 +1806,13 @@ impl Encoder {
             #[cfg(feature = "quality-effort")]
             Effort::Quality => "quality",
         };
-        // The routed text/UI candidate competition (opt-in): on a
-        // classifier-positive frame, price a small ladder of colour-reduced
-        // lossless Modular candidates against the search's result. The
-        // canonical metric arbitrates; a candidate can only replace the
-        // VarDCT stream when it holds the requested floor AND is smaller (or
-        // the search itself came in under target).
+        // The routed text/UI candidate competition (enabled by default; opt
+        // out via `with_text_routing(false)`): on a classifier-positive frame,
+        // price a small ladder of colour-reduced lossless Modular candidates
+        // against the search's result. The canonical metric arbitrates; a
+        // candidate can only replace the VarDCT stream when it holds the
+        // requested floor AND is smaller (or the search itself came in under
+        // target).
         let search_missed = matches!(
             outcome.status,
             jpxl_encode_policy::QualityStatus::SaturatedTop
@@ -2749,5 +2858,98 @@ mod tests {
         assert!(jxl.len() < orig_jpg.len(), "expected smaller JXL container");
         let recon = reconstruct_jpeg(&jxl).expect("reconstruct_jpeg");
         assert_eq!(recon, orig_jpg, "byte-exact JPEG roundtrip");
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "small test dimensions 32x32 are exact in f32"
+    )]
+    fn facade_display_tone_mapping_is_opt_in_and_converts_hdr_to_srgb() {
+        use jpxl_decode::headers::colour::CustomTransferFunction;
+        use jpxl_decode::headers::enums::TransferFunction;
+
+        // Invalid display peak luminance values are rejected cleanly.
+        for bad in [0.0, -50.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    Decoder::new().with_display_nits(bad),
+                    Err(Error::InvalidOption(_))
+                ),
+                "display_nits {bad} should be rejected"
+            );
+        }
+
+        // Encode a 32x32 linear-f32 VarDCT image (linear transfer function).
+        let (width, height) = (32u32, 32u32);
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.push((x as f32 / width as f32) * 0.9);
+                rgb.push((y as f32 / height as f32) * 0.7);
+                rgb.push(0.25);
+            }
+        }
+        let encoded = Encoder::new()
+            .with_colour_space(ColourSpace::LinearSrgb)
+            .with_target_bpp(2.0)
+            .expect("target")
+            .with_effort(Effort::Fast)
+            .with_threads(1)
+            .expect("threads")
+            .encode_rgb_f32_linear(width, height, &rgb)
+            .expect("linear f32 encode");
+
+        // Default decoder stays as-stored (linear transfer function, untouched).
+        let as_stored = Decoder::new().decode(&encoded).expect("as-stored decode");
+        assert_eq!(
+            as_stored.colour_encoding.tf,
+            CustomTransferFunction::Enumerated(TransferFunction::KLinear)
+        );
+        assert_eq!(as_stored.colour_bits_per_sample(), 32);
+
+        // Opt-in `with_display_nits` tone-maps into sRGB across all decode entry points.
+        let tm_decoder = Decoder::new()
+            .with_display_nits(250.0)
+            .expect("valid display_nits");
+        let mapped = tm_decoder.decode(&encoded).expect("tone-mapped decode");
+        assert_eq!(
+            mapped.colour_encoding.tf,
+            CustomTransferFunction::Enumerated(TransferFunction::KSrgb)
+        );
+        assert!((mapped.tone_mapping.intensity_target - 250.0).abs() < 1e-3);
+        assert_eq!(mapped.colour_bits_per_sample(), 16);
+        assert_ne!(mapped.planes, as_stored.planes);
+
+        // Consistency across `decode_first_frame`, `decode_frames`, and streaming `frames`.
+        let first = tm_decoder
+            .decode_first_frame(&encoded)
+            .expect("decode_first_frame");
+        assert_eq!(first, mapped);
+
+        let seq = tm_decoder.decode_frames(&encoded).expect("decode_frames");
+        assert_eq!(seq.frames.len(), 1);
+        assert_eq!(seq.frames.first().expect("frame").image, mapped);
+
+        let mut stream = tm_decoder.frames(&encoded).expect("frames");
+        let streamed = stream.next_frame().expect("next_frame").expect("one frame");
+        assert_eq!(streamed.image, mapped);
+        assert!(stream.next_frame().expect("eof").is_none());
+
+        // `with_tone_mapping` with an alternative operator (`Reinhard`) at 100 nits
+        // (below the default 255-nit intensity_target) also works cleanly.
+        let reinhard = Decoder::new()
+            .with_tone_mapping(DisplayToneMapOptions {
+                display_nits: 100.0,
+                method: ToneMapMethod::Reinhard,
+                preserve_hue: true,
+            })
+            .decode(&encoded)
+            .expect("reinhard decode");
+        assert_eq!(
+            reinhard.colour_encoding.tf,
+            CustomTransferFunction::Enumerated(TransferFunction::KSrgb)
+        );
+        assert!((reinhard.tone_mapping.intensity_target - 100.0).abs() < 1e-3);
     }
 }

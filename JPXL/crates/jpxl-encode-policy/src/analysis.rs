@@ -108,186 +108,56 @@ pub struct AnalysisAtlasV2 {
 }
 
 impl AnalysisAtlas {
-    /// Computes the atlas of `frame`.
+    /// Computes the atlas of `frame` on the calling thread.
     ///
     /// Atoms at the right and bottom edges cover fewer than 64 samples; their
     /// statistics are over the samples that exist, not over an edge-extended
     /// block, because an extension would invent texture the source does not
     /// have.
     #[must_use]
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "the accumulators are f64 for exactness over 64 samples; the \
-                  stored feature is f32 by design, and the narrowing is the \
-                  last step"
-    )]
     pub fn analyze(frame: &PreparedFrame) -> Self {
+        Self::analyze_with(frame, None)
+    }
+
+    /// Computes the atlas of `frame`, spreading independent bands of atom rows
+    /// across `executor` when one is supplied and parallel execution is
+    /// enabled. Bit-identical to [`Self::analyze`] for every thread count.
+    #[must_use]
+    pub fn analyze_with(
+        frame: &PreparedFrame,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Self {
+        const BAND_ROWS: u32 = 8;
         let grid = AtomGrid::for_frame(frame.width(), frame.height());
-        let stride = frame.width();
-        let planes = [&frame.xyb().x, &frame.xyb().y, &frame.xyb().b];
-        let mut atoms = Vec::with_capacity(usize::try_from(grid.area()).unwrap_or(0));
-
-        for atom_y in 0..grid.height {
-            for atom_x in 0..grid.width {
-                let x0 = atom_x * 8;
-                let y0 = atom_y * 8;
-                let x1 = (x0 + 8).min(frame.width());
-                let y1 = (y0 + 8).min(frame.height());
-                let count = f64::from(x1 - x0) * f64::from(y1 - y0);
-                let mut features = AtomFeatures::default();
-                for (c, plane) in planes.iter().enumerate() {
-                    let mut sum = 0.0f64;
-                    let mut sum_sq = 0.0f64;
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let v = f64::from(plane.at(x, y, stride).unwrap_or(0.0));
-                            sum += v;
-                            sum_sq += v * v;
-                        }
-                    }
-                    let mean = if count > 0.0 { sum / count } else { 0.0 };
-                    let variance = if count > 0.0 {
-                        (sum_sq / count - mean * mean).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    if let (Some(m), Some(v)) = (
-                        features.mean_xyb.get_mut(c),
-                        features.variance_xyb.get_mut(c),
-                    ) {
-                        *m = mean as f32;
-                        *v = variance as f32;
-                    }
-                }
-                if count > 0.0 {
-                    let w_atom = (x1 - x0) as usize;
-                    let h_atom = (y1 - y0) as usize;
-                    let mut y_patch = [0.0f64; 64];
-                    let mut by_sum = 0.0f64;
-                    let mut by_sq = 0.0f64;
-                    let mut y_min = f64::INFINITY;
-                    let mut y_max = f64::NEG_INFINITY;
-                    for dy in 0..h_atom {
-                        for dx in 0..w_atom {
-                            let x = x0 + dx as u32;
-                            let y = y0 + dy as u32;
-                            let yv = f64::from(frame.xyb().y.at(x, y, stride).unwrap_or(0.0));
-                            let bv = f64::from(frame.xyb().b.at(x, y, stride).unwrap_or(0.0));
-                            if let Some(slot) = y_patch.get_mut(dy * 8 + dx) {
-                                *slot = yv;
-                            }
-                            y_min = y_min.min(yv);
-                            y_max = y_max.max(yv);
-                            let diff = bv - yv;
-                            by_sum += diff;
-                            by_sq += diff * diff;
-                        }
-                    }
-                    let by_mean = by_sum / count;
-                    features.variance_b_minus_y =
-                        (by_sq / count - by_mean * by_mean).max(0.0) as f32;
-                    features.dynamic_range_y = if y_min.is_finite() && y_max.is_finite() {
-                        (y_max - y_min).max(0.0) as f32
-                    } else {
-                        0.0
-                    };
-
-                    // Stack-only Y gradient coherence, Laplacian MAD, and half-split asymmetry.
-                    let mut gx_sq = 0.0f64;
-                    let mut gy_sq = 0.0f64;
-                    let mut cross = 0.0f64;
-                    let mut gx_cnt = 0u32;
-                    let mut gy_cnt = 0u32;
-                    let mut cross_cnt = 0u32;
-                    for dy in 0..h_atom {
-                        for dx in 0..w_atom {
-                            let v0 = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
-                            if dx + 1 < w_atom {
-                                let gx = y_patch.get(dy * 8 + dx + 1).copied().unwrap_or(0.0) - v0;
-                                gx_sq += gx * gx;
-                                gx_cnt += 1;
-                                if dy + 1 < h_atom {
-                                    let gy =
-                                        y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0) - v0;
-                                    cross += gx * gy;
-                                    cross_cnt += 1;
-                                }
-                            }
-                            if dy + 1 < h_atom {
-                                let gy =
-                                    y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0) - v0;
-                                gy_sq += gy * gy;
-                                gy_cnt += 1;
-                            }
-                        }
-                    }
-                    let gx_m = divide(gx_sq, gx_cnt);
-                    let gy_m = divide(gy_sq, gy_cnt);
-                    let cr_m = divide(cross, cross_cnt);
-                    features.orientation_coherence_y = (((gx_m - gy_m).powi(2) + 4.0 * cr_m * cr_m)
-                        .sqrt()
-                        / (gx_m + gy_m + 1e-20))
-                        .clamp(0.0, 1.0)
-                        as f32;
-
-                    if w_atom > 2 && h_atom > 2 {
-                        let mut lap_abs = [0.0f64; 36];
-                        let mut lap_len = 0usize;
-                        for dy in 1..h_atom - 1 {
-                            for dx in 1..w_atom - 1 {
-                                let c = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
-                                let l = y_patch.get(dy * 8 + dx - 1).copied().unwrap_or(0.0)
-                                    + y_patch.get(dy * 8 + dx + 1).copied().unwrap_or(0.0)
-                                    + y_patch.get((dy - 1) * 8 + dx).copied().unwrap_or(0.0)
-                                    + y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0)
-                                    - 4.0 * c;
-                                if let Some(slot) = lap_abs.get_mut(lap_len) {
-                                    *slot = l.abs();
-                                    lap_len += 1;
-                                }
-                            }
-                        }
-                        if let Some(slice) = lap_abs.get_mut(..lap_len) {
-                            features.noise_mad_y = median(slice) as f32;
-                        }
-                    }
-
-                    let split_x = gx_m >= gy_m;
-                    let mid = if split_x { w_atom / 2 } else { h_atom / 2 };
-                    let (mut h0_sum, mut h0_sq, mut h0_cnt) = (0.0f64, 0.0f64, 0u32);
-                    let (mut h1_sum, mut h1_sq, mut h1_cnt) = (0.0f64, 0.0f64, 0u32);
-                    for dy in 0..h_atom {
-                        for dx in 0..w_atom {
-                            let v0 = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
-                            if (split_x && dx >= mid) || (!split_x && dy >= mid) {
-                                h1_sum += v0;
-                                h1_sq += v0 * v0;
-                                h1_cnt += 1;
-                            } else {
-                                h0_sum += v0;
-                                h0_sq += v0 * v0;
-                                h0_cnt += 1;
-                            }
-                        }
-                    }
-                    let var0 = if h0_cnt > 0 {
-                        let m = h0_sum / f64::from(h0_cnt);
-                        (h0_sq / f64::from(h0_cnt) - m * m).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let var1 = if h1_cnt > 0 {
-                        let m = h1_sum / f64::from(h1_cnt);
-                        (h1_sq / f64::from(h1_cnt) - m * m).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    features.flat_side_asymmetry_y =
-                        ((var0 - var1).abs() / (var0 + var1 + 1e-20)) as f32;
-                }
-                atoms.push(features);
-            }
+        let area = usize::try_from(grid.area()).unwrap_or(0);
+        if area == 0 {
+            return Self {
+                grid,
+                atoms: Box::new([]),
+            };
         }
+        let atoms = match executor {
+            Some(exec) if exec.resources().parallel_groups() && grid.height > BAND_ROWS => {
+                let num_bands = usize::try_from(grid.height.div_ceil(BAND_ROWS)).unwrap_or(1);
+                let bands = exec
+                    .map_ordered(num_bands, |band_idx| {
+                        let start = u32::try_from(band_idx)
+                            .unwrap_or(u32::MAX)
+                            .saturating_mul(BAND_ROWS);
+                        let end = start.saturating_add(BAND_ROWS).min(grid.height);
+                        Ok::<Vec<AtomFeatures>, core::convert::Infallible>(analyze_atom_row_band(
+                            frame, grid, start, end,
+                        ))
+                    })
+                    .unwrap_or_else(|never| match never {});
+                let mut combined = Vec::with_capacity(area);
+                for band in bands {
+                    combined.extend(band);
+                }
+                combined
+            }
+            _ => analyze_atom_row_band(frame, grid, 0, grid.height),
+        };
 
         Self {
             grid,
@@ -558,6 +428,201 @@ fn analyze_diagnostic_atom(
     out
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the accumulators are f64 for exactness over 64 samples; the \
+              stored feature is f32 by design, and the narrowing is the \
+              last step"
+)]
+fn analyze_atom_row_band(
+    frame: &PreparedFrame,
+    grid: AtomGrid,
+    row_start: u32,
+    row_end: u32,
+) -> Vec<AtomFeatures> {
+    let width = frame.width();
+    let height = frame.height();
+    let stride = usize::try_from(width).unwrap_or(0);
+    let x_samples = frame.xyb().x.samples();
+    let y_samples = frame.xyb().y.samples();
+    let b_samples = frame.xyb().b.samples();
+    let band_rows = row_end.saturating_sub(row_start);
+    let mut atoms = Vec::with_capacity(
+        usize::try_from(u64::from(band_rows).saturating_mul(u64::from(grid.width))).unwrap_or(0),
+    );
+
+    for atom_y in row_start..row_end {
+        let y0 = atom_y * 8;
+        let y1 = (y0 + 8).min(height);
+        let h_atom = usize::try_from(y1 - y0).unwrap_or(0);
+        for atom_x in 0..grid.width {
+            let x0 = atom_x * 8;
+            let x1 = (x0 + 8).min(width);
+            let w_atom = usize::try_from(x1 - x0).unwrap_or(0);
+            let count = f64::from(x1 - x0) * f64::from(y1 - y0);
+            let mut features = AtomFeatures::default();
+
+            if count > 0.0 {
+                let mut sum_x = 0.0f64;
+                let mut sum_sq_x = 0.0f64;
+                let mut sum_y = 0.0f64;
+                let mut sum_sq_y = 0.0f64;
+                let mut sum_b = 0.0f64;
+                let mut sum_sq_b = 0.0f64;
+                let mut by_sum = 0.0f64;
+                let mut by_sq = 0.0f64;
+                let mut y_min = f64::INFINITY;
+                let mut y_max = f64::NEG_INFINITY;
+                let mut y_patch = [0.0f64; 64];
+                let x0_usize = usize::try_from(x0).unwrap_or(0);
+
+                for dy in 0..h_atom {
+                    let row_start_idx = usize::try_from(y0)
+                        .unwrap_or(0)
+                        .saturating_add(dy)
+                        .saturating_mul(stride)
+                        .saturating_add(x0_usize);
+                    let row_end_idx = row_start_idx.saturating_add(w_atom);
+                    let x_row = x_samples.get(row_start_idx..row_end_idx).unwrap_or(&[]);
+                    let y_row = y_samples.get(row_start_idx..row_end_idx).unwrap_or(&[]);
+                    let b_row = b_samples.get(row_start_idx..row_end_idx).unwrap_or(&[]);
+                    let mut patch_row = y_patch.get_mut(dy * 8..dy * 8 + w_atom);
+                    for dx in 0..w_atom {
+                        let xv = f64::from(x_row.get(dx).copied().unwrap_or(0.0));
+                        let yv = f64::from(y_row.get(dx).copied().unwrap_or(0.0));
+                        let bv = f64::from(b_row.get(dx).copied().unwrap_or(0.0));
+                        sum_x += xv;
+                        sum_sq_x += xv * xv;
+                        sum_y += yv;
+                        sum_sq_y += yv * yv;
+                        sum_b += bv;
+                        sum_sq_b += bv * bv;
+                        if let Some(ref mut pr) = patch_row
+                            && let Some(slot) = pr.get_mut(dx)
+                        {
+                            *slot = yv;
+                        }
+                        y_min = y_min.min(yv);
+                        y_max = y_max.max(yv);
+                        let diff = bv - yv;
+                        by_sum += diff;
+                        by_sq += diff * diff;
+                    }
+                }
+
+                let mean_x = sum_x / count;
+                let mean_y = sum_y / count;
+                let mean_b = sum_b / count;
+                features.mean_xyb = [mean_x as f32, mean_y as f32, mean_b as f32];
+                features.variance_xyb = [
+                    (sum_sq_x / count - mean_x * mean_x).max(0.0) as f32,
+                    (sum_sq_y / count - mean_y * mean_y).max(0.0) as f32,
+                    (sum_sq_b / count - mean_b * mean_b).max(0.0) as f32,
+                ];
+                let by_mean = by_sum / count;
+                features.variance_b_minus_y = (by_sq / count - by_mean * by_mean).max(0.0) as f32;
+                features.dynamic_range_y = if y_min.is_finite() && y_max.is_finite() {
+                    (y_max - y_min).max(0.0) as f32
+                } else {
+                    0.0
+                };
+
+                // Stack-only Y gradient coherence, Laplacian MAD, and half-split asymmetry.
+                let mut gx_sq = 0.0f64;
+                let mut gy_sq = 0.0f64;
+                let mut cross = 0.0f64;
+                let mut gx_cnt = 0u32;
+                let mut gy_cnt = 0u32;
+                let mut cross_cnt = 0u32;
+                for dy in 0..h_atom {
+                    for dx in 0..w_atom {
+                        let v0 = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
+                        if dx + 1 < w_atom {
+                            let gx = y_patch.get(dy * 8 + dx + 1).copied().unwrap_or(0.0) - v0;
+                            gx_sq += gx * gx;
+                            gx_cnt += 1;
+                            if dy + 1 < h_atom {
+                                let gy =
+                                    y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0) - v0;
+                                cross += gx * gy;
+                                cross_cnt += 1;
+                            }
+                        }
+                        if dy + 1 < h_atom {
+                            let gy = y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0) - v0;
+                            gy_sq += gy * gy;
+                            gy_cnt += 1;
+                        }
+                    }
+                }
+                let gx_m = divide(gx_sq, gx_cnt);
+                let gy_m = divide(gy_sq, gy_cnt);
+                let cr_m = divide(cross, cross_cnt);
+                features.orientation_coherence_y =
+                    (((gx_m - gy_m).powi(2) + 4.0 * cr_m * cr_m).sqrt() / (gx_m + gy_m + 1e-20))
+                        .clamp(0.0, 1.0) as f32;
+
+                if w_atom > 2 && h_atom > 2 {
+                    let mut lap_abs = [0.0f64; 36];
+                    let mut lap_len = 0usize;
+                    for dy in 1..h_atom - 1 {
+                        for dx in 1..w_atom - 1 {
+                            let c = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
+                            let l = y_patch.get(dy * 8 + dx - 1).copied().unwrap_or(0.0)
+                                + y_patch.get(dy * 8 + dx + 1).copied().unwrap_or(0.0)
+                                + y_patch.get((dy - 1) * 8 + dx).copied().unwrap_or(0.0)
+                                + y_patch.get((dy + 1) * 8 + dx).copied().unwrap_or(0.0)
+                                - 4.0 * c;
+                            if let Some(slot) = lap_abs.get_mut(lap_len) {
+                                *slot = l.abs();
+                                lap_len += 1;
+                            }
+                        }
+                    }
+                    if let Some(slice) = lap_abs.get_mut(..lap_len) {
+                        features.noise_mad_y = median(slice) as f32;
+                    }
+                }
+
+                let split_x = gx_m >= gy_m;
+                let mid = if split_x { w_atom / 2 } else { h_atom / 2 };
+                let (mut h0_sum, mut h0_sq, mut h0_cnt) = (0.0f64, 0.0f64, 0u32);
+                let (mut h1_sum, mut h1_sq, mut h1_cnt) = (0.0f64, 0.0f64, 0u32);
+                for dy in 0..h_atom {
+                    for dx in 0..w_atom {
+                        let v0 = y_patch.get(dy * 8 + dx).copied().unwrap_or(0.0);
+                        if (split_x && dx >= mid) || (!split_x && dy >= mid) {
+                            h1_sum += v0;
+                            h1_sq += v0 * v0;
+                            h1_cnt += 1;
+                        } else {
+                            h0_sum += v0;
+                            h0_sq += v0 * v0;
+                            h0_cnt += 1;
+                        }
+                    }
+                }
+                let var0 = if h0_cnt > 0 {
+                    let m = h0_sum / f64::from(h0_cnt);
+                    (h0_sq / f64::from(h0_cnt) - m * m).max(0.0)
+                } else {
+                    0.0
+                };
+                let var1 = if h1_cnt > 0 {
+                    let m = h1_sum / f64::from(h1_cnt);
+                    (h1_sq / f64::from(h1_cnt) - m * m).max(0.0)
+                } else {
+                    0.0
+                };
+                features.flat_side_asymmetry_y =
+                    ((var0 - var1).abs() / (var0 + var1 + 1e-20)) as f32;
+            }
+            atoms.push(features);
+        }
+    }
+    atoms
+}
+
 fn divide(sum: f64, count: u32) -> f64 {
     if count == 0 {
         0.0
@@ -570,14 +635,15 @@ fn median(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values.get(middle.saturating_sub(1)).copied().unwrap_or(0.0)
-            + values.get(middle).copied().unwrap_or(0.0))
-            * 0.5
+    let is_even = values.len().is_multiple_of(2);
+    let (lower, mid_val, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+    let hi = *mid_val;
+    if is_even {
+        let lo = lower.iter().copied().max_by(f64::total_cmp).unwrap_or(hi);
+        (lo + hi) * 0.5
     } else {
-        values.get(middle).copied().unwrap_or(0.0)
+        hi
     }
 }
 
@@ -761,5 +827,56 @@ mod tests {
         assert!(noisy_atom.noise_mad_xyb[1] > clean_atom.noise_mad_xyb[1]);
         assert!(noisy_atom.laplacian_energy_xyb[1] > clean_atom.laplacian_energy_xyb[1]);
         assert!(noisy_atom.plane_residual_xyb[1] > clean_atom.plane_residual_xyb[1]);
+    }
+
+    #[test]
+    fn parallel_analysis_is_bit_identical_to_serial_on_multi_group_frame() {
+        let (w, h) = (260u32, 260u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0xFF) as u8;
+                let g = ((x.wrapping_add(y.wrapping_mul(3))) & 0xFF) as u8;
+                let b = ((x.wrapping_mul(5).wrapping_add(y.wrapping_mul(11))) & 0xFF) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let frame = PreparedFrame::from_srgb8(w, h, &rgb).expect("frame");
+        let serial = AnalysisAtlas::analyze(&frame);
+        let exec = jpxl_encode::EncodeResources::groups(4).executor();
+        let parallel = AnalysisAtlas::analyze_with(&frame, Some(&exec));
+        assert_eq!(serial, parallel);
+    }
+
+    #[test]
+    fn fast_median_matches_full_sort_bit_identically() {
+        let cases: &[&[f64]] = &[
+            &[],
+            &[42.0],
+            &[3.0, 1.0],
+            &[9.0, 1.0, 5.0],
+            &[7.0, 2.0, 2.0, 9.0, 4.0, 1.0],
+            &[
+                0.5, 0.1, 0.9, 0.3, 0.8, 0.2, 0.7, 0.4, 0.6, 0.0, 1.2, 1.1, 0.3, 0.3, 2.5, 0.05,
+                0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45,
+                1.55, 1.65, 1.75, 1.85, 1.95, 2.05,
+            ],
+        ];
+        for &case in cases {
+            let mut a = case.to_vec();
+            let mut b = case.to_vec();
+            let got = median(&mut a);
+            b.sort_by(f64::total_cmp);
+            let expected = if b.is_empty() {
+                0.0
+            } else if b.len().is_multiple_of(2) {
+                (b.get(b.len() / 2 - 1).copied().unwrap_or(0.0)
+                    + b.get(b.len() / 2).copied().unwrap_or(0.0))
+                    * 0.5
+            } else {
+                b.get(b.len() / 2).copied().unwrap_or(0.0)
+            };
+            assert_eq!(got.to_bits(), expected.to_bits(), "case {case:?}");
+        }
     }
 }

@@ -42,6 +42,7 @@ pub mod reconstruct;
 pub mod restoration;
 pub mod simd;
 pub mod splines;
+pub mod tone_map;
 pub mod upsampling;
 pub mod varblock;
 

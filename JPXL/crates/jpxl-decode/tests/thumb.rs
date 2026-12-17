@@ -98,6 +98,8 @@ fn decoded_planes_to_thumb_size_and_content() {
         num_colour_channels: 3,
         icc_profile: None,
         float_planes: None,
+        colour_encoding: jpxl_decode::ColourEncoding::default(),
+        tone_mapping: jpxl_decode::ToneMapping::default(),
     };
     let thumb = decoded_to_rgba_thumb(&image, None, 2).expect("thumb");
     assert_eq!((thumb.width, thumb.height), (2, 2));
@@ -120,6 +122,8 @@ fn decoded_planes_to_thumb_size_and_content() {
         num_colour_channels: 3,
         icc_profile: None,
         float_planes: None,
+        colour_encoding: jpxl_decode::ColourEncoding::default(),
+        tone_mapping: jpxl_decode::ToneMapping::default(),
     };
     let spec = ThumbAlpha {
         extra_index: 0,
@@ -145,6 +149,8 @@ fn thumb_rejects_bad_shapes() {
         num_colour_channels: 2,
         icc_profile: None,
         float_planes: None,
+        colour_encoding: jpxl_decode::ColourEncoding::default(),
+        tone_mapping: jpxl_decode::ToneMapping::default(),
     };
     assert!(decoded_to_rgba_thumb(&image, None, 2).is_err());
 }

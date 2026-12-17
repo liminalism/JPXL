@@ -98,8 +98,15 @@ impl Histogram {
         }
         let base_probs = normalize(counts, table_size)?;
         let base = Self::from_probabilities(base_probs, log_alphabet_size)?;
-        let used = counts.iter().filter(|&&c| c != 0).count();
-        if used < 3 {
+        let mut used = 0usize;
+        let mut total_count = 0u64;
+        for &c in counts {
+            if c != 0 {
+                used += 1;
+                total_count = total_count.saturating_add(c);
+            }
+        }
+        if used < 3 || total_count > 16_384 {
             return Ok(base);
         }
         Ok(Self::select_rd_shift(

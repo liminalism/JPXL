@@ -82,6 +82,9 @@ pub fn serialize(jpeg: &Jpeg) -> Result<Vec<u8>> {
                     &scan.eob_runs,
                 )?;
             }
+            Segment::Fill(count) => {
+                out.resize(out.len().saturating_add(*count), marker::MARKER_PREFIX);
+            }
             Segment::Other(o) => {
                 write_marker(&mut out, o.code);
                 if o.code != marker::TEM {

@@ -35,7 +35,7 @@
 //! is refused with [`RenderError::Unsupported`] rather than rendered wrongly.
 
 use jpxl_core::JpxlError;
-use jpxl_core::color::{OpsinInverse, linear_to_srgb, srgb_to_linear};
+use jpxl_core::color::{OpsinInverse, linear_to_srgb_fast, linear_to_srgb_slice, srgb_to_linear};
 use jpxl_core::dequant::{DequantMatrices, DequantMatrix};
 use jpxl_core::reconstruct::{
     LF_WEIGHT_SCALE, bias_adjust, cfl_apply, cfl_factors, hf_multiplier, lf_dequantize,
@@ -194,12 +194,13 @@ impl RenderedFrame {
     }
 
     /// The composed depth quantizer: the integer level that
-    /// [`Self::linear_sample`] forms from `linear_to_srgb(x)` — the sRGB
-    /// encode, the scale by `max`, the round, the finiteness guard and the
-    /// clamp, in that order. Kept callable on its own so threshold
-    /// construction and its verification bisect the actual function.
+    /// [`Self::linear_sample`] forms from `linear_to_srgb_fast(x)` — the
+    /// host-independent sRGB encode used by `jpxl-decode`, the scale by `max`,
+    /// the round, the finiteness guard and the clamp, in that order. Kept
+    /// callable on its own so threshold construction and its verification
+    /// bisect the actual function.
     fn composed_level(x: f32, max: f32) -> usize {
-        let scaled = (linear_to_srgb(x) * max).round();
+        let scaled = (linear_to_srgb_fast(x) * max).round();
         if scaled.is_finite() {
             // Clamped into [0, max] with max < 2^32 before the cast, so the
             // narrowing is exact.
@@ -1508,9 +1509,7 @@ impl PlanRenderer {
                 match output_mode {
                     RenderOutput::EncodedSrgb => {
                         for plane in slices.iter_mut() {
-                            for v in plane.iter_mut() {
-                                *v = linear_to_srgb(*v);
-                            }
+                            linear_to_srgb_slice(plane);
                         }
                     }
                     RenderOutput::LinearAtDepth(classifier) => {
@@ -1770,7 +1769,7 @@ mod tests {
             let classifier = DepthClassifier::new(bits);
             let (lut, thresholds) = (&classifier.lut, &classifier.thresholds);
             let check = |x: f32| {
-                let direct = RenderedFrame::linear_sample(linear_to_srgb(x), max, lut);
+                let direct = RenderedFrame::linear_sample(linear_to_srgb_fast(x), max, lut);
                 let searched = lut.get(level_of(x, thresholds)).copied().unwrap_or(0.0);
                 let guided = classifier.linear_at_depth(x);
                 assert_eq!(

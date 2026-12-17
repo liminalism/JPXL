@@ -45,7 +45,6 @@
 use jpxl_bitstream::BitReader;
 use jpxl_core::color::OpsinInverse;
 use jpxl_core::limits::{AllocGuard, Limits};
-use jpxl_core::varblock::SampleBlock;
 
 use crate::container;
 use crate::error::{DecodeError, Result};
@@ -162,9 +161,308 @@ pub struct DecodedImage {
     /// float space (`kVarDCT`). `None` for modular frames. See the type
     /// documentation.
     pub float_planes: Option<Vec<FloatPlane>>,
+    /// Signalled colour encoding from `ImageMetadata` (18181-1 Annex E.2).
+    pub colour_encoding: crate::headers::colour::ColourEncoding,
+    /// Signalled HDR tone-mapping metadata from `ImageMetadata` (18181-1 Annex E.3).
+    pub tone_mapping: crate::headers::colour::ToneMapping,
 }
 
 impl DecodedImage {
+    /// Signalled colour encoding from `ImageMetadata` (18181-1 Annex E.2).
+    #[must_use]
+    pub const fn colour_encoding(&self) -> &crate::headers::colour::ColourEncoding {
+        &self.colour_encoding
+    }
+
+    /// Signalled HDR tone-mapping metadata from `ImageMetadata` (18181-1 Annex E.3).
+    #[must_use]
+    pub const fn tone_mapping(&self) -> &crate::headers::colour::ToneMapping {
+        &self.tone_mapping
+    }
+
+    /// Opt-in HDR-to-display tone mapping onto an sRGB display.
+    ///
+    /// Converts the decoded colour channels from `self.colour_encoding` (`KPq`,
+    /// `KHlg`, `KLinear`, `KSrgb`, `K709`, or `Gamma`) into display-referred
+    /// linear light (`1.0 = tone_mapping.intensity_target` nits), converts wide
+    /// primaries (`K2100` / `KP3`) to linear sRGB, runs
+    /// [`jpxl_core::tone_map::tone_map_linear_rgb_planes`], encodes to sRGB via
+    /// [`jpxl_core::color::linear_to_srgb_slice`], and re-quantizes the integer
+    /// colour planes at `self.colour_bits_per_sample().clamp(8, 16)`.
+    ///
+    /// Any extra channels (such as alpha) are preserved untouched. Default
+    /// [`decode`] / [`decode_frames`] outputs remain untouched (as-stored) for
+    /// Part 3 conformance.
+    ///
+    /// # Errors
+    ///
+    /// * [`DecodeError::Unsupported`] if the image uses an embedded ICC profile
+    ///   (`want_icc`), a non-D65 white point, custom primaries, or an
+    ///   unsupported transfer function (`KDci` / `KUnknown`).
+    /// * [`DecodeError::FieldOutOfRange`] if the colour plane count or lengths
+    ///   are inconsistent with `num_colour_channels`.
+    pub fn tone_map_to_srgb(
+        &self,
+        options: jpxl_core::tone_map::DisplayToneMapOptions,
+    ) -> Result<Self> {
+        use crate::headers::colour::{ColourEncoding, CustomTransferFunction, ToneMapping};
+        use crate::headers::enums::{ColourSpace, Primaries, TransferFunction, WhitePoint};
+        use jpxl_core::color::{
+            BT2020_TO_SRGB, P3_TO_SRGB, PQ_MAX_NITS, apply_3x3_matrix_planes, hlg_inverse_oetf,
+            hlg_ootf_rgb, linear_to_srgb_slice, pq_eotf, srgb_to_linear,
+        };
+        use jpxl_core::tone_map::{
+            DisplayToneMapOptions, ToneMapParams, tone_map_linear_rgb_planes,
+        };
+
+        let ce = &self.colour_encoding;
+        if ce.want_icc {
+            return Err(unsupported(
+                "tone mapping an ICC-profiled colour encoding",
+                "18181-1 E.4",
+            ));
+        }
+        if ce.white_point != WhitePoint::KD65 {
+            return Err(unsupported(
+                "tone mapping a non-D65 white point",
+                "18181-1 E.2",
+            ));
+        }
+        let num_colour = self.num_colour_channels;
+        if num_colour != 1 && num_colour != 3 {
+            return Err(DecodeError::out_of_range(
+                "num_colour_channels",
+                "E.2",
+                num_colour as u64,
+            ));
+        }
+        let is_grey = num_colour == 1;
+
+        let extract_colour_plane = |idx: usize| -> Result<Vec<f32>> {
+            if let Some(fp) = self.float_planes.as_ref().and_then(|v| v.get(idx)) {
+                return Ok(fp.samples.clone());
+            }
+            let plane = self.planes.get(idx).ok_or_else(|| {
+                DecodeError::out_of_range("colour plane index", "E.2", idx as u64)
+            })?;
+            let max = plane.max_value() as f32;
+            if max <= 0.0 {
+                return Ok(vec![0.0; plane.samples.len()]);
+            }
+            let inv_max = 1.0 / max;
+            Ok(plane.samples.iter().map(|&v| v as f32 * inv_max).collect())
+        };
+
+        let mut rgb: [Vec<f32>; 3] = if is_grey {
+            let y = extract_colour_plane(0)?;
+            [y.clone(), y.clone(), y]
+        } else {
+            [
+                extract_colour_plane(0)?,
+                extract_colour_plane(1)?,
+                extract_colour_plane(2)?,
+            ]
+        };
+
+        let intensity_target = sanitized_intensity_target(self.tone_mapping.intensity_target);
+
+        // 1. Decode signalled transfer function to display-referred linear light
+        //    in the source primaries (`1.0 = intensity_target` nits).
+        match ce.tf {
+            CustomTransferFunction::Enumerated(TransferFunction::KLinear) => {}
+            CustomTransferFunction::Enumerated(TransferFunction::KSrgb) => {
+                for plane in &mut rgb {
+                    for v in plane.iter_mut() {
+                        *v = srgb_to_linear(*v);
+                    }
+                }
+            }
+            CustomTransferFunction::Enumerated(TransferFunction::K709) => {
+                for plane in &mut rgb {
+                    for v in plane.iter_mut() {
+                        *v = rec709_to_linear(*v);
+                    }
+                }
+            }
+            CustomTransferFunction::Enumerated(TransferFunction::KPq) => {
+                let scale = PQ_MAX_NITS / intensity_target;
+                for plane in &mut rgb {
+                    for v in plane.iter_mut() {
+                        *v = pq_eotf(*v) * scale;
+                    }
+                }
+            }
+            CustomTransferFunction::Enumerated(TransferFunction::KHlg) => {
+                let [r, g, b] = &mut rgb;
+                for ((rp, gp), bp) in r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut()) {
+                    let rs = hlg_inverse_oetf(*rp);
+                    let gs = hlg_inverse_oetf(*gp);
+                    let bs = hlg_inverse_oetf(*bp);
+                    let [rd, gd, bd] = hlg_ootf_rgb(rs, gs, bs, intensity_target);
+                    *rp = rd;
+                    *gp = gd;
+                    *bp = bd;
+                }
+            }
+            CustomTransferFunction::Gamma(gamma) => {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "intentional one-time narrowing of bounded gamma exponent"
+                )]
+                let exponent = (f64::from(gamma) / 1e7) as f32;
+                let inv_exp = if exponent > 0.0 { 1.0 / exponent } else { 0.0 };
+                for plane in &mut rgb {
+                    for v in plane.iter_mut() {
+                        if inv_exp == 0.0 {
+                            *v = 0.0;
+                        } else {
+                            let d = v.abs().powf(inv_exp);
+                            *v = if *v < 0.0 { -d } else { d };
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(unsupported(
+                    "tone mapping a transfer function other than sRGB, BT.709, linear, PQ, HLG or gamma",
+                    "18181-1 E.6",
+                ));
+            }
+        }
+
+        // 2. Convert wide primaries to display-referred linear sRGB before tone
+        //    mapping so luminance weights and soft gamut compression operate in
+        //    the target sRGB gamut.
+        if !is_grey {
+            let [r, g, b] = &mut rgb;
+            match ce.primaries {
+                Primaries::KSrgb => {}
+                Primaries::K2100 => apply_3x3_matrix_planes(&BT2020_TO_SRGB, r, g, b),
+                Primaries::KP3 => apply_3x3_matrix_planes(&P3_TO_SRGB, r, g, b),
+                _ => {
+                    return Err(unsupported(
+                        "tone mapping primaries other than sRGB, BT.2100, or P3",
+                        "18181-1 E.5",
+                    ));
+                }
+            }
+        }
+
+        // 3. Tone-map linear sRGB onto the target display luminance.
+        let src_params = ToneMapParams {
+            intensity_target,
+            min_nits: self.tone_mapping.min_nits,
+            relative_to_max_display: self.tone_mapping.relative_to_max_display,
+            linear_below: self.tone_mapping.linear_below,
+        };
+        {
+            let [r, g, b] = &mut rgb;
+            let len = r.len().min(g.len()).min(b.len());
+            let workers = crate::parallel::worker_count(
+                len.saturating_mul(3),
+                crate::parallel::MIN_MAP_SAMPLES_PER_WORKER,
+            );
+            let sample_bands = crate::parallel::bands(len, workers);
+            let band_len = sample_bands.first().map_or(0, |band| band.len());
+            if sample_bands.len() <= 1 || band_len == 0 {
+                tone_map_linear_rgb_planes(r, g, b, src_params, options);
+            } else {
+                std::thread::scope(|scope| {
+                    for ((rb, gb), bb) in r
+                        .chunks_mut(band_len)
+                        .zip(g.chunks_mut(band_len))
+                        .zip(b.chunks_mut(band_len))
+                    {
+                        scope.spawn(move || {
+                            tone_map_linear_rgb_planes(rb, gb, bb, src_params, options);
+                        });
+                    }
+                });
+            }
+        }
+
+        // 4. Encode display-referred linear sRGB to sRGB OETF and re-quantize.
+        let out_bits = self.colour_bits_per_sample().clamp(8, 16);
+        let out_max = ((1u32 << out_bits) - 1) as f32;
+        let extra_count = self.planes.len().saturating_sub(num_colour);
+        let mut out_planes = Vec::with_capacity(num_colour + extra_count);
+        let mut out_floats = Vec::with_capacity(num_colour + extra_count);
+
+        for mut samples in rgb.into_iter().take(num_colour) {
+            linear_to_srgb_slice(&mut samples);
+            let quantized = quantize_plane_banded(&samples, out_max);
+            out_planes.push(Plane {
+                width: self.width,
+                height: self.height,
+                bits_per_sample: out_bits,
+                samples: quantized,
+            });
+            out_floats.push(FloatPlane {
+                width: self.width,
+                height: self.height,
+                samples,
+            });
+        }
+
+        // 5. Preserve extra / alpha channels untouched.
+        for (offset, plane) in self.planes.iter().skip(num_colour).enumerate() {
+            out_planes.push(plane.clone());
+            if let Some(fp) = self
+                .float_planes
+                .as_ref()
+                .and_then(|v| v.get(num_colour + offset))
+            {
+                out_floats.push(fp.clone());
+            } else {
+                let max = plane.max_value() as f32;
+                let inv_max = if max > 0.0 { 1.0 / max } else { 0.0 };
+                out_floats.push(FloatPlane {
+                    width: plane.width,
+                    height: plane.height,
+                    samples: plane.samples.iter().map(|&v| v as f32 * inv_max).collect(),
+                });
+            }
+        }
+
+        let display_nits = if options.display_nits.is_finite() && options.display_nits > 0.0 {
+            options.display_nits
+        } else {
+            DisplayToneMapOptions::default().display_nits
+        };
+
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            planes: out_planes,
+            num_colour_channels: num_colour,
+            icc_profile: None,
+            float_planes: Some(out_floats),
+            colour_encoding: ColourEncoding {
+                all_default: !is_grey,
+                want_icc: false,
+                colour_space: if is_grey {
+                    ColourSpace::KGrey
+                } else {
+                    ColourSpace::KRgb
+                },
+                white_point: WhitePoint::KD65,
+                white: None,
+                primaries: Primaries::KSrgb,
+                red: None,
+                green: None,
+                blue: None,
+                tf: CustomTransferFunction::Enumerated(TransferFunction::KSrgb),
+                rendering_intent: ce.rendering_intent,
+            },
+            tone_mapping: ToneMapping {
+                intensity_target: display_nits,
+                min_nits: 0.0,
+                relative_to_max_display: false,
+                linear_below: 0.0,
+            },
+        })
+    }
+
     /// Interleaves the colour channels into one `u16` buffer, clamping each
     /// sample to its plane's range.
     ///
@@ -1178,9 +1476,7 @@ pub(crate) fn decode_vardct_for_jpeg(
     guard: &mut AllocGuard,
 ) -> Result<DecodedJpegVardct> {
     use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
-    use crate::vardct::hf_coeff::{
-        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group_subsampled, read_hf_passes,
-    };
+    use crate::vardct::hf_coeff::{HfCoefficients, HfGroupParams, read_hf_passes};
 
     let mut reader = BitReader::new(codestream);
     let headers = decode_image_headers_metered(&mut reader, limits, guard)?;
@@ -1223,8 +1519,8 @@ pub(crate) fn decode_vardct_for_jpeg(
         .ok_or_else(|| unsupported("an oversized TOC", "18181-1 F.3.3"))?;
 
     let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
-    let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
-    let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
+    let (max_h, max_v) = crate::vardct::lf::jpeg_upsampling_max_shifts(header.jpeg_upsampling);
+    let subsampled = hshift != [0; 3] || vshift != [0; 3];
 
     let modular_options = ModularOptions {
         stream_index: 0,
@@ -1290,65 +1586,41 @@ pub(crate) fn decode_vardct_for_jpeg(
 
     let lf_dim = geometry.group_dim() * 8;
     let lf_groups_x = geometry.width().div_ceil(lf_dim);
-    let mut groups: Vec<GroupState> = Vec::new();
+    let mut group_varblocks = bucket_varblocks_by_group(&geometry, &lf_groups, hshift, vshift)?;
+    let mut groups: Vec<GroupState> = Vec::with_capacity(
+        usize::try_from(num_groups)
+            .map_err(|_| unsupported("an oversized group grid", "18181-1 G.4"))?,
+    );
+    for group in 0..num_groups {
+        let rect = geometry
+            .group_rect(group)
+            .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+        let lf_index =
+            u64::from(rect.y0 / lf_dim) * u64::from(lf_groups_x) + u64::from(rect.x0 / lf_dim);
+        let slot = usize::try_from(group).unwrap_or(usize::MAX);
+        let varblocks = group_varblocks
+            .get_mut(slot)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let coefficients = HfCoefficients::new(&varblocks, guard)?;
+        groups.push(GroupState {
+            group,
+            lf_index,
+            varblocks,
+            coefficients,
+        });
+    }
+    let mut hf_scratch = crate::vardct::hf_coeff::HfDecodeScratch::default();
     for pass in 0..header.passes.num_passes {
         let (orders, histograms) = passes.split_pass(pass as usize)?;
         for group in 0..num_groups {
             let rect = geometry
                 .group_rect(group)
                 .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
-            let lf_index =
-                u64::from(rect.y0 / lf_dim) * u64::from(lf_groups_x) + u64::from(rect.x0 / lf_dim);
-            let lf_rect = geometry
-                .lf_group_rect(lf_index)
-                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
-            let state = lf_groups
-                .get(usize::try_from(lf_index).unwrap_or(usize::MAX))
-                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
-
-            let origin_bx = (rect.x0 - lf_rect.x0) / 8;
-            let origin_by = (rect.y0 - lf_rect.y0) / 8;
             let blocks_w = rect.width.div_ceil(8 << max_h) << max_h;
             let blocks_h = rect.height.div_ceil(8 << max_v) << max_v;
 
-            let varblocks: Vec<HfVarblock> = state
-                .placements
-                .iter()
-                .filter(|p| {
-                    let (x, y) = (p.position.bx(), p.position.by());
-                    x >= origin_bx
-                        && y >= origin_by
-                        && x < origin_bx + blocks_w
-                        && y < origin_by + blocks_h
-                })
-                .map(|p| {
-                    let (x, y) = (p.position.bx(), p.position.by());
-                    HfVarblock {
-                        bx: x - origin_bx,
-                        by: y - origin_by,
-                        transform: p.transform,
-                        hf_mul: p.hf_mul,
-                        qdc: state.quant.as_ref().map_or([0; 3], |q| {
-                            [
-                                q.x.get(x >> hshift[0], y >> vshift[0]),
-                                q.y.get(x >> hshift[1], y >> vshift[1]),
-                                q.b.get(x >> hshift[2], y >> vshift[2]),
-                            ]
-                        }),
-                    }
-                })
-                .collect();
-
             let slot = usize::try_from(group).unwrap_or(usize::MAX);
-            if pass == 0 {
-                let coefficients = HfCoefficients::new(&varblocks, guard)?;
-                groups.push(GroupState {
-                    group,
-                    lf_index,
-                    varblocks,
-                    coefficients,
-                });
-            }
             let gstate = groups
                 .get_mut(slot)
                 .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
@@ -1373,7 +1645,7 @@ pub(crate) fn decode_vardct_for_jpeg(
                 )?);
                 &mut owned
             };
-            decode_hf_group_subsampled(
+            crate::vardct::hf_coeff::decode_hf_group_subsampled_with_scratch(
                 reader,
                 &group_params,
                 hshift,
@@ -1383,6 +1655,7 @@ pub(crate) fn decode_vardct_for_jpeg(
                 histograms,
                 &vardct.hf_block_ctx,
                 &mut gstate.coefficients,
+                &mut hf_scratch,
                 guard,
             )?;
         }
@@ -1499,7 +1772,7 @@ pub(crate) fn decode_vardct_for_jpeg(
     let cfl_tiles_w = usize::try_from(geometry.width().div_ceil(64)).unwrap_or(1);
     let cfl_tiles_h = usize::try_from(geometry.height().div_ceil(64)).unwrap_or(1);
     let mut hf_cfl_tiles = vec![(0.0f32, 0.0f32); cfl_tiles_w * cfl_tiles_h];
-    if max_h == 0 && max_v == 0 {
+    if !subsampled {
         for (lf_idx, lf_state) in lf_groups.iter().enumerate() {
             let lf_rect = geometry
                 .lf_group_rect(lf_idx as u64)
@@ -1776,6 +2049,8 @@ fn apply_orientation(
         num_colour_channels: image.num_colour_channels,
         icc_profile: image.icc_profile,
         float_planes,
+        colour_encoding: image.colour_encoding,
+        tone_mapping: image.tone_mapping,
     })
 }
 
@@ -1925,6 +2200,8 @@ fn image_from_canvas(canvas: Canvas, metadata: &ImageMetadata) -> DecodedImage {
         num_colour_channels: num_colour,
         icc_profile: None,
         float_planes: Some(float_planes),
+        colour_encoding: metadata.colour_encoding,
+        tone_mapping: metadata.tone_mapping,
     }
 }
 
@@ -2515,19 +2792,14 @@ fn check_supported_modular(
     Ok(())
 }
 
-/// Rejects every frame construct outside the `kVarDCT` scope of slice 8.
+/// Rejects every frame construct outside the `kVarDCT` scope.
 fn check_supported_vardct(header: &FrameHeader, metadata: &ImageMetadata) -> Result<()> {
     check_supported_common(header)?;
-    if !metadata.xyb_encoded && !header.do_ycbcr {
-        // A kVarDCT frame that is neither XYB-encoded nor do_YCbCr would need
-        // L.2 skipped and the samples interpreted directly in the signalled
-        // colour encoding (L.1's third case). Nothing available emits one;
-        // refusing is better than guessing.
-        return Err(unsupported(
-            "a kVarDCT frame that is neither xyb_encoded nor do_YCbCr",
-            "18181-1 L.1",
-        ));
-    }
+    // L.1 allows three VarDCT colour encodings:
+    //   1. `xyb_encoded == true` (inverse XYB per L.2),
+    //   2. `!xyb_encoded && do_ycbcr` (YCbCr -> RGB per L.3),
+    //   3. `!xyb_encoded && !do_ycbcr` (direct 3-component RGB in `metadata.colour_encoding`,
+    //      such as Adobe RGB JPEGs recompressed into VarDCT).
     check_supported_extra_channels(header, metadata)?;
     Ok(())
 }
@@ -3764,6 +4036,8 @@ fn assemble(
         // any one frame (Table A.1).
         icc_profile: None,
         float_planes: None,
+        colour_encoding: metadata.colour_encoding,
+        tone_mapping: metadata.tone_mapping,
     })
 }
 
@@ -3856,6 +4130,7 @@ fn decode_hf_groups_threaded<'a>(
         for _ in 0..workers {
             scope.spawn(|| {
                 let mut decoder = histograms.clone();
+                let mut hf_scratch = crate::vardct::hf_coeff::HfDecodeScratch::default();
                 let mut budget = *guard;
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -3872,7 +4147,7 @@ fn decode_hf_groups_threaded<'a>(
                         let state = &mut **state;
                         let mut reader =
                             BitReader::new(section_slice(codestream, base, toc, job.section)?);
-                        crate::vardct::hf_coeff::decode_hf_group_subsampled(
+                        crate::vardct::hf_coeff::decode_hf_group_subsampled_with_scratch(
                             &mut reader,
                             &job.params,
                             hshift,
@@ -3882,6 +4157,7 @@ fn decode_hf_groups_threaded<'a>(
                             &mut decoder,
                             model,
                             &mut state.coefficients,
+                            &mut hf_scratch,
                             &mut budget,
                         )?;
                         Ok(reader)
@@ -3918,117 +4194,200 @@ struct GroupState {
     coefficients: crate::vardct::hf_coeff::HfCoefficients,
 }
 
-/// One varblock rendered and ready to scatter into the frame planes.
-///
-/// [`render_group_varblocks`] produces these without touching the shared
-/// planes, so groups render on worker threads; the caller scatters them
-/// serially, in group order. The scatter is what keeps threading sound here:
-/// a varblock is assigned to its group by top-left but its footprint can
-/// straddle group rows, so groups cannot own disjoint output bands.
-struct RenderedVarblock {
-    /// Top-left sample of the varblock per channel in that channel's grid.
-    origin: [(u32, u32); crate::vardct::render::NUM_CHANNELS],
-    /// Dequantized, IDCT'd samples per channel (`None` when a subsampled
-    /// channel skips an unaligned varblock per 18181-1 I.4).
-    blocks: [Option<SampleBlock>; crate::vardct::render::NUM_CHANNELS],
-    /// `(block_x, block_y, sigma, varblock_sigma)` per covered 8x8 block, in
-    /// frame block coordinates.
+/// Buckets every LF group's varblock placements into child groups in one O(V)
+/// pass, preserving raster order within each group.
+fn bucket_varblocks_by_group(
+    geometry: &FrameGeometry,
+    lf_groups: &[LfGroupState],
+    hshift: [u32; 3],
+    vshift: [u32; 3],
+) -> Result<Vec<Vec<crate::vardct::hf_coeff::HfVarblock>>> {
+    use crate::vardct::hf_coeff::HfVarblock;
+
+    let num_groups = usize::try_from(geometry.num_groups())
+        .map_err(|_| unsupported("an oversized group grid", "18181-1 G.4"))?;
+    let group_dim = geometry.group_dim();
+    let groups_x = geometry.width().div_ceil(group_dim);
+    let mut buckets: Vec<Vec<HfVarblock>> = vec![Vec::new(); num_groups];
+
+    for (lf_index, state) in lf_groups.iter().enumerate() {
+        let lf_rect = geometry
+            .lf_group_rect(lf_index as u64)
+            .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+        for p in &state.placements {
+            let (x, y) = (p.position.bx(), p.position.by());
+            let gx = (lf_rect.x0 + x * 8) / group_dim;
+            let gy = (lf_rect.y0 + y * 8) / group_dim;
+            let group_idx = usize::try_from(u64::from(gy) * u64::from(groups_x) + u64::from(gx))
+                .unwrap_or(usize::MAX);
+            let origin_bx = (gx * group_dim - lf_rect.x0) / 8;
+            let origin_by = (gy * group_dim - lf_rect.y0) / 8;
+            if let Some(bucket) = buckets.get_mut(group_idx) {
+                bucket.push(HfVarblock {
+                    bx: x - origin_bx,
+                    by: y - origin_by,
+                    transform: p.transform,
+                    hf_mul: p.hf_mul,
+                    // I.4's qdc is LfQuant at the varblock's top-left block, in
+                    // the clause's [X, Y, B] channel order. Under kUseLfFrame
+                    // there is no LfQuant and G.2.2 pins lf_idx to zero.
+                    qdc: state.quant.as_ref().map_or([0; 3], |q| {
+                        [
+                            q.x.get(x >> hshift[0], y >> vshift[0]),
+                            q.y.get(x >> hshift[1], y >> vshift[1]),
+                            q.b.get(x >> hshift[2], y >> vshift[2]),
+                        ]
+                    }),
+                });
+            }
+        }
+    }
+
+    Ok(buckets)
+}
+
+/// One rendered channel block span inside [`GroupScatterBuf::samples`].
+#[derive(Debug, Clone, Copy)]
+struct RenderedSpan {
+    channel: usize,
+    ox: u32,
+    oy: u32,
+    rows: u32,
+    cols: u32,
+    offset: usize,
+}
+
+/// Flat reusable per-worker staging buffer for one rendered group, eliminating
+/// per-varblock heap allocations (`SampleBlock` and `sigma_cells` `Vec`s).
+#[derive(Default)]
+struct GroupScatterBuf {
+    samples: Vec<f32>,
+    spans: Vec<RenderedSpan>,
     sigma_cells: Vec<(usize, usize, f32, f32)>,
 }
 
-/// Renders every varblock of one group (I.5.3, I.6, I.8, I.9).
+/// Destination frame buffers guarded by a short-held mutex during scatter.
 ///
-/// Pure: reads only shared state, returns owned samples. This is the body of
-/// the old serial varblock loop with the `planes.set`/`sigma.set` writes
-/// replaced by buffered cells the caller scatters.
-fn render_group_varblocks(
-    state: &GroupState,
+/// Because `place_varblocks` proves varblocks strictly partition every LF group
+/// without overlap, every frame pixel and 8x8 sigma cell is written exactly
+/// once — so scatter order cannot change a single bit of the output.
+struct ScatterTarget<'a> {
+    planes: &'a mut crate::vardct::render::ColourPlanes,
+    sub_planes: &'a mut Option<[Vec<f32>; 3]>,
+    ch_dims: [(u32, u32); 3],
+    sigma: &'a mut crate::vardct::render::SigmaPlanes,
+}
+
+/// Renders every varblock of one group (I.5.3, I.6, I.8, I.9) into `buf`,
+/// reusing `scratch` and `buf` with zero per-varblock heap allocations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group render inputs plus reusable per-worker scratch and staging buffer"
+)]
+fn render_group_into_buf(
+    group: u64,
+    lf_index: u64,
+    varblocks: &[crate::vardct::hf_coeff::HfVarblock],
+    coefficients: &crate::vardct::hf_coeff::HfCoefficients,
     geometry: &FrameGeometry,
     lf_groups: &[LfGroupState],
     dequant: &crate::vardct::render::HfDequantParams<'_>,
     filter: &crate::frame::restoration::RestorationFilter,
     hshift: [u32; 3],
     vshift: [u32; 3],
-) -> Result<Vec<RenderedVarblock>> {
+    scratch: &mut crate::vardct::render::VarblockRenderScratch,
+    buf: &mut GroupScatterBuf,
+) -> Result<()> {
     use crate::vardct::render;
 
     let rect = geometry
-        .group_rect(state.group)
+        .group_rect(group)
         .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
     let lf_rect = geometry
-        .lf_group_rect(state.lf_index)
+        .lf_group_rect(lf_index)
         .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
     let lf_state = lf_groups
-        .get(usize::try_from(state.lf_index).unwrap_or(usize::MAX))
+        .get(usize::try_from(lf_index).unwrap_or(usize::MAX))
         .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
     let origin_bx = (rect.x0 - lf_rect.x0) / 8;
     let origin_by = (rect.y0 - lf_rect.y0) / 8;
     let subsampled = hshift != [0; 3] || vshift != [0; 3];
 
-    let mut rendered = Vec::with_capacity(state.varblocks.len());
-    for (index, vb) in state.varblocks.iter().enumerate() {
-        // Back to LF-group-relative coordinates: LfQuant, Sharpness and
-        // the CfL tiles are all indexed that way.
+    buf.samples.clear();
+    buf.spans.clear();
+    buf.sigma_cells.clear();
+
+    for (index, vb) in varblocks.iter().enumerate() {
         let (bx, by) = (vb.bx + origin_bx, vb.by + origin_by);
-        let (origin, blocks) = if !subsampled {
-            let [b0, b1, b2] = render::render_varblock(
+        if !subsampled {
+            render::render_varblock_into(
                 vb.transform,
                 [
-                    state.coefficients.block(index, 0)?,
-                    state.coefficients.block(index, 1)?,
-                    state.coefficients.block(index, 2)?,
+                    coefficients.block(index, 0)?,
+                    coefficients.block(index, 1)?,
+                    coefficients.block(index, 2)?,
                 ],
                 vb.hf_mul,
                 dequant,
-                // I.6: the 64x64 rectangle containing the sample; a varblock
-                // never spans two tiles, because every varblock is at most
-                // 32x32 samples and is aligned to its own size.
                 lf_state.cfl.at_pixel(bx * 8, by * 8),
                 [&lf_state.lf.x, &lf_state.lf.y, &lf_state.lf.b],
                 bx,
                 by,
+                scratch,
             )?;
             let x0 = lf_rect.x0 + bx * 8;
             let y0 = lf_rect.y0 + by * 8;
-            ([(x0, y0); 3], [Some(b0), Some(b1), Some(b2)])
+            for (c, block) in scratch.samples().iter().enumerate() {
+                let offset = buf.samples.len();
+                buf.samples.extend_from_slice(block.as_slice());
+                buf.spans.push(RenderedSpan {
+                    channel: c,
+                    ox: x0,
+                    oy: y0,
+                    rows: small(block.rows()),
+                    cols: small(block.cols()),
+                    offset,
+                });
+            }
         } else {
             let lf_planes = [&lf_state.lf.x, &lf_state.lf.y, &lf_state.lf.b];
-            let mut origin = [(0u32, 0u32); 3];
-            let mut ch_blocks: [Option<SampleBlock>; 3] = [None, None, None];
-            for (c, ((((&hs, &vs), lf_plane), orig_slot), block_slot)) in hshift
-                .iter()
-                .zip(&vshift)
-                .zip(&lf_planes)
-                .zip(&mut origin)
-                .zip(&mut ch_blocks)
-                .enumerate()
+            for (c, ((&hs, &vs), lf_plane)) in
+                hshift.iter().zip(&vshift).zip(&lf_planes).enumerate()
             {
                 if (vb.bx & ((1u32 << hs) - 1)) != 0 || (vb.by & ((1u32 << vs) - 1)) != 0 {
                     continue;
                 }
                 let lf_bx = bx >> hs;
                 let lf_by = by >> vs;
-                *orig_slot = (
-                    (lf_rect.x0 >> hs) + lf_bx * 8,
-                    (lf_rect.y0 >> vs) + lf_by * 8,
-                );
-                *block_slot = Some(render::render_varblock_channel(
+                let ox = (lf_rect.x0 >> hs) + lf_bx * 8;
+                let oy = (lf_rect.y0 >> vs) + lf_by * 8;
+                render::render_varblock_channel_into(
                     vb.transform,
                     c,
-                    state.coefficients.block(index, c)?,
+                    coefficients.block(index, c)?,
                     vb.hf_mul,
                     dequant,
                     lf_plane,
                     lf_bx,
                     lf_by,
-                )?);
+                    scratch,
+                )?;
+                if let Some(block) = scratch.sample(c) {
+                    let offset = buf.samples.len();
+                    buf.samples.extend_from_slice(block.as_slice());
+                    buf.spans.push(RenderedSpan {
+                        channel: c,
+                        ox,
+                        oy,
+                        rows: small(block.rows()),
+                        cols: small(block.cols()),
+                        offset,
+                    });
+                }
             }
-            (origin, ch_blocks)
-        };
+        }
 
-        // J.4.3's sigma field, over the frame's 8x8-block grid. `mul` is
-        // per varblock; `Sharpness` is per 8x8 block. The skip test reads
-        // the varblock's own sigma, taken at its top-left block.
+        // J.4.3's sigma field, over the frame's 8x8-block grid.
         let (rows, cols) = vb.transform.block_dims();
         let (block_rows, block_cols) = (small(rows), small(cols));
         let vb_sigma = render::varblock_epf_sigma(
@@ -4037,9 +4396,6 @@ fn render_group_varblocks(
             sharpness_at(&lf_state.sharpness, bx, by),
             filter,
         )?;
-        let rows_hint = usize::try_from(block_rows).unwrap_or(0);
-        let cols_hint = usize::try_from(block_cols).unwrap_or(0);
-        let mut sigma_cells = Vec::with_capacity(rows_hint.saturating_mul(cols_hint));
         for dy in 0..block_rows {
             for dx in 0..block_cols {
                 let s = render::varblock_epf_sigma(
@@ -4048,7 +4404,7 @@ fn render_group_varblocks(
                     sharpness_at(&lf_state.sharpness, bx + dx, by + dy),
                     filter,
                 )?;
-                sigma_cells.push((
+                buf.sigma_cells.push((
                     wide((lf_rect.x0 / 8) + bx + dx),
                     wide((lf_rect.y0 / 8) + by + dy),
                     s,
@@ -4056,13 +4412,63 @@ fn render_group_varblocks(
                 ));
             }
         }
-        rendered.push(RenderedVarblock {
-            origin,
-            blocks,
-            sigma_cells,
-        });
     }
-    Ok(rendered)
+    Ok(())
+}
+
+/// Copies a rendered group's spans and sigma cells into `target` using fast
+/// row-slice `copy_from_slice`.
+fn scatter_buf_into_target(buf: &GroupScatterBuf, target: &mut ScatterTarget<'_>) {
+    if let Some(sub) = target.sub_planes.as_mut() {
+        for span in &buf.spans {
+            let Some(&(cw, ch)) = target.ch_dims.get(span.channel) else {
+                continue;
+            };
+            let Some(dst_plane) = sub.get_mut(span.channel) else {
+                continue;
+            };
+            let copy_rows =
+                (span.rows as usize).min((ch as usize).saturating_sub(span.oy as usize));
+            let copy_cols =
+                (span.cols as usize).min((cw as usize).saturating_sub(span.ox as usize));
+            let stride = span.cols as usize;
+            let dst_w = cw as usize;
+            for r in 0..copy_rows {
+                let src_start = span.offset + r * stride;
+                let dst_start = (span.oy as usize + r) * dst_w + span.ox as usize;
+                if let (Some(src), Some(dst)) = (
+                    buf.samples.get(src_start..src_start + copy_cols),
+                    dst_plane.get_mut(dst_start..dst_start + copy_cols),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    } else {
+        let dst_w = target.planes.width as usize;
+        let dst_h = target.planes.height as usize;
+        for span in &buf.spans {
+            let Some(dst_plane) = target.planes.planes.get_mut(span.channel) else {
+                continue;
+            };
+            let copy_rows = (span.rows as usize).min(dst_h.saturating_sub(span.oy as usize));
+            let copy_cols = (span.cols as usize).min(dst_w.saturating_sub(span.ox as usize));
+            let stride = span.cols as usize;
+            for r in 0..copy_rows {
+                let src_start = span.offset + r * stride;
+                let dst_start = (span.oy as usize + r) * dst_w + span.ox as usize;
+                if let (Some(src), Some(dst)) = (
+                    buf.samples.get(src_start..src_start + copy_cols),
+                    dst_plane.get_mut(dst_start..dst_start + copy_cols),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    }
+    for &(bx, by, s, vb_sigma) in &buf.sigma_cells {
+        target.sigma.set(bx, by, s, vb_sigma);
+    }
 }
 
 /// Output of the LF stage of a kVarDCT frame: the smoothed LF groups plus
@@ -4206,28 +4612,21 @@ fn decode_lf_stage<'a>(
 
     // ---- LfGroup sections (G.2) -----------------------------------------
     let num_lf_groups = geometry.num_lf_groups();
-    let mut lf_groups: Vec<LfGroupState> = Vec::with_capacity(
-        usize::try_from(num_lf_groups)
-            .map_err(|_| unsupported("an oversized LF group grid", "18181-1 G.2"))?,
-    );
-    for lf_index in 0..num_lf_groups {
+    let num_lf_usize = usize::try_from(num_lf_groups)
+        .map_err(|_| unsupported("an oversized LF group grid", "18181-1 G.2"))?;
+    let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
+    let (max_h, max_v) = crate::vardct::lf::jpeg_upsampling_max_shifts(header.jpeg_upsampling);
+    let subsampled = hshift != [0; 3] || vshift != [0; 3];
+    let ec_lf_selected = lf_group_selection(&ec_partial, ec_first_undecoded);
+
+    let decode_one_lf_group = |lf_index: u64,
+                               reader: &mut BitReader<'_>,
+                               ec_partial_opt: Option<&mut crate::modular::PartialModular>,
+                               budget: &mut AllocGuard|
+     -> Result<LfGroupState> {
         let rect = geometry
             .lf_group_rect(lf_index)
             .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
-        let mut owned;
-        let reader: &mut BitReader<'_> = if single {
-            &mut *single_reader
-        } else {
-            owned = BitReader::new(section_slice(
-                codestream,
-                base,
-                toc,
-                usize::try_from(1 + lf_index).unwrap_or(0),
-            )?);
-            &mut owned
-        };
-
-        // G.2.2 LfQuant.
         let mut options = ModularOptions {
             stream_index: stream_index_of::lf_coefficients(geometry, lf_index)?,
             ..modular_options
@@ -4242,32 +4641,23 @@ fn decode_lf_stage<'a>(
                 header.jpeg_upsampling,
                 &options,
                 tree_source(global_tree.as_ref(), true),
-                guard,
+                budget,
             )?)
         };
 
-        // G.2.3 ModularLfGroup, between LfQuant and HfMetadata in Table G.3.
-        // Only the extra channels can appear here — a kVarDCT frame's colour
-        // channels are not modular at all — and only those with hshift and
-        // vshift both at least 3, which needs a Squeeze on an extra channel.
-        options.stream_index = stream_index_of::modular_lf_group(geometry, lf_index)?;
-        let selected = lf_group_selection(&ec_partial, ec_first_undecoded);
-        decode_group_channels(
-            reader,
-            &mut ec_partial,
-            &selected,
-            rect,
-            global_tree.as_ref(),
-            &options,
-            guard,
-        )?;
+        if let Some(ec_partial_mut) = ec_partial_opt {
+            options.stream_index = stream_index_of::modular_lf_group(geometry, lf_index)?;
+            decode_group_channels(
+                reader,
+                ec_partial_mut,
+                &ec_lf_selected,
+                rect,
+                global_tree.as_ref(),
+                &options,
+                budget,
+            )?;
+        }
 
-        // G.2.4 HfMetadata.
-        // Per F.2, when any YCbCr channel is subsampled, the block grid rounds
-        // up to multiples of the maximum subsampling factor (1 << max_h/v).
-        let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
-        let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
-        let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
         let padded_w = if max_h > 0 {
             rect.width.div_ceil(8 << max_h) * (8 << max_h)
         } else {
@@ -4285,16 +4675,11 @@ fn decode_lf_stage<'a>(
             padded_h,
             &options,
             tree_source(global_tree.as_ref(), true),
-            guard,
+            budget,
         )?;
         let placements =
             place_varblocks(&meta.block_info, padded_w.div_ceil(8), padded_h.div_ceil(8))?;
 
-        // I.5.2's dequantization and I.6's LF chroma-from-luma, or G.2.2's
-        // substitution. I.5.2's *smoothing* pass is deliberately not run here:
-        // it is scoped to the frame-wide LF image, not to one LF group, and
-        // runs below once every group is in. See `smooth_lf_image`.
-        let subsampled = max_h > 0 || max_v > 0;
         let lf = match (&quant, lf_frame) {
             (Some(quant), _) => {
                 dequantize_lf(quant, &multipliers, &vardct.lf_chan_corr, subsampled, false)?
@@ -4308,13 +4693,79 @@ fn decode_lf_stage<'a>(
             }
         };
 
-        lf_groups.push(LfGroupState {
+        Ok(LfGroupState {
             quant,
             lf,
             sharpness: meta.sharpness,
             cfl: CflFactors::for_hf(&vardct.lf_chan_corr, meta.x_from_y, meta.b_from_y),
             placements,
+        })
+    };
+
+    let mut lf_groups: Vec<LfGroupState> = Vec::with_capacity(num_lf_usize);
+    if !single && num_lf_usize > 1 && ec_lf_selected.is_empty() {
+        // Independent LfGroup sections: decode in parallel via
+        // `std::thread::scope` and replay charges/results in LF-group order.
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type LfGroupOutcome = (Result<LfGroupState>, u64);
+        let slots: Vec<Mutex<Option<LfGroupOutcome>>> =
+            (0..num_lf_usize).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let workers = crate::parallel::worker_count(num_lf_usize, 1);
+        let decode_fn = &decode_one_lf_group;
+        let guard_snapshot = *guard;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut budget = guard_snapshot;
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(i) else {
+                            break;
+                        };
+                        let before = budget.charged();
+                        let res = (|| -> Result<LfGroupState> {
+                            let mut reader =
+                                BitReader::new(section_slice(codestream, base, toc, 1 + i)?);
+                            decode_fn(i as u64, &mut reader, None, &mut budget)
+                        })();
+                        let charged = budget.charged().saturating_sub(before);
+                        if let Ok(mut s) = slot.lock() {
+                            *s = Some((res, charged));
+                        }
+                    }
+                });
+            }
         });
+        for slot in slots {
+            let (res, charged) = slot.into_inner().ok().flatten().unwrap_or_else(|| {
+                (
+                    Err(unsupported("an LF group no worker decoded", "18181-1 G.2")),
+                    0,
+                )
+            });
+            guard.charge(charged)?;
+            lf_groups.push(res?);
+        }
+    } else {
+        for lf_index in 0..num_lf_groups {
+            let mut owned;
+            let reader: &mut BitReader<'_> = if single {
+                &mut *single_reader
+            } else {
+                owned = BitReader::new(section_slice(
+                    codestream,
+                    base,
+                    toc,
+                    usize::try_from(1 + lf_index).unwrap_or(0),
+                )?);
+                &mut owned
+            };
+            let state = decode_one_lf_group(lf_index, reader, Some(&mut ec_partial), guard)?;
+            lf_groups.push(state);
+        }
     }
 
     // ---- I.5.2's adaptive smoothing, over the frame-wide LF image --------
@@ -4322,8 +4773,6 @@ fn decode_lf_stage<'a>(
     // Skipped under kUseLfFrame (I.5.2 is skipped in its entirety for such a
     // frame, and the smoothing paragraph is inside it), under
     // kSkipAdaptiveLFSmoothing, and whenever any channel is subsampled.
-    let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
-    let subsampled = hshift != [0; 3] || vshift != [0; 3];
     if smoothing && !use_lf_frame && !subsampled {
         smooth_lf_image(&mut lf_groups, geometry, &multipliers, guard)?;
     }
@@ -4376,9 +4825,7 @@ fn decode_vardct_frame(
     guard: &mut AllocGuard,
 ) -> Result<(DecodedImage, Option<ReferenceFrame>)> {
     use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
-    use crate::vardct::hf_coeff::{
-        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group_subsampled, read_hf_passes,
-    };
+    use crate::vardct::hf_coeff::{HfCoefficients, HfGroupParams, HfVarblock, read_hf_passes};
     use crate::vardct::render;
 
     let metadata = &headers.metadata;
@@ -4472,20 +4919,43 @@ fn decode_vardct_frame(
         (params, passes)
     };
 
-    // ---- PassGroup sections (G.4) ---------------------------------------
+    // ---- PassGroup sections (G.4) & I.5.3/I.6/I.8/I.9 render ------------
     let lf_dim = geometry.group_dim() * 8;
     let lf_groups_x = geometry.width().div_ceil(lf_dim);
-    let mut groups: Vec<GroupState> = Vec::new();
+    let (max_h, max_v) = crate::vardct::lf::jpeg_upsampling_max_shifts(header.jpeg_upsampling);
+    let num_groups_usize = usize::try_from(num_groups)
+        .map_err(|_| unsupported("an oversized group grid", "18181-1 G.4"))?;
+
+    // O(V) bucketing of every LF group's placements into child groups once.
+    let mut group_varblocks = bucket_varblocks_by_group(geometry, &lf_groups, hshift, vshift)?;
+    let lf_chan_corr = vardct.lf_chan_corr;
 
     let ec_pairs = header.passes.pairs_with_implicit_final();
     let mut ec_maxshift = 3i32;
     let mut ec_decoded_in_pass = vec![false; ec_partial.channels().len()];
 
-    for pass in 0..header.passes.num_passes {
-        // G.4.2's minshift/maxshift walk, exactly as the modular path runs it.
+    let (width, height) = (geometry.width(), geometry.height());
+    let [hs0, hs1, hs2] = hshift;
+    let [vs0, vs1, vs2] = vshift;
+    let ch_dims: [(u32, u32); 3] = [
+        (shifted_ceil(width, hs0), shifted_ceil(height, vs0)),
+        (shifted_ceil(width, hs1), shifted_ceil(height, vs1)),
+        (shifted_ceil(width, hs2), shifted_ceil(height, vs2)),
+    ];
+    let filter = &header.restoration_filter;
+    let weights = upsampling_weights(metadata);
+
+    let (mut planes, sub_planes, sigma, extra) = if header.passes.num_passes == 1 && !single {
+        // Single-pass VarDCT fast path: fuse HF entropy decode + zero-alloc
+        // varblock render + atomic work-stealing scatter per group inside each
+        // worker, reusing one flat `HfCoefficients` arena per worker so all
+        // groups' quantized coefficients are never materialized simultaneously.
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let ec_minshift = ec_pairs
             .iter()
-            .find(|&&(_, last_pass)| last_pass == pass)
+            .find(|&&(_, last_pass)| last_pass == 0)
             .map_or(ec_maxshift, |&(downsample, _)| {
                 downsample.trailing_zeros() as i32
             });
@@ -4501,308 +4971,475 @@ fn decode_vardct_frame(
             &ec_decoded_in_pass,
         );
 
-        let mut hf_jobs: Vec<HfGroupJob> = Vec::new();
+        let mut hf_jobs: Vec<(u64, HfGroupJob)> = Vec::with_capacity(num_groups_usize);
         for group in 0..num_groups {
             let rect = geometry
                 .group_rect(group)
                 .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
             let lf_index =
                 u64::from(rect.y0 / lf_dim) * u64::from(lf_groups_x) + u64::from(rect.x0 / lf_dim);
-            let lf_rect = geometry
-                .lf_group_rect(lf_index)
-                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
-            let state = lf_groups
-                .get(usize::try_from(lf_index).unwrap_or(usize::MAX))
-                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
-
-            let origin_bx = (rect.x0 - lf_rect.x0) / 8;
-            let origin_by = (rect.y0 - lf_rect.y0) / 8;
-            let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
-            let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
             let blocks_w = rect.width.div_ceil(8 << max_h) << max_h;
             let blocks_h = rect.height.div_ceil(8 << max_v) << max_v;
-
-            // I.4 is defined per group; G.2.4's placement is per LF group.
-            // Select the varblocks whose top-left block falls in this group
-            // and translate them to group-relative coordinates.
-            let varblocks: Vec<HfVarblock> = state
-                .placements
-                .iter()
-                .filter(|p| {
-                    let (x, y) = (p.position.bx(), p.position.by());
-                    x >= origin_bx
-                        && y >= origin_by
-                        && x < origin_bx + blocks_w
-                        && y < origin_by + blocks_h
-                })
-                .map(|p| {
-                    let (x, y) = (p.position.bx(), p.position.by());
-                    HfVarblock {
-                        bx: x - origin_bx,
-                        by: y - origin_by,
-                        transform: p.transform,
-                        hf_mul: p.hf_mul,
-                        // I.4's qdc is LfQuant at the varblock's top-left
-                        // block, in the clause's [X, Y, B] channel order.
-                        // Under kUseLfFrame there is no LfQuant and G.2.2
-                        // pins lf_idx to zero, so the value is never read.
-                        qdc: state.quant.as_ref().map_or([0; 3], |q| {
-                            [
-                                q.x.get(x >> hshift[0], y >> vshift[0]),
-                                q.y.get(x >> hshift[1], y >> vshift[1]),
-                                q.b.get(x >> hshift[2], y >> vshift[2]),
-                            ]
-                        }),
-                    }
-                })
-                .collect();
-
-            let slot = usize::try_from(group).unwrap_or(usize::MAX);
-            if pass == 0 {
-                let coefficients = HfCoefficients::new(&varblocks, guard)?;
-                groups.push(GroupState {
-                    group,
-                    lf_index,
-                    varblocks,
-                    coefficients,
-                });
-            }
-            let state = groups
-                .get_mut(slot)
-                .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
-
-            let section = 2 + num_lf_groups + num_groups * u64::from(pass) + group;
+            let section = 2 + num_lf_groups + group;
             let group_params = HfGroupParams {
-                shift: header.passes.shift_for(pass),
+                shift: header.passes.shift_for(0),
                 blocks_w,
                 blocks_h,
                 num_hf_presets: hf_params.num_hf_presets,
-                // G.2.2: under kUseLfFrame every LfQuant sample counts as
-                // -inf, so no lf_threshold is ever exceeded and lf_idx is
-                // zero regardless of the thresholds.
                 lf_idx_is_zero: use_lf_frame,
             };
             let ec_options = ModularOptions {
-                stream_index: stream_index_of::modular_group(geometry, u64::from(pass), group)?,
+                stream_index: stream_index_of::modular_group(geometry, 0, group)?,
                 ..modular_options
             };
-            if !single {
-                // Decoded below, on the worker pool.
-                hf_jobs.push(HfGroupJob {
+            hf_jobs.push((
+                lf_index,
+                HfGroupJob {
                     rect,
                     section: usize::try_from(section).unwrap_or(0),
                     params: group_params,
                     ec_options,
-                });
-                continue;
+                },
+            ));
+        }
+
+        let mut sub_planes: Option<[Vec<f32>; 3]> = if subsampled {
+            let mut p: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (dst, &(cw, ch)) in p.iter_mut().zip(&ch_dims) {
+                let cells = u64::from(cw) * u64::from(ch);
+                let cells_usize = usize::try_from(cells).map_err(|_| {
+                    DecodeError::out_of_range("subsampled plane area", "J.2", cells)
+                })?;
+                guard.charge(cells * 4)?;
+                *dst = vec![0.0f32; cells_usize];
             }
-            let reader = &mut single_reader;
-            let (orders, histograms) = passes.split_pass(pass as usize)?;
-            decode_hf_group_subsampled(
-                reader,
-                &group_params,
-                hshift,
-                vshift,
-                &state.varblocks,
-                &orders,
-                histograms,
-                &vardct.hf_block_ctx,
-                &mut state.coefficients,
-                guard,
-            )?;
-
-            // G.4.2 modular group data, in the same section and immediately
-            // after the HF coefficients (Table G.5's second row).
-            decode_group_channels(
-                reader,
-                &mut ec_partial,
-                &ec_selected,
-                rect,
-                global_tree.as_ref(),
-                &ec_options,
-                guard,
-            )?;
-        }
-        if !single {
-            let (orders, histograms) = passes.split_pass(pass as usize)?;
-            let outcomes = decode_hf_groups_threaded(
-                codestream,
-                base,
-                toc,
-                &hf_jobs,
-                &mut groups,
-                hshift,
-                vshift,
-                &orders,
-                histograms,
-                &vardct.hf_block_ctx,
-                guard,
-            );
-            for (job, (decoded, charged)) in hf_jobs.iter().zip(outcomes) {
-                let mut reader = decoded?;
-                guard.charge(charged)?;
-                // G.4.2 modular group data, in the same section and
-                // immediately after the HF coefficients (Table G.5's second
-                // row), read serially in group order from where the worker's
-                // HF read stopped.
-                decode_group_channels(
-                    &mut reader,
-                    &mut ec_partial,
-                    &ec_selected,
-                    job.rect,
-                    global_tree.as_ref(),
-                    &job.ec_options,
-                    guard,
-                )?;
+            Some(p)
+        } else {
+            None
+        };
+        let mut planes = if subsampled {
+            render::ColourPlanes {
+                width,
+                height,
+                planes: [Vec::new(), Vec::new(), Vec::new()],
             }
-        }
-        for &i in &ec_selected {
-            if let Some(slot) = ec_decoded_in_pass.get_mut(i) {
-                *slot = true;
-            }
-        }
-        ec_maxshift = ec_minshift;
-    }
+        } else {
+            render::ColourPlanes::zeros(width, height, guard)?
+        };
+        let mut sigma = render::SigmaPlanes::zeros(width, height, guard)?;
 
-    // H.6's inverse transforms over the now-complete extra-channel image, and
-    // G.4.2's last paragraph: the integers are interpreted according to
-    // `ec_info[i].bit_depth`.
-    let weights = upsampling_weights(metadata);
-    let extra = extra_channel_planes(
-        ec_partial,
-        &modular_options,
-        header,
-        metadata,
-        geometry,
-        &weights,
-        guard,
-    )?;
+        let matrix_cache = render::DequantMatrixCache::new(&hf_params.matrices);
+        let dequant = render::HfDequantParams {
+            matrices: &matrix_cache,
+            quant_bias: opsin(metadata).quant_bias,
+            quant_bias_numerator: opsin(metadata).quant_bias_numerator,
+            global_scale: vardct.quantizer.global_scale,
+            x_qm_scale: header.x_qm_scale,
+            b_qm_scale: header.b_qm_scale,
+        };
 
-    // ---- I.5.3, I.6, I.8, I.9 -------------------------------------------
-    let matrix_cache = render::DequantMatrixCache::new(&hf_params.matrices);
-    let dequant = render::HfDequantParams {
-        matrices: &matrix_cache,
-        quant_bias: opsin(metadata).quant_bias,
-        quant_bias_numerator: opsin(metadata).quant_bias_numerator,
-        global_scale: vardct.quantizer.global_scale,
-        x_qm_scale: header.x_qm_scale,
-        b_qm_scale: header.b_qm_scale,
-    };
+        let (orders, histograms) = passes.split_pass(0)?;
+        let lf_states: &[LfGroupState] = &lf_groups;
+        let vb_buckets: &[Vec<HfVarblock>] = &group_varblocks;
+        let outcomes: Vec<Mutex<Option<HfOutcome<'_>>>> =
+            (0..num_groups_usize).map(|_| Mutex::new(None)).collect();
+        let scatter_target = Mutex::new(ScatterTarget {
+            planes: &mut planes,
+            sub_planes: &mut sub_planes,
+            ch_dims,
+            sigma: &mut sigma,
+        });
+        let next = AtomicUsize::new(0);
+        let workers = crate::parallel::worker_count(num_groups_usize, 1);
+        let guard_snapshot = *guard;
 
-    let (width, height) = (geometry.width(), geometry.height());
-    let [hs0, hs1, hs2] = hshift;
-    let [vs0, vs1, vs2] = vshift;
-    let ch_dims: [(u32, u32); 3] = [
-        (shifted_ceil(width, hs0), shifted_ceil(height, vs0)),
-        (shifted_ceil(width, hs1), shifted_ceil(height, vs1)),
-        (shifted_ceil(width, hs2), shifted_ceil(height, vs2)),
-    ];
-    let mut sub_planes: Option<[Vec<f32>; 3]> = if subsampled {
-        let mut p: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (dst, &(cw, ch)) in p.iter_mut().zip(&ch_dims) {
-            let cells = u64::from(cw) * u64::from(ch);
-            let cells_usize = usize::try_from(cells)
-                .map_err(|_| DecodeError::out_of_range("subsampled plane area", "J.2", cells))?;
-            guard.charge(cells * 4)?;
-            *dst = vec![0.0f32; cells_usize];
-        }
-        Some(p)
-    } else {
-        None
-    };
-    let mut planes = if subsampled {
-        render::ColourPlanes {
-            width,
-            height,
-            planes: [Vec::new(), Vec::new(), Vec::new()],
-        }
-    } else {
-        render::ColourPlanes::zeros(width, height, guard)?
-    };
-    let mut sigma = render::SigmaPlanes::zeros(width, height, guard)?;
-    let filter = &header.restoration_filter;
-
-    // I.8–I.9 in waves: each wave renders up to one group per worker on a
-    // `std::thread::scope` pool, then scatters the wave into `planes`/`sigma`
-    // serially, in group order. Waves bound the buffered samples to about one
-    // group per worker no matter how large the frame is; the serial scatter
-    // is what keeps threading sound, because a varblock's footprint can
-    // straddle group rows. First error in group order still wins, as before.
-    let wave = crate::parallel::worker_count(groups.len(), 1).max(1);
-    // Hoisted so the `move` closures below capture a `Copy` shared slice
-    // rather than the `mut` vector.
-    let lf_states: &[LfGroupState] = &lf_groups;
-    for wave_groups in groups.chunks(wave) {
-        let mut slots: Vec<Option<Result<Vec<RenderedVarblock>>>> =
-            (0..wave_groups.len()).map(|_| None).collect();
         std::thread::scope(|scope| {
-            for (slot, state) in slots.iter_mut().zip(wave_groups) {
-                scope.spawn(move || {
-                    *slot = Some(render_group_varblocks(
-                        state, geometry, lf_states, &dequant, filter, hshift, vshift,
-                    ));
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut decoder = histograms.clone();
+                    let mut hf_coeffs = HfCoefficients::default();
+                    let mut hf_scratch = crate::vardct::hf_coeff::HfDecodeScratch::default();
+                    let mut render_scratch = render::VarblockRenderScratch::new();
+                    let mut scatter_buf = GroupScatterBuf::default();
+                    let mut budget = guard_snapshot;
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let (Some(&(lf_index, ref job)), Some(varblocks), Some(slot)) =
+                            (hf_jobs.get(i), vb_buckets.get(i), outcomes.get(i))
+                        else {
+                            break;
+                        };
+                        let before = budget.charged();
+                        let res = (|| -> Result<BitReader<'_>> {
+                            hf_coeffs.reset_for(varblocks, &mut budget)?;
+                            let mut reader =
+                                BitReader::new(section_slice(codestream, base, toc, job.section)?);
+                            crate::vardct::hf_coeff::decode_hf_group_subsampled_with_scratch(
+                                &mut reader,
+                                &job.params,
+                                hshift,
+                                vshift,
+                                varblocks,
+                                &orders,
+                                &mut decoder,
+                                &vardct.hf_block_ctx,
+                                &mut hf_coeffs,
+                                &mut hf_scratch,
+                                &mut budget,
+                            )?;
+                            render_group_into_buf(
+                                i as u64,
+                                lf_index,
+                                varblocks,
+                                &hf_coeffs,
+                                geometry,
+                                lf_states,
+                                &dequant,
+                                filter,
+                                hshift,
+                                vshift,
+                                &mut render_scratch,
+                                &mut scatter_buf,
+                            )?;
+                            let mut target = scatter_target.lock().map_err(|_| {
+                                unsupported("a poisoned scatter target", "18181-1 I.9")
+                            })?;
+                            scatter_buf_into_target(&scatter_buf, &mut target);
+                            Ok(reader)
+                        })();
+                        let charged = budget.charged().saturating_sub(before);
+                        if let Ok(mut s) = slot.lock() {
+                            *s = Some((res, charged));
+                        }
+                    }
                 });
             }
         });
-        for (slot, state) in slots.iter_mut().zip(wave_groups) {
-            let rendered = match slot.take() {
-                Some(result) => result?,
-                // A joined worker always fills its slot; recompute rather
-                // than panic on the impossible.
-                None => render_group_varblocks(
-                    state, geometry, &lf_groups, &dequant, filter, hshift, vshift,
-                )?,
-            };
-            for varblock in rendered {
-                if let Some(sub) = sub_planes.as_mut() {
-                    for (((maybe_block, &(cw, ch)), &(ox, oy)), dst) in varblock
-                        .blocks
-                        .iter()
-                        .zip(&ch_dims)
-                        .zip(&varblock.origin)
-                        .zip(sub.iter_mut())
-                    {
-                        let Some(block) = maybe_block else {
-                            continue;
-                        };
-                        for row in 0..block.rows() {
-                            let y = oy + small(row);
-                            if y >= ch {
-                                continue;
-                            }
-                            for col in 0..block.cols() {
-                                let x = ox + small(col);
-                                if x < cw
-                                    && let Some(cell) =
-                                        dst.get_mut(y as usize * cw as usize + x as usize)
-                                {
-                                    *cell = block.at(col, row);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for (c, (maybe_block, &(ox, oy))) in
-                        varblock.blocks.iter().zip(&varblock.origin).enumerate()
-                    {
-                        let Some(block) = maybe_block else {
-                            continue;
-                        };
-                        for row in 0..block.rows() {
-                            for col in 0..block.cols() {
-                                // Sample extents come from Table I.1 (at most 256), so
-                                // `small` never saturates here.
-                                planes.set(c, ox + small(col), oy + small(row), block.at(col, row));
-                            }
-                        }
-                    }
+
+        for ((_, job), slot) in hf_jobs.iter().zip(outcomes) {
+            let (decoded, charged) = slot.into_inner().ok().flatten().unwrap_or_else(|| {
+                (
+                    Err(unsupported("a pass group no worker decoded", "18181-1 G.4")),
+                    0,
+                )
+            });
+            let mut reader = decoded?;
+            guard.charge(charged)?;
+            decode_group_channels(
+                &mut reader,
+                &mut ec_partial,
+                &ec_selected,
+                job.rect,
+                global_tree.as_ref(),
+                &job.ec_options,
+                guard,
+            )?;
+        }
+
+        // Release all HF/LF intermediate state before extra-channel finish and
+        // Annex J restoration.
+        drop(group_varblocks);
+        drop(lf_groups);
+        drop(passes);
+        drop(hf_params);
+        drop(global_tree);
+
+        let extra = extra_channel_planes(
+            ec_partial,
+            &modular_options,
+            header,
+            metadata,
+            geometry,
+            &weights,
+            guard,
+        )?;
+        (planes, sub_planes, sigma, extra)
+    } else {
+        // Multi-pass or single-section VarDCT: accumulate passes on flat-arena
+        // `HfCoefficients`, then render via atomic work-stealing and drop all
+        // group/LF state immediately before Annex J restoration.
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut groups: Vec<GroupState> = Vec::with_capacity(num_groups_usize);
+        for group in 0..num_groups {
+            let rect = geometry
+                .group_rect(group)
+                .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+            let lf_index =
+                u64::from(rect.y0 / lf_dim) * u64::from(lf_groups_x) + u64::from(rect.x0 / lf_dim);
+            let slot = usize::try_from(group).unwrap_or(usize::MAX);
+            let varblocks = group_varblocks
+                .get_mut(slot)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let coefficients = HfCoefficients::new(&varblocks, guard)?;
+            groups.push(GroupState {
+                group,
+                lf_index,
+                varblocks,
+                coefficients,
+            });
+        }
+        drop(group_varblocks);
+
+        let mut single_hf_scratch = crate::vardct::hf_coeff::HfDecodeScratch::default();
+        for pass in 0..header.passes.num_passes {
+            let ec_minshift = ec_pairs
+                .iter()
+                .find(|&&(_, last_pass)| last_pass == pass)
+                .map_or(ec_maxshift, |&(downsample, _)| {
+                    downsample.trailing_zeros() as i32
+                });
+            let ec_selected = pass_group_selection(
+                &ec_partial,
+                &PassSelection {
+                    first_undecoded: ec_first_undecoded,
+                    nb_meta: ec_nb_meta,
+                    group_dim,
+                    minshift: ec_minshift,
+                    maxshift: ec_maxshift,
+                },
+                &ec_decoded_in_pass,
+            );
+
+            let mut hf_jobs: Vec<HfGroupJob> = Vec::new();
+            for group in 0..num_groups {
+                let rect = geometry
+                    .group_rect(group)
+                    .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+                let blocks_w = rect.width.div_ceil(8 << max_h) << max_h;
+                let blocks_h = rect.height.div_ceil(8 << max_v) << max_v;
+                let slot = usize::try_from(group).unwrap_or(usize::MAX);
+                let state = groups
+                    .get_mut(slot)
+                    .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+
+                let section = 2 + num_lf_groups + num_groups * u64::from(pass) + group;
+                let group_params = HfGroupParams {
+                    shift: header.passes.shift_for(pass),
+                    blocks_w,
+                    blocks_h,
+                    num_hf_presets: hf_params.num_hf_presets,
+                    lf_idx_is_zero: use_lf_frame,
+                };
+                let ec_options = ModularOptions {
+                    stream_index: stream_index_of::modular_group(geometry, u64::from(pass), group)?,
+                    ..modular_options
+                };
+                if !single {
+                    hf_jobs.push(HfGroupJob {
+                        rect,
+                        section: usize::try_from(section).unwrap_or(0),
+                        params: group_params,
+                        ec_options,
+                    });
+                    continue;
                 }
-                for (bx, by, s, vb_sigma) in varblock.sigma_cells {
-                    sigma.set(bx, by, s, vb_sigma);
+                let reader = &mut single_reader;
+                let (orders, histograms) = passes.split_pass(pass as usize)?;
+                crate::vardct::hf_coeff::decode_hf_group_subsampled_with_scratch(
+                    reader,
+                    &group_params,
+                    hshift,
+                    vshift,
+                    &state.varblocks,
+                    &orders,
+                    histograms,
+                    &vardct.hf_block_ctx,
+                    &mut state.coefficients,
+                    &mut single_hf_scratch,
+                    guard,
+                )?;
+                decode_group_channels(
+                    reader,
+                    &mut ec_partial,
+                    &ec_selected,
+                    rect,
+                    global_tree.as_ref(),
+                    &ec_options,
+                    guard,
+                )?;
+            }
+            if !single {
+                let (orders, histograms) = passes.split_pass(pass as usize)?;
+                let outcomes = decode_hf_groups_threaded(
+                    codestream,
+                    base,
+                    toc,
+                    &hf_jobs,
+                    &mut groups,
+                    hshift,
+                    vshift,
+                    &orders,
+                    histograms,
+                    &vardct.hf_block_ctx,
+                    guard,
+                );
+                for (job, (decoded, charged)) in hf_jobs.iter().zip(outcomes) {
+                    let mut reader = decoded?;
+                    guard.charge(charged)?;
+                    decode_group_channels(
+                        &mut reader,
+                        &mut ec_partial,
+                        &ec_selected,
+                        job.rect,
+                        global_tree.as_ref(),
+                        &job.ec_options,
+                        guard,
+                    )?;
                 }
             }
+            for &i in &ec_selected {
+                if let Some(slot) = ec_decoded_in_pass.get_mut(i) {
+                    *slot = true;
+                }
+            }
+            ec_maxshift = ec_minshift;
         }
-    }
+        drop(passes);
+        drop(global_tree);
+
+        let extra = extra_channel_planes(
+            ec_partial,
+            &modular_options,
+            header,
+            metadata,
+            geometry,
+            &weights,
+            guard,
+        )?;
+
+        let matrix_cache = render::DequantMatrixCache::new(&hf_params.matrices);
+        let dequant = render::HfDequantParams {
+            matrices: &matrix_cache,
+            quant_bias: opsin(metadata).quant_bias,
+            quant_bias_numerator: opsin(metadata).quant_bias_numerator,
+            global_scale: vardct.quantizer.global_scale,
+            x_qm_scale: header.x_qm_scale,
+            b_qm_scale: header.b_qm_scale,
+        };
+
+        let mut sub_planes: Option<[Vec<f32>; 3]> = if subsampled {
+            let mut p: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (dst, &(cw, ch)) in p.iter_mut().zip(&ch_dims) {
+                let cells = u64::from(cw) * u64::from(ch);
+                let cells_usize = usize::try_from(cells).map_err(|_| {
+                    DecodeError::out_of_range("subsampled plane area", "J.2", cells)
+                })?;
+                guard.charge(cells * 4)?;
+                *dst = vec![0.0f32; cells_usize];
+            }
+            Some(p)
+        } else {
+            None
+        };
+        let mut planes = if subsampled {
+            render::ColourPlanes {
+                width,
+                height,
+                planes: [Vec::new(), Vec::new(), Vec::new()],
+            }
+        } else {
+            render::ColourPlanes::zeros(width, height, guard)?
+        };
+        let mut sigma = render::SigmaPlanes::zeros(width, height, guard)?;
+
+        // Atomic work-stealing render + scatter across all groups (no rigid
+        // wave barrier). First error in group order still wins.
+        let lf_states: &[LfGroupState] = &lf_groups;
+        let groups_slice: &[GroupState] = &groups;
+        let workers = crate::parallel::worker_count(groups_slice.len(), 1);
+        if workers <= 1 {
+            let mut render_scratch = render::VarblockRenderScratch::new();
+            let mut scatter_buf = GroupScatterBuf::default();
+            let mut target = ScatterTarget {
+                planes: &mut planes,
+                sub_planes: &mut sub_planes,
+                ch_dims,
+                sigma: &mut sigma,
+            };
+            for state in groups_slice {
+                render_group_into_buf(
+                    state.group,
+                    state.lf_index,
+                    &state.varblocks,
+                    &state.coefficients,
+                    geometry,
+                    lf_states,
+                    &dequant,
+                    filter,
+                    hshift,
+                    vshift,
+                    &mut render_scratch,
+                    &mut scatter_buf,
+                )?;
+                scatter_buf_into_target(&scatter_buf, &mut target);
+            }
+        } else {
+            let results: Vec<Mutex<Option<Result<()>>>> =
+                (0..groups_slice.len()).map(|_| Mutex::new(None)).collect();
+            let scatter_target = Mutex::new(ScatterTarget {
+                planes: &mut planes,
+                sub_planes: &mut sub_planes,
+                ch_dims,
+                sigma: &mut sigma,
+            });
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let mut render_scratch = render::VarblockRenderScratch::new();
+                        let mut scatter_buf = GroupScatterBuf::default();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let (Some(state), Some(slot)) = (groups_slice.get(i), results.get(i))
+                            else {
+                                break;
+                            };
+                            let res = (|| -> Result<()> {
+                                render_group_into_buf(
+                                    state.group,
+                                    state.lf_index,
+                                    &state.varblocks,
+                                    &state.coefficients,
+                                    geometry,
+                                    lf_states,
+                                    &dequant,
+                                    filter,
+                                    hshift,
+                                    vshift,
+                                    &mut render_scratch,
+                                    &mut scatter_buf,
+                                )?;
+                                let mut target = scatter_target.lock().map_err(|_| {
+                                    unsupported("a poisoned scatter target", "18181-1 I.9")
+                                })?;
+                                scatter_buf_into_target(&scatter_buf, &mut target);
+                                Ok(())
+                            })();
+                            if let Ok(mut s) = slot.lock() {
+                                *s = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            for slot in results {
+                let res = slot.into_inner().ok().flatten().unwrap_or_else(|| {
+                    Err(unsupported("a group no worker rendered", "18181-1 I.9"))
+                });
+                res?;
+            }
+        }
+
+        // Immediately release all HF coefficient arenas and LF group state
+        // before Annex J restoration allocates its ping-pong scratch buffer.
+        drop(groups);
+        drop(lf_groups);
+        drop(hf_params);
+        (planes, sub_planes, sigma, extra)
+    };
 
     // J.2: upsample any chroma-subsampled YCbCr planes to the frame's stored
     // size BEFORE Annex J restoration filters (18181-1 J.1, J.2).
@@ -4837,9 +5474,10 @@ fn decode_vardct_frame(
     // them.)
     let mut extra = extra;
     render::apply_restoration(&mut planes, filter, &sigma)?;
+    drop(sigma);
     upsample_colour(&mut planes, geometry, &weights, guard)?;
     render::apply_patches(&mut planes, &mut extra, &patches, references)?;
-    render::apply_splines(&mut planes, &splines, &vardct.lf_chan_corr)?;
+    render::apply_splines(&mut planes, &splines, &lf_chan_corr)?;
     // K.1: noise is the last image feature (after patches and splines), still
     // before Annex L's colour transforms, and still on the XYB planes.
     if let Some(noise_params) = &noise_params {
@@ -4847,7 +5485,7 @@ fn decode_vardct_frame(
             &mut planes,
             noise_params,
             geometry,
-            &vardct.lf_chan_corr,
+            &lf_chan_corr,
             frame_seed.seed0(),
             guard,
         )?;
@@ -4865,15 +5503,19 @@ fn decode_vardct_frame(
         None
     };
 
-    // L.1: xyb_encoded and do_YCbCr are mutually exclusive (the frame header
-    // only reads do_YCbCr when !xyb_encoded), and `check_supported_vardct`
-    // requires one of the two. Y'CbCr -> R'G'B' is already the final,
-    // gamma-encoded output — no transfer function afterwards.
-    if header.do_ycbcr {
-        render::ycbcr_to_rgb(&mut planes);
-    } else {
+    // L.1:
+    //   * `xyb_encoded`: apply L.2 inverse XYB -> linear sRGB, then primaries
+    //     conversion and the signalled transfer function.
+    //   * `!xyb_encoded && do_ycbcr`: apply L.3 Y'CbCr -> R'G'B' (already in
+    //     the signalled transfer space).
+    //   * `!xyb_encoded && !do_ycbcr`: IDCT samples are already directly in
+    //     `metadata.colour_encoding` (e.g. 3-component Adobe RGB JPEG VarDCT)
+    //     with no colour transform, offset, or transfer function to apply.
+    if metadata.xyb_encoded {
         render::to_linear_srgb(&mut planes, &opsin_inverse(metadata));
         apply_transfer_function(&mut planes, metadata)?;
+    } else if header.do_ycbcr {
+        render::ycbcr_to_rgb(&mut planes);
     }
 
     Ok((assemble_float(planes, extra, metadata, geometry)?, pre_ct))
@@ -5249,28 +5891,106 @@ fn opsin_inverse(metadata: &ImageMetadata) -> OpsinInverse {
     )
 }
 
-/// Applies the signalled transfer function to L.2.2's linear-light output.
+/// Sanitizes `tone_mapping.intensity_target` against non-positive or non-finite
+/// values, falling back to the 255-nit nominal default (18181-1 E.3 / L.2.2).
+fn sanitized_intensity_target(intensity_target: f32) -> f32 {
+    if intensity_target.is_finite() && intensity_target > 0.0 {
+        intensity_target
+    } else {
+        jpxl_core::color::NOMINAL_INTENSITY_TARGET
+    }
+}
+
+/// Inverse of [`jpxl_core::color::linear_to_rec709`] (ITU-R BT.709-6 EOTF),
+/// honoring [`jpxl_core::color::NEGATIVES_TAKE_THE_LINEAR_SEGMENT`] entry 1.
+fn rec709_to_linear(v: f32) -> f32 {
+    const THRESH: f32 = 4.5 * 0.018;
+    if jpxl_core::color::NEGATIVES_TAKE_THE_LINEAR_SEGMENT[1] && v < THRESH {
+        return v / 4.5;
+    }
+    let a = v.abs();
+    let decoded = if a < THRESH {
+        a / 4.5
+    } else {
+        ((a + 0.099) / 1.099).powf(1.0 / 0.45)
+    };
+    if v < 0.0 { -decoded } else { decoded }
+}
+
+/// Applies the inverse HLG OOTF + HLG OETF (18181-1 §E.2 NOTE 4, ITU-R BT.2100
+/// Table 5) to display-referred linear RGB planes in place (`1.0 =
+/// intensity_target` nits -> non-linear HLG signal in `[0, 1]`).
+fn apply_hlg_inverse_ootf_and_oetf(
+    planes: &mut crate::vardct::render::ColourPlanes,
+    intensity_target: f32,
+) {
+    let gamma = f64::from(jpxl_core::color::hlg_system_gamma(intensity_target));
+    let inv_gamma_m1 = (1.0 / gamma) - 1.0;
+
+    let map_band = |r: &mut [f32], g: &mut [f32], b: &mut [f32]| {
+        for ((rp, gp), bp) in r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut()) {
+            let (rd, gd, bd) = (*rp, *gp, *bp);
+            let yd = 0.2627 * f64::from(rd) + 0.6780 * f64::from(gd) + 0.0593 * f64::from(bd);
+            if yd <= 0.0 || yd.is_nan() {
+                *rp = 0.0;
+                *gp = 0.0;
+                *bp = 0.0;
+                continue;
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "intentional f64-to-f32 narrowing of positive HLG inverse OOTF scale"
+            )]
+            let scale = yd.powf(inv_gamma_m1) as f32;
+            *rp = jpxl_core::color::hlg_oetf(rd * scale);
+            *gp = jpxl_core::color::hlg_oetf(gd * scale);
+            *bp = jpxl_core::color::hlg_oetf(bd * scale);
+        }
+    };
+
+    let first_len = planes.planes.first().map_or(0, Vec::len);
+    let workers = crate::parallel::worker_count(
+        planes.planes.iter().map(Vec::len).sum(),
+        crate::parallel::MIN_MAP_SAMPLES_PER_WORKER,
+    );
+    if !planes.planes.iter().all(|p| p.len() == first_len) {
+        let [r, g, b] = &mut planes.planes;
+        map_band(r, g, b);
+        return;
+    }
+    let sample_bands = crate::parallel::bands(first_len, workers);
+    let band_len = sample_bands.first().map_or(0, |band| band.len());
+    if sample_bands.len() <= 1 || band_len == 0 {
+        let [r, g, b] = &mut planes.planes;
+        map_band(r, g, b);
+        return;
+    }
+    std::thread::scope(|scope| {
+        let [c0, c1, c2] = planes.planes.each_mut().map(|p| p.chunks_mut(band_len));
+        for ((b0, b1), b2) in c0.zip(c1).zip(c2) {
+            scope.spawn(move || map_band(b0, b1, b2));
+        }
+    });
+}
+
+/// Applies the signalled primaries conversion and transfer function to L.2.2's
+/// linear-light sRGB (D65) output.
 ///
 /// # Which colour space the output is in
 ///
-/// L.2.2 produces **linear** light. 18181-3 §4.2 compares samples "in the
-/// colour space specified by the reference ICC profile", and for the
-/// conformance corpus that profile is exactly the codestream's own signalled
-/// encoding: `bike_5` signals `k709` and ships a BT.709 `reference.icc`,
-/// `opsin_inverse` signals `kSRGB` and ships an sRGB one. So the decoder's
-/// output space is the signalled encoding, and this function is the step that
-/// gets there.
+/// L.2.2 produces **linear** light in sRGB primaries with D65 white point (`1.0
+/// = intensity_target` nits). 18181-3 §4.2 compares samples "in the colour
+/// space specified by the reference ICC profile", and for the conformance
+/// corpus that profile is exactly the codestream's own signalled encoding:
+/// `bike_5` signals `k709` and ships a BT.709 `reference.icc`, `opsin_inverse`
+/// signals `kSRGB` and ships an sRGB one. So the decoder's output space is the
+/// signalled encoding, and this function is the step that gets there.
 ///
 /// The exception is `want_icc`. Clause 4's note is explicit: when
 /// `xyb_encoded` is set, `colour_encoding`, `bit_depth` and any embedded ICC
 /// profile are **suggestions** about what to do after the conversion to linear
 /// sRGB — so with `want_icc` there is no signalled enumerated encoding to
-/// convert to, and the output stays linear. The corpus confirms it: the
-/// `grayscale` cases set `want_icc` and their `reference.icc` is a linear grey
-/// profile, while their `original.icc` is an unrelated Adobe printer profile.
-///
-/// Only sRGB, BT.709, a plain gamma and the identity are implemented — PQ,
-/// HLG and DCI are refused rather than approximated.
+/// convert to, and the output stays linear.
 fn apply_transfer_function(
     planes: &mut crate::vardct::render::ColourPlanes,
     metadata: &ImageMetadata,
@@ -5282,23 +6002,61 @@ fn apply_transfer_function(
     if ce.want_icc {
         return Ok(());
     }
-    // L.2.2 hands back sRGB primaries at D65. Anything else needs a chromatic
-    // adaptation the decoder does not implement.
-    if !ce.is_grey() && ce.primaries != Primaries::KSrgb {
-        return Err(unsupported("non-sRGB primaries", "18181-1 L.2.2"));
-    }
     if ce.white_point != WhitePoint::KD65 {
         return Err(unsupported("a non-D65 white point", "18181-1 L.2.2"));
     }
+    // L.2.2 hands back linear sRGB (D65). Convert to BT.2100 or Display P3
+    // primaries when signalled.
+    if !ce.is_grey() {
+        match ce.primaries {
+            Primaries::KSrgb => {}
+            Primaries::K2100 => {
+                crate::vardct::render::apply_3x3_matrix_colour_planes(
+                    planes,
+                    &jpxl_core::color::SRGB_TO_BT2020,
+                );
+            }
+            Primaries::KP3 => {
+                crate::vardct::render::apply_3x3_matrix_colour_planes(
+                    planes,
+                    &jpxl_core::color::SRGB_TO_P3,
+                );
+            }
+            _ => {
+                return Err(unsupported(
+                    "primaries other than sRGB, BT.2100 or P3",
+                    "18181-1 L.2.2",
+                ));
+            }
+        }
+    }
 
-    let map: fn(f32) -> f32 = match ce.tf {
+    match ce.tf {
         CustomTransferFunction::Enumerated(TransferFunction::KSrgb) => {
-            jpxl_core::color::linear_to_srgb
+            crate::vardct::render::map_plane_slices(planes, jpxl_core::color::linear_to_srgb_slice);
+            Ok(())
         }
         CustomTransferFunction::Enumerated(TransferFunction::K709) => {
-            jpxl_core::color::linear_to_rec709
+            crate::vardct::render::map_plane_slices(
+                planes,
+                jpxl_core::color::linear_to_rec709_slice,
+            );
+            Ok(())
         }
-        CustomTransferFunction::Enumerated(TransferFunction::KLinear) => return Ok(()),
+        CustomTransferFunction::Enumerated(TransferFunction::KLinear) => Ok(()),
+        CustomTransferFunction::Enumerated(TransferFunction::KPq) => {
+            let target = sanitized_intensity_target(metadata.tone_mapping.intensity_target);
+            let scale = target / jpxl_core::color::PQ_MAX_NITS;
+            crate::vardct::render::map_planes(planes, move |v| {
+                jpxl_core::color::pq_oetf(v * scale)
+            });
+            Ok(())
+        }
+        CustomTransferFunction::Enumerated(TransferFunction::KHlg) => {
+            let target = sanitized_intensity_target(metadata.tone_mapping.intensity_target);
+            apply_hlg_inverse_ootf_and_oetf(planes, target);
+            Ok(())
+        }
         CustomTransferFunction::Gamma(gamma) => {
             // E.7: gamma is the OETF exponent scaled by 10^7.
             let exponent = f64::from(gamma) / 1e7;
@@ -5310,18 +6068,13 @@ fn apply_transfer_function(
             crate::vardct::render::map_planes(planes, |v| {
                 jpxl_core::color::linear_to_gamma(v, exponent)
             });
-            return Ok(());
+            Ok(())
         }
-        _ => {
-            return Err(unsupported(
-                "a transfer function other than sRGB, BT.709, linear or gamma",
-                "18181-1 E.6",
-            ));
-        }
-    };
-
-    crate::vardct::render::map_planes(planes, map);
-    Ok(())
+        _ => Err(unsupported(
+            "a transfer function other than sRGB, BT.709, linear, PQ, HLG or gamma",
+            "18181-1 E.6",
+        )),
+    }
 }
 
 /// Quantizes one sample to an integer on the `[0, max]` scale.
@@ -5501,6 +6254,8 @@ fn assemble_float_at(
         num_colour_channels: num_colour,
         icc_profile: None,
         float_planes: Some(float_planes),
+        colour_encoding: metadata.colour_encoding,
+        tone_mapping: metadata.tone_mapping,
     })
 }
 
@@ -5574,6 +6329,8 @@ mod tests {
             }],
             icc_profile: None,
             float_planes: None,
+            colour_encoding: crate::headers::colour::ColourEncoding::default(),
+            tone_mapping: crate::headers::colour::ToneMapping::default(),
         };
         assert_eq!(image.interleaved_colour(), vec![0u16, 255]);
     }
@@ -5775,6 +6532,8 @@ mod tests {
                 height: h,
                 samples: floats,
             }]),
+            colour_encoding: crate::headers::colour::ColourEncoding::default(),
+            tone_mapping: crate::headers::colour::ToneMapping::default(),
         };
         let limits = Limits::default();
         let mut guard = AllocGuard::new(&limits);
@@ -5814,6 +6573,8 @@ mod tests {
             }],
             icc_profile: None,
             float_planes: None,
+            colour_encoding: crate::headers::colour::ColourEncoding::default(),
+            tone_mapping: crate::headers::colour::ToneMapping::default(),
         };
         let limits = Limits::default();
         let mut guard = AllocGuard::new(&limits);
@@ -5995,5 +6756,427 @@ mod tests {
             .expect("first float sample");
         let want_clamped = 128.0_f32 / 255.0_f32;
         assert_eq!(clamped_val, want_clamped);
+    }
+
+    // -----------------------------------------------------------------
+    // Task 2: HDR transfer functions + opt-in display tone mapping
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn tone_map_to_srgb_pq_bt2020_rolls_off_highlights_preserves_knee_and_alpha() {
+        use crate::headers::colour::{ColourEncoding, CustomTransferFunction, ToneMapping};
+        use crate::headers::enums::{ColourSpace, Primaries, TransferFunction, WhitePoint};
+        use jpxl_core::color::{linear_to_srgb, pq_oetf_nits};
+        use jpxl_core::tone_map::{DisplayToneMapOptions, ToneMapMethod};
+
+        // 5 pixels:
+        //   0: black (0 nits)
+        //   1: neutral 50 nits (below 100-nit `linear_below` knee -> exact 50/250 = 0.2 linear)
+        //   2: neutral 500 nits (compressed smoothly into (0.2, 1.0))
+        //   3: neutral 1000 nits (peak white -> 1.0)
+        //   4: saturated BT.2020 green at 400 nits (out-of-sRGB-gamut -> softly compressed)
+        let nits_rgb = [
+            [0.0f32, 0.0, 0.0],
+            [50.0, 50.0, 50.0],
+            [500.0, 500.0, 500.0],
+            [1000.0, 1000.0, 1000.0],
+            [0.0, 400.0, 0.0],
+        ];
+        let mut r = Vec::new();
+        let mut g = Vec::new();
+        let mut b = Vec::new();
+        for [rn, gn, bn] in nits_rgb {
+            r.push(pq_oetf_nits(rn));
+            g.push(pq_oetf_nits(gn));
+            b.push(pq_oetf_nits(bn));
+        }
+        let alpha_i = vec![0i32, 64, 128, 192, 255];
+        let alpha_f: Vec<f32> = alpha_i.iter().map(|&v| v as f32 / 255.0).collect();
+
+        let img = DecodedImage {
+            width: 5,
+            height: 1,
+            planes: vec![
+                Plane {
+                    width: 5,
+                    height: 1,
+                    bits_per_sample: 16,
+                    samples: vec![0; 5],
+                },
+                Plane {
+                    width: 5,
+                    height: 1,
+                    bits_per_sample: 16,
+                    samples: vec![0; 5],
+                },
+                Plane {
+                    width: 5,
+                    height: 1,
+                    bits_per_sample: 16,
+                    samples: vec![0; 5],
+                },
+                Plane {
+                    width: 5,
+                    height: 1,
+                    bits_per_sample: 8,
+                    samples: alpha_i.clone(),
+                },
+            ],
+            num_colour_channels: 3,
+            icc_profile: None,
+            float_planes: Some(vec![
+                FloatPlane {
+                    width: 5,
+                    height: 1,
+                    samples: r,
+                },
+                FloatPlane {
+                    width: 5,
+                    height: 1,
+                    samples: g,
+                },
+                FloatPlane {
+                    width: 5,
+                    height: 1,
+                    samples: b,
+                },
+                FloatPlane {
+                    width: 5,
+                    height: 1,
+                    samples: alpha_f.clone(),
+                },
+            ]),
+            colour_encoding: ColourEncoding {
+                all_default: false,
+                want_icc: false,
+                colour_space: ColourSpace::KRgb,
+                white_point: WhitePoint::KD65,
+                primaries: Primaries::K2100,
+                tf: CustomTransferFunction::Enumerated(TransferFunction::KPq),
+                ..ColourEncoding::default()
+            },
+            tone_mapping: ToneMapping {
+                intensity_target: 1000.0,
+                min_nits: 0.0,
+                relative_to_max_display: false,
+                linear_below: 100.0,
+            },
+        };
+
+        for method in [
+            ToneMapMethod::Rec2408,
+            ToneMapMethod::Reinhard,
+            ToneMapMethod::Hable,
+        ] {
+            let mapped = img
+                .tone_map_to_srgb(DisplayToneMapOptions {
+                    display_nits: 250.0,
+                    method,
+                    preserve_hue: true,
+                })
+                .expect("PQ BT.2020 tone map");
+
+            assert_eq!(mapped.colour_encoding().primaries, Primaries::KSrgb);
+            assert_eq!(
+                mapped.colour_encoding().tf,
+                CustomTransferFunction::Enumerated(TransferFunction::KSrgb)
+            );
+            assert_eq!(mapped.tone_mapping().intensity_target, 250.0);
+            assert_eq!(mapped.planes[0].bits_per_sample, 16);
+            // Alpha channel preserved untouched.
+            assert_eq!(mapped.planes[3].samples, alpha_i);
+            let fp = mapped.float_planes.as_ref().expect("float planes");
+            assert_eq!(fp[3].samples, alpha_f);
+
+            // Pixel 0: black -> 0.0.
+            assert_eq!(fp[0].samples[0], 0.0);
+            // Pixel 1: 50 nits (< 100-nit knee) -> exact linear 50/250 = 0.2 -> sRGB.
+            let want_50 = linear_to_srgb(50.0 / 250.0);
+            assert!(
+                (fp[0].samples[1] - want_50).abs() < 2e-4,
+                "{method:?}: 50-nit knee drifted: got {} want {want_50}",
+                fp[0].samples[1]
+            );
+            // Highlight roll-off is strictly monotonic: 50 < 500 < 1000 nits, peak == 1.0.
+            assert!(fp[0].samples[2] > fp[0].samples[1] && fp[0].samples[2] < 1.0);
+            assert!(
+                (fp[0].samples[3] - 1.0).abs() < 1e-4,
+                "{method:?}: peak white = {}",
+                fp[0].samples[3]
+            );
+            assert_eq!(mapped.planes[0].samples[3], 65535);
+            // Pixel 4: BT.2020 saturated green softly compressed into [0, 1] sRGB.
+            let (gr, gg, gb) = (fp[0].samples[4], fp[1].samples[4], fp[2].samples[4]);
+            assert!(
+                (0.0..=1.0).contains(&gr) && (0.0..=1.0).contains(&gg) && (0.0..=1.0).contains(&gb)
+            );
+            assert!(
+                gg > gr && gg > gb,
+                "{method:?}: green dominance lost ({gr}, {gg}, {gb})"
+            );
+        }
+    }
+
+    #[test]
+    fn tone_map_to_srgb_hlg_modular_and_linear_p3_float() {
+        use crate::headers::colour::{ColourEncoding, CustomTransferFunction, ToneMapping};
+        use crate::headers::enums::{ColourSpace, Primaries, TransferFunction, WhitePoint};
+        use jpxl_core::color::hlg_oetf;
+        use jpxl_core::tone_map::DisplayToneMapOptions;
+
+        // 10-bit modular integer-only HLG image (no `float_planes`).
+        let hlg_vals = [0.0f32, hlg_oetf(0.1), hlg_oetf(0.5), hlg_oetf(1.0)];
+        let q10: Vec<i32> = hlg_vals
+            .iter()
+            .map(|&v| (v * 1023.0).round() as i32)
+            .collect();
+        let hlg_img = DecodedImage {
+            width: 4,
+            height: 1,
+            planes: vec![
+                Plane {
+                    width: 4,
+                    height: 1,
+                    bits_per_sample: 10,
+                    samples: q10.clone(),
+                },
+                Plane {
+                    width: 4,
+                    height: 1,
+                    bits_per_sample: 10,
+                    samples: q10.clone(),
+                },
+                Plane {
+                    width: 4,
+                    height: 1,
+                    bits_per_sample: 10,
+                    samples: q10,
+                },
+            ],
+            num_colour_channels: 3,
+            icc_profile: None,
+            float_planes: None,
+            colour_encoding: ColourEncoding {
+                all_default: false,
+                want_icc: false,
+                colour_space: ColourSpace::KRgb,
+                white_point: WhitePoint::KD65,
+                primaries: Primaries::K2100,
+                tf: CustomTransferFunction::Enumerated(TransferFunction::KHlg),
+                ..ColourEncoding::default()
+            },
+            tone_mapping: ToneMapping {
+                intensity_target: 1000.0,
+                ..ToneMapping::default()
+            },
+        };
+        let mapped_hlg = hlg_img
+            .tone_map_to_srgb(DisplayToneMapOptions::default())
+            .expect("HLG tone map");
+        assert_eq!(mapped_hlg.planes[0].bits_per_sample, 10);
+        let fp = mapped_hlg.float_planes.as_ref().expect("float planes");
+        assert_eq!(fp[0].samples[0], 0.0);
+        assert!(fp[0].samples[1] > 0.0 && fp[0].samples[1] < fp[0].samples[2]);
+        assert!(fp[0].samples[2] < fp[0].samples[3]);
+        assert!((fp[0].samples[3] - 1.0).abs() < 1e-3);
+
+        // 32-bit float Linear Display P3 HDR -> clamped to 16-bit integer output.
+        let lin_img = DecodedImage {
+            width: 2,
+            height: 1,
+            planes: vec![
+                Plane {
+                    width: 2,
+                    height: 1,
+                    bits_per_sample: 32,
+                    samples: vec![0, 0],
+                };
+                3
+            ],
+            num_colour_channels: 3,
+            icc_profile: None,
+            float_planes: Some(vec![
+                FloatPlane {
+                    width: 2,
+                    height: 1,
+                    samples: vec![0.0, 1.0],
+                },
+                FloatPlane {
+                    width: 2,
+                    height: 1,
+                    samples: vec![0.25, 1.0],
+                },
+                FloatPlane {
+                    width: 2,
+                    height: 1,
+                    samples: vec![0.0, 1.0],
+                },
+            ]),
+            colour_encoding: ColourEncoding {
+                all_default: false,
+                want_icc: false,
+                colour_space: ColourSpace::KRgb,
+                white_point: WhitePoint::KD65,
+                primaries: Primaries::KP3,
+                tf: CustomTransferFunction::Enumerated(TransferFunction::KLinear),
+                ..ColourEncoding::default()
+            },
+            tone_mapping: ToneMapping {
+                intensity_target: 4000.0,
+                ..ToneMapping::default()
+            },
+        };
+        let mapped_lin = lin_img
+            .tone_map_to_srgb(DisplayToneMapOptions::default())
+            .expect("Linear P3 tone map");
+        assert_eq!(mapped_lin.planes[0].bits_per_sample, 16);
+        assert_eq!(mapped_lin.planes[0].samples[1], 65535);
+    }
+
+    #[test]
+    fn tone_map_to_srgb_sdr_pass_through_is_identity() {
+        use crate::headers::colour::{ColourEncoding, ToneMapping};
+        use jpxl_core::tone_map::DisplayToneMapOptions;
+
+        let samples_u8 = [
+            vec![0, 32, 128, 255],
+            vec![10, 64, 180, 255],
+            vec![20, 96, 220, 255],
+        ];
+        let img = DecodedImage {
+            width: 4,
+            height: 1,
+            planes: samples_u8
+                .iter()
+                .map(|s| Plane {
+                    width: 4,
+                    height: 1,
+                    bits_per_sample: 8,
+                    samples: s.clone(),
+                })
+                .collect(),
+            num_colour_channels: 3,
+            icc_profile: None,
+            float_planes: None,
+            colour_encoding: ColourEncoding::default(),
+            tone_mapping: ToneMapping::default(), // 255 nits
+        };
+        let mapped = img
+            .tone_map_to_srgb(DisplayToneMapOptions {
+                display_nits: 255.0,
+                ..DisplayToneMapOptions::default()
+            })
+            .expect("SDR pass-through");
+        for (c, want) in samples_u8.iter().enumerate() {
+            assert_eq!(mapped.planes[c].samples, *want, "channel {c} drifted");
+        }
+    }
+
+    #[test]
+    fn apply_transfer_function_roundtrips_pq_and_hlg_bt2100() {
+        use crate::headers::colour::{ColourEncoding, CustomTransferFunction, ToneMapping};
+        use crate::headers::enums::{ColourSpace, Primaries, TransferFunction, WhitePoint};
+        use jpxl_core::color::{BT2020_TO_SRGB, SRGB_TO_BT2020, apply_3x3_matrix};
+        use jpxl_core::tone_map::DisplayToneMapOptions;
+
+        // Round-trip linear sRGB (1000-nit peak) -> BT.2100 PQ/HLG via
+        // `apply_transfer_function` -> linear sRGB via `tone_map_to_srgb` with
+        // `display_nits == 1000.0` (pass-through).
+        for tf in [TransferFunction::KPq, TransferFunction::KHlg] {
+            let mut planes = crate::vardct::render::ColourPlanes {
+                width: 3,
+                height: 1,
+                planes: [
+                    vec![0.0, 0.25, 1.0],
+                    vec![0.0, 0.50, 1.0],
+                    vec![0.0, 0.10, 1.0],
+                ],
+            };
+            let meta = ImageMetadata {
+                colour_encoding: ColourEncoding {
+                    all_default: false,
+                    want_icc: false,
+                    colour_space: ColourSpace::KRgb,
+                    white_point: WhitePoint::KD65,
+                    primaries: Primaries::K2100,
+                    tf: CustomTransferFunction::Enumerated(tf),
+                    ..ColourEncoding::default()
+                },
+                tone_mapping: ToneMapping {
+                    intensity_target: 1000.0,
+                    ..ToneMapping::default()
+                },
+                ..ImageMetadata::default()
+            };
+            let orig = planes.planes.clone();
+            apply_transfer_function(&mut planes, &meta).expect("HDR transfer function");
+
+            // Sanity: BT2020 matrix round-trip identity check.
+            let m = apply_3x3_matrix(
+                &BT2020_TO_SRGB,
+                apply_3x3_matrix(&SRGB_TO_BT2020, [0.25, 0.5, 0.1]),
+            );
+            assert!((m[0] - 0.25).abs() < 1e-5);
+
+            let img = DecodedImage {
+                width: 3,
+                height: 1,
+                planes: vec![
+                    Plane {
+                        width: 3,
+                        height: 1,
+                        bits_per_sample: 16,
+                        samples: vec![0; 3],
+                    };
+                    3
+                ],
+                num_colour_channels: 3,
+                icc_profile: None,
+                float_planes: Some(
+                    planes
+                        .planes
+                        .into_iter()
+                        .map(|samples| FloatPlane {
+                            width: 3,
+                            height: 1,
+                            samples,
+                        })
+                        .collect(),
+                ),
+                colour_encoding: meta.colour_encoding,
+                tone_mapping: meta.tone_mapping,
+            };
+            let round = img
+                .tone_map_to_srgb(DisplayToneMapOptions {
+                    display_nits: 1000.0,
+                    ..DisplayToneMapOptions::default()
+                })
+                .expect("round-trip to 1000-nit sRGB");
+            let fp = round.float_planes.as_ref().expect("float planes");
+            for (c, want_plane) in orig.iter().enumerate() {
+                for (px, &orig_val) in want_plane.iter().enumerate() {
+                    let want = jpxl_core::color::linear_to_srgb(orig_val);
+                    assert!(
+                        (fp[c].samples[px] - want).abs() < 1e-4,
+                        "{tf:?} px {px} c {c}: got {} want {want}",
+                        fp[c].samples[px]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_supported_vardct_accepts_non_xyb_non_ycbcr_rgb() {
+        let header = FrameHeader {
+            encoding: Encoding::VarDct,
+            do_ycbcr: false,
+            ..FrameHeader::default()
+        };
+        let meta = ImageMetadata {
+            xyb_encoded: false,
+            ..ImageMetadata::default()
+        };
+        assert!(check_supported_vardct(&header, &meta).is_ok());
     }
 }

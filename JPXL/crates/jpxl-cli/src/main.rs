@@ -105,6 +105,10 @@ Decode options:
     --reconstruct-jpeg            Require byte-exact JPEG-1 bitstream reconstruction
                                   from a Part 2 `jbrd` box (automatic when writing
                                   `.jpg`/`.jpeg` from a container carrying `jbrd`)
+    --tone-map [method]           Opt-in HDR-to-sRGB display tone mapping:
+                                  rec2408 (default), reinhard, or hable
+    --display-nits <N>            Target display peak luminance in nits for
+                                  tone mapping (default 250; implies --tone-map)
 
     --quality is a minimum SSIMULACRA2 score (0..100, 100 = lossless), not a
     distance: cjxl's -d targets butteraugli, a different (and inverted) scale.
@@ -168,10 +172,14 @@ Routing and metric selection:
                                   (default, `ssimulacra2-jpxl-2`) or hybrid
                                   (`jpxl-hybrid-perceptual-1`, adding scale-0
                                   locally-masked L8 edge-ringing pooling).
-    --text-routing                Experimental: on census-sparse text/UI/line-
-                                  art sources, also price colour-reduced
-                                  lossless Modular candidates and emit the
-                                  smallest stream holding the requested score.
+    --text-routing                On census-sparse text/UI/line-art sources,
+                                  also price colour-reduced lossless Modular
+                                  candidates and emit the smallest stream
+                                  holding the requested score (enabled by
+                                  default on `--quality`; accepted explicitly
+                                  for compatibility).
+    --no-text-routing             Disable text/UI routed Modular candidates and
+                                  force VarDCT on `--quality`.
 
 Quantization and allocation research controls:
     --aq-mode <mode>              Per-block HF allocation: off (target-rate
@@ -370,6 +378,25 @@ fn cmd_info(args: &[String]) -> u8 {
 }
 
 /// `jpxl decode [opts] <in.jxl> <out>`: decode to a common raster format.
+fn parse_tone_map_method(name: &str) -> Option<jpxl::ToneMapMethod> {
+    match name {
+        "rec2408" => Some(jpxl::ToneMapMethod::Rec2408),
+        "reinhard" => Some(jpxl::ToneMapMethod::Reinhard),
+        "hable" => Some(jpxl::ToneMapMethod::Hable),
+        _ => None,
+    }
+}
+
+fn parse_display_nits(raw: &str) -> Result<f32, &'static str> {
+    let value = raw
+        .parse::<f32>()
+        .map_err(|_| "`--display-nits` needs a positive, finite luminance in nits")?;
+    if !(value.is_finite() && value > 0.0) {
+        return Err("`--display-nits` needs a positive, finite luminance in nits");
+    }
+    Ok(value)
+}
+
 fn cmd_decode(args: &[String]) -> u8 {
     let mut format = None;
     let mut background = None;
@@ -377,6 +404,8 @@ fn cmd_decode(args: &[String]) -> u8 {
     let mut want_preview = false;
     let mut all_frames = false;
     let mut reconstruct_jpeg = false;
+    let mut tone_map_method: Option<jpxl::ToneMapMethod> = None;
+    let mut display_nits: Option<f32> = None;
     let mut positional = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -417,12 +446,70 @@ fn cmd_decode(args: &[String]) -> u8 {
             "--preview" => want_preview = true,
             "--all-frames" => all_frames = true,
             "--reconstruct-jpeg" => reconstruct_jpeg = true,
+            "--tone-map" => {
+                // Method is optional: consume the next token only when it
+                // names an operator; otherwise select `rec2408` and leave the
+                // token (e.g. a path or another flag) for the parser.
+                let mut peek = rest.clone();
+                if let Some(method) = peek.next().and_then(|v| parse_tone_map_method(v.as_str())) {
+                    tone_map_method = Some(method);
+                    rest = peek;
+                } else {
+                    tone_map_method = Some(jpxl::ToneMapMethod::Rec2408);
+                }
+            }
+            "--display-nits" => {
+                let Some(raw) = rest.next() else {
+                    fail("`--display-nits` needs a positive, finite luminance in nits");
+                    return EXIT_ERROR;
+                };
+                match parse_display_nits(raw) {
+                    Ok(value) => display_nits = Some(value),
+                    Err(error) => {
+                        fail(error);
+                        return EXIT_ERROR;
+                    }
+                }
+            }
             other if other.starts_with('-') && other != "-" => {
-                fail(&format!("unknown `decode` option `{other}`"));
-                return EXIT_ERROR;
+                if let Some(value) = other.strip_prefix("--tone-map=") {
+                    let Some(method) = parse_tone_map_method(value) else {
+                        fail("`--tone-map` needs one of: rec2408, reinhard, hable");
+                        return EXIT_ERROR;
+                    };
+                    tone_map_method = Some(method);
+                } else if let Some(raw) = other.strip_prefix("--display-nits=") {
+                    match parse_display_nits(raw) {
+                        Ok(value) => display_nits = Some(value),
+                        Err(error) => {
+                            fail(error);
+                            return EXIT_ERROR;
+                        }
+                    }
+                } else {
+                    fail(&format!("unknown `decode` option `{other}`"));
+                    return EXIT_ERROR;
+                }
             }
             _ => positional.push(arg),
         }
+    }
+
+    let tone_mapping = match (tone_map_method, display_nits) {
+        (None, None) => None,
+        (method, nits) => {
+            let defaults = jpxl::DisplayToneMapOptions::default();
+            Some(jpxl::DisplayToneMapOptions {
+                method: method.unwrap_or(defaults.method),
+                display_nits: nits.unwrap_or(defaults.display_nits),
+                preserve_hue: defaults.preserve_hue,
+            })
+        }
+    };
+
+    if reconstruct_jpeg && tone_mapping.is_some() {
+        fail("`--tone-map` / `--display-nits` cannot be combined with `--reconstruct-jpeg`");
+        return EXIT_ERROR;
     }
 
     let mode_count = u8::from(frame_index.is_some())
@@ -446,6 +533,7 @@ fn cmd_decode(args: &[String]) -> u8 {
             output_dir.as_str(),
             format.unwrap_or(image_io::RasterFormat::Png),
             background,
+            tone_mapping,
         );
     }
 
@@ -479,6 +567,7 @@ fn cmd_decode(args: &[String]) -> u8 {
         && frame_index.is_none()
         && !want_preview
         && !all_frames
+        && tone_mapping.is_none()
         && inferred_format == Some(image_io::RasterFormat::Jpeg)
         && jpxl_decode::container::is_container(&bytes)
         && {
@@ -515,8 +604,13 @@ fn cmd_decode(args: &[String]) -> u8 {
         }
     }
 
+    let decoder = match tone_mapping {
+        Some(opts) => jpxl::Decoder::new().with_tone_mapping(opts),
+        None => jpxl::Decoder::new(),
+    };
+
     let image = if want_preview {
-        match jpxl::decode_preview(&bytes) {
+        match decoder.decode_preview(&bytes) {
             Ok(Some(image)) => image,
             Ok(None) => {
                 fail(&format!("{input}: image has no embedded preview frame"));
@@ -528,7 +622,7 @@ fn cmd_decode(args: &[String]) -> u8 {
             }
         }
     } else if let Some(requested) = frame_index {
-        let mut decoder = match jpxl::frames(&bytes) {
+        let mut frames = match decoder.frames(&bytes) {
             Ok(decoder) => decoder,
             Err(err) => {
                 fail(&format!("{input}: {err}"));
@@ -538,7 +632,7 @@ fn cmd_decode(args: &[String]) -> u8 {
         let mut current = 0u32;
         let mut found = None;
         loop {
-            match decoder.next_frame() {
+            match frames.next_frame() {
                 Ok(Some(frame)) => {
                     if current == requested {
                         found = Some(frame.image);
@@ -564,7 +658,7 @@ fn cmd_decode(args: &[String]) -> u8 {
             }
         }
     } else {
-        match jpxl::decode(&bytes) {
+        match decoder.decode(&bytes) {
             Ok(image) => image,
             Err(jpxl::Error::Decode(jpxl::DecodeError::MultipleFrames)) => {
                 fail(&format!(
@@ -642,6 +736,7 @@ fn cmd_decode_all_frames(
     output_dir: &str,
     format: image_io::RasterFormat,
     background: Option<image_io::Background>,
+    tone_mapping: Option<jpxl::DisplayToneMapOptions>,
 ) -> u8 {
     let bytes = match read_path(input) {
         Ok(bytes) => bytes,
@@ -671,7 +766,11 @@ fn cmd_decode_all_frames(
         return EXIT_ERROR;
     }
 
-    let mut decoder = match jpxl::frames(&bytes) {
+    let jxl_decoder = match tone_mapping {
+        Some(opts) => jpxl::Decoder::new().with_tone_mapping(opts),
+        None => jpxl::Decoder::new(),
+    };
+    let mut decoder = match jxl_decoder.frames(&bytes) {
         Ok(decoder) => decoder,
         Err(err) => {
             fail(&format!("{input}: {err}"));
@@ -826,8 +925,8 @@ fn cmd_encode(args: &[String]) -> u8 {
     // What `--quality` emits when the bounded search cannot verify the score;
     // `Refuse` (fail, write nothing) unless `--quality-fallback` says otherwise.
     let mut quality_fallback = jpxl::QualityFallback::Refuse;
-    // Experimental text/UI routed candidate competition (`--text-routing`).
-    let mut text_routing = false;
+    // Text/UI routed candidate competition (default on; opt out with `--no-text-routing`).
+    let mut text_routing = true;
     // Lossless JPEG-1 bitstream recompression (`--lossless-jpeg`).
     let mut lossless_jpeg = false;
     // Perceptual metric for `--quality` (`--perceptual-metric`).
@@ -884,6 +983,7 @@ fn cmd_encode(args: &[String]) -> u8 {
             "--lossy" => quality = Some(None),
             "--lossless-jpeg" => lossless_jpeg = true,
             "--text-routing" => text_routing = true,
+            "--no-text-routing" => text_routing = false,
             "--perceptual-metric" => {
                 let Some(mode) = rest.next() else {
                     fail("`--perceptual-metric` needs `ssimulacra2` or `hybrid`");

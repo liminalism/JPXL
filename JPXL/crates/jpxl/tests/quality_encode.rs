@@ -495,13 +495,13 @@ fn text_routing_replaces_vardct_with_a_smaller_exact_candidate() {
         .with_ssimulacra2_score(85.0)
         .unwrap()
         .with_quality_fallback(QualityFallback::BestEffort)
+        .with_text_routing(false)
         .encode_rgb8_reported(w, h, &rgb)
         .expect("base encode");
     let routed = Encoder::new()
         .with_ssimulacra2_score(85.0)
         .unwrap()
         .with_quality_fallback(QualityFallback::BestEffort)
-        .with_text_routing(true)
         .encode_rgb8_reported(w, h, &rgb)
         .expect("routed encode");
     let base_report = perceptual(&base.1);
@@ -543,17 +543,17 @@ fn text_routing_leaves_a_photographic_frame_byte_identical() {
         .with_ssimulacra2_score(80.0)
         .unwrap()
         .with_quality_fallback(QualityFallback::BestEffort)
+        .with_text_routing(false)
         .encode_rgb8_reported(w, h, &rgb)
         .expect("plain encode");
-    let flagged = Encoder::new()
+    let routed_default = Encoder::new()
         .with_ssimulacra2_score(80.0)
         .unwrap()
         .with_quality_fallback(QualityFallback::BestEffort)
-        .with_text_routing(true)
         .encode_rgb8_reported(w, h, &rgb)
-        .expect("flagged encode");
+        .expect("default-routed encode");
     assert_eq!(
-        plain.0, flagged.0,
+        plain.0, routed_default.0,
         "classifier-negative output must not move"
     );
 }

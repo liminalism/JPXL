@@ -503,6 +503,21 @@ impl DesiredQuantField {
         // Re-center mean to ~0 only when the field is non-zero so global_scale
         // keeps its calibrated meaning on mixed scenes (never pushing protected
         // edges positive).
+        let smoothed_sum: f64 = smoothed.iter().map(|&v| f64::from(v)).sum();
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "mean of clamped f32 octave adjustments stays far inside f32"
+        )]
+        let smoothed_mean = (smoothed_sum / count as f64) as f32;
+        if smoothed_mean.abs() > 1e-6 {
+            for (s, &r) in smoothed.iter_mut().zip(raw.iter()) {
+                *s -= smoothed_mean;
+                if r < -0.02 {
+                    *s = s.min(0.0);
+                }
+                *s = s.clamp(-tuning.clamp, tuning.clamp);
+            }
+        }
         Self {
             width: grid.width,
             adj: smoothed.into_boxed_slice(),
@@ -814,6 +829,19 @@ mod tests {
         assert!(
             flat_masked.is_neutral(),
             "a uniform frame must stay neutral under EdgeMasked"
+        );
+        // Mean-recentering keeps EdgeMasked's average octave shift near zero
+        // so `global_scale` retains its calibrated meaning on mixed scenes.
+        let mut adj_sum = 0.0f64;
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                adj_sum += f64::from(masked.adj_at(x, y));
+            }
+        }
+        let adj_mean = adj_sum / f64::from(grid.width * grid.height);
+        assert!(
+            adj_mean.abs() < 0.05,
+            "EdgeMasked mean adjustment should be re-centered near 0, got {adj_mean}"
         );
     }
 }

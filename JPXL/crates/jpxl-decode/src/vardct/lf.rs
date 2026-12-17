@@ -121,30 +121,28 @@ const fn jpeg_upsampling_factors(code: u32) -> (u32, u32) {
     }
 }
 
-/// Per-channel subsampling shifts `(hshift, vshift)` derived from
-/// `frame_header.jpeg_upsampling` (18181-1 F.2).
-///
-/// Code `0` = `{1, 1}`, `1` = `{2, 2}`, `2` = `{2, 1}`, `3` = `{1, 2}`.
-/// Per F.2 each channel's block size is divided (rounding up) by the maximum
-/// factor across all three channels and multiplied by that channel's factor,
-/// so `hshift[c] = max_h_shift - ch_h_shift[c]` and similarly for `vshift`.
-///
-/// For standard 4:2:0 (`jpeg_upsampling == [0, 1, 0]` in `[Cb, Y, Cr]` order),
-/// this returns `([1, 0, 1], [1, 0, 1])`: Y is full resolution, Cb and Cr are
-/// subsampled 2x2.
-#[must_use]
-pub const fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u32; 3]) {
-    const fn code_shifts(code: u32) -> (u32, u32) {
-        match code {
-            1 => (1, 1),
-            2 => (1, 0),
-            3 => (0, 1),
-            _ => (0, 0),
-        }
+const fn jpeg_upsampling_code_shifts(code: u32) -> (u32, u32) {
+    match code {
+        1 => (1, 1),
+        2 => (1, 0),
+        3 => (0, 1),
+        _ => (0, 0),
     }
-    let (h0, v0) = code_shifts(jpeg_upsampling[0]);
-    let (h1, v1) = code_shifts(jpeg_upsampling[1]);
-    let (h2, v2) = code_shifts(jpeg_upsampling[2]);
+}
+
+/// Maximum horizontal/vertical raw sampling shifts `(max_h, max_v)` across all
+/// three channels of `frame_header.jpeg_upsampling` (18181-1 F.2).
+///
+/// Code `0` = `(0, 0)`, `1` = `(1, 1)`, `2` = `(1, 0)`, `3` = `(0, 1)`.
+/// Unlike `hshift.max()` / `vshift.max()`, this preserves redundant uniform
+/// `2x` sampling factors (e.g. `[3, 3, 3]` where all channels have `v_samp=2`,
+/// giving `vshift = [0, 0, 0]` but `max_v = 1`), which still pad the 8×8 block
+/// grid to multiples of `1 << max_h` / `1 << max_v` per F.2.
+#[must_use]
+pub const fn jpeg_upsampling_max_shifts(jpeg_upsampling: [u32; 3]) -> (u32, u32) {
+    let (h0, v0) = jpeg_upsampling_code_shifts(jpeg_upsampling[0]);
+    let (h1, v1) = jpeg_upsampling_code_shifts(jpeg_upsampling[1]);
+    let (h2, v2) = jpeg_upsampling_code_shifts(jpeg_upsampling[2]);
     let max_h = if h0 >= h1 {
         if h0 >= h2 { h0 } else { h2 }
     } else if h1 >= h2 {
@@ -159,6 +157,26 @@ pub const fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u3
     } else {
         v2
     };
+    (max_h, max_v)
+}
+
+/// Per-channel subsampling shifts `(hshift, vshift)` derived from
+/// `frame_header.jpeg_upsampling` (18181-1 F.2).
+///
+/// Code `0` = `{1, 1}`, `1` = `{2, 2}`, `2` = `{2, 1}`, `3` = `{1, 2}`.
+/// Per F.2 each channel's block size is divided (rounding up) by the maximum
+/// factor across all three channels and multiplied by that channel's factor,
+/// so `hshift[c] = max_h_shift - ch_h_shift[c]` and similarly for `vshift`.
+///
+/// For standard 4:2:0 (`jpeg_upsampling == [0, 1, 0]` in `[Cb, Y, Cr]` order),
+/// this returns `([1, 0, 1], [1, 0, 1])`: Y is full resolution, Cb and Cr are
+/// subsampled 2x2.
+#[must_use]
+pub const fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u32; 3]) {
+    let (h0, v0) = jpeg_upsampling_code_shifts(jpeg_upsampling[0]);
+    let (h1, v1) = jpeg_upsampling_code_shifts(jpeg_upsampling[1]);
+    let (h2, v2) = jpeg_upsampling_code_shifts(jpeg_upsampling[2]);
+    let (max_h, max_v) = jpeg_upsampling_max_shifts(jpeg_upsampling);
     (
         [max_h - h0, max_h - h1, max_h - h2],
         [max_v - v0, max_v - v1, max_v - v2],
@@ -254,8 +272,7 @@ fn read_lf_quant_ordered(
     // specs are listed in* changes, not which `jpeg_upsampling` entry feeds
     // which position.
     let (hshift, vshift) = jpeg_upsampling_shifts(jpeg_upsampling);
-    let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
-    let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
+    let (max_h, max_v) = jpeg_upsampling_max_shifts(jpeg_upsampling);
     let (h_first, v_first, h_second, v_second) = if xyb_order {
         (hshift[0], vshift[0], hshift[1], vshift[1])
     } else {
@@ -682,6 +699,40 @@ mod tests {
         assert_eq!((spec.width, spec.height), (2, 2));
         let spec = lf_quant_channel_spec(20, 11, 0, 1, 0, 1);
         assert_eq!((spec.width, spec.height), (3, 1));
+    }
+
+    #[test]
+    fn redundant_uniform_2x_sampling_preserves_f2_mcu_padding() {
+        // All channels 1x2 ([3, 3, 3]): relative shifts are 0, max_v is 1.
+        assert_eq!(jpeg_upsampling_shifts([3, 3, 3]), ([0, 0, 0], [0, 0, 0]));
+        assert_eq!(jpeg_upsampling_max_shifts([3, 3, 3]), (0, 1));
+        // 16x8 -> cols=2, rows=1 -> padded height is ceil(1/2)*2 = 2 blocks.
+        let s16x8 = lf_quant_channel_spec(16, 8, 0, 0, 0, 1);
+        assert_eq!((s16x8.width, s16x8.height), (2, 2));
+        // 16x17 -> cols=2, rows=3 -> padded height is ceil(3/2)*2 = 4 blocks.
+        let s16x17 = lf_quant_channel_spec(16, 17, 0, 0, 0, 1);
+        assert_eq!((s16x17.width, s16x17.height), (2, 4));
+
+        // ffmpeg 4:2:2 (Y=2x2, Cb/Cr=1x2 -> [3, 1, 3]): vshift=[0,0,0], max_h=1, max_v=1.
+        assert_eq!(jpeg_upsampling_shifts([3, 1, 3]), ([1, 0, 1], [0, 0, 0]));
+        assert_eq!(jpeg_upsampling_max_shifts([3, 1, 3]), (1, 1));
+        let y_319x241 = lf_quant_channel_spec(319, 241, 0, 0, 1, 1);
+        let c_319x241 = lf_quant_channel_spec(319, 241, 1, 0, 1, 1);
+        assert_eq!((y_319x241.width, y_319x241.height), (40, 32));
+        assert_eq!((c_319x241.width, c_319x241.height), (20, 32));
+
+        // Symmetric horizontal redundant 2x1 ([2, 2, 2]) and [2, 1, 2].
+        assert_eq!(jpeg_upsampling_shifts([2, 2, 2]), ([0, 0, 0], [0, 0, 0]));
+        assert_eq!(jpeg_upsampling_max_shifts([2, 2, 2]), (1, 0));
+        let s8x16 = lf_quant_channel_spec(8, 16, 0, 0, 1, 0);
+        assert_eq!((s8x16.width, s8x16.height), (2, 2));
+
+        assert_eq!(jpeg_upsampling_shifts([2, 1, 2]), ([0, 0, 0], [1, 0, 1]));
+        assert_eq!(jpeg_upsampling_max_shifts([2, 1, 2]), (1, 1));
+
+        // Uniform 2x2 ([1, 1, 1]).
+        assert_eq!(jpeg_upsampling_shifts([1, 1, 1]), ([0, 0, 0], [0, 0, 0]));
+        assert_eq!(jpeg_upsampling_max_shifts([1, 1, 1]), (1, 1));
     }
 
     #[test]

@@ -7,7 +7,6 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, Rgba};
 use jpxl_bitstream::BitReader;
 use jpxl_core::limits::{AllocGuard, Limits};
@@ -105,14 +104,6 @@ impl RasterFormat {
 
     const fn supports_alpha(self) -> bool {
         !matches!(self, Self::Jpeg | Self::Pgm | Self::Ppm | Self::Pnm)
-    }
-
-    const fn pnm_subtype(self) -> Option<PnmSubtype> {
-        match self {
-            Self::Pgm => Some(PnmSubtype::Graymap(SampleEncoding::Binary)),
-            Self::Ppm => Some(PnmSubtype::Pixmap(SampleEncoding::Binary)),
-            _ => None,
-        }
     }
 }
 
@@ -341,6 +332,9 @@ struct AlphaInfo {
 }
 
 fn alpha_info(encoded: &[u8], image: &jpxl_decode::DecodedImage) -> Option<AlphaInfo> {
+    if image.planes.len() <= image.num_colour_channels {
+        return None;
+    }
     let limits = Limits::default();
     let mut guard = AllocGuard::new(&limits);
     let codestream = if jpxl_decode::container::is_container(encoded) {
@@ -382,6 +376,14 @@ pub fn encode_output(
             .iter()
             .take(image.num_colour_channels + usize::from(alpha.is_some()))
             .any(|plane| plane.bits_per_sample > 8);
+
+    // Explicit binary Netpbm (`P5` / `P6`) bypasses `DynamicImage` and
+    // `PnmEncoder` completely: write the ASCII header and raw packed samples
+    // directly into a single exact-capacity buffer.
+    if matches!(format, RasterFormat::Pgm | RasterFormat::Ppm) {
+        return encode_pnm_direct(image, format, want_16, alpha, background);
+    }
+
     let dynamic = if want_16 {
         dynamic16(image, alpha, background)?
     } else {
@@ -389,20 +391,208 @@ pub fn encode_output(
     };
 
     let mut output = Cursor::new(Vec::new());
-    if let Some(subtype) = format.pnm_subtype() {
-        // `DynamicImage::write_to(ImageFormat::Pnm)` deliberately chooses a
-        // generic PAM (`P7`) header.  An explicit `.pgm`/`.ppm` request is a
-        // stronger format contract, and the compare command consumes binary
-        // PPM (`P6`), so select the matching Netpbm subtype explicitly.
-        dynamic
-            .write_with_encoder(PnmEncoder::new(&mut output).with_subtype(subtype))
-            .map_err(|error| format!("cannot encode output image: {error}"))?;
-    } else {
-        dynamic
-            .write_to(&mut output, format.image_format())
-            .map_err(|error| format!("cannot encode output image: {error}"))?;
-    }
+    dynamic
+        .write_to(&mut output, format.image_format())
+        .map_err(|error| format!("cannot encode output image: {error}"))?;
     Ok(output.into_inner())
+}
+
+/// Directly writes a binary `P5` (PGM) or `P6` (PPM) image into a single
+/// pre-sized buffer without an intermediate [`DynamicImage`] allocation or
+/// `Cursor<Vec<u8>>` reallocations.
+///
+/// Output is byte-identical to standard binary Netpbm (`P5`/`P6`, maxval `255`
+/// for 8-bit or `65535` with big-endian samples for 16-bit).
+fn encode_pnm_direct(
+    image: &jpxl_decode::DecodedImage,
+    format: RasterFormat,
+    want_16: bool,
+    alpha: Option<AlphaInfo>,
+    background: Option<Background>,
+) -> Result<Vec<u8>, String> {
+    let channels = image.num_colour_channels;
+    let flatten_gray_to_rgb = channels == 1 && alpha.is_some() && background.is_some();
+    let output_channels = if flatten_gray_to_rgb { 3 } else { channels };
+    let expected_channels = match format {
+        RasterFormat::Pgm => 1,
+        RasterFormat::Ppm => 3,
+        _ => return Err("internal error: unexpected format for direct PNM writer".to_owned()),
+    };
+    if output_channels != expected_channels {
+        return Err(format!(
+            "cannot encode output image: {} requires {expected_channels} colour channel(s), got {output_channels}",
+            if format == RasterFormat::Pgm {
+                "PGM"
+            } else {
+                "PPM"
+            }
+        ));
+    }
+
+    let pixels = pixel_count(image)?;
+    let magic = if format == RasterFormat::Pgm {
+        "P5"
+    } else {
+        "P6"
+    };
+    let maxval: u32 = if want_16 { 65_535 } else { 255 };
+    let bytes_per_sample: usize = if want_16 { 2 } else { 1 };
+    let header = format!("{magic}\n{} {}\n{maxval}\n", image.width, image.height);
+    let body_bytes = pixels
+        .checked_mul(output_channels)
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| "decoded image is too large for this host".to_owned())?;
+    let total_bytes = header
+        .len()
+        .checked_add(body_bytes)
+        .ok_or_else(|| "decoded image is too large for this host".to_owned())?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(header.as_bytes());
+
+    // Fast path: opaque native-depth planes written directly with no per-sample
+    // rescale division and no intermediate buffer.
+    if alpha.is_none()
+        && let Some(planes) = image.planes.get(..output_channels)
+        && !planes
+            .iter()
+            .any(|plane| plane.max_value() != maxval || plane.samples.len() < pixels)
+    {
+        if want_16 {
+            let clamp16 = |v: i32| -> u16 {
+                u16::try_from(u32::try_from(v.max(0)).unwrap_or(0).min(65_535)).unwrap_or(u16::MAX)
+            };
+            match planes {
+                [gray] => {
+                    for &v in gray.samples.iter().take(pixels) {
+                        out.extend_from_slice(&clamp16(v).to_be_bytes());
+                    }
+                }
+                [r, g, b] => {
+                    for ((&r, &g), &b) in r
+                        .samples
+                        .iter()
+                        .zip(&g.samples)
+                        .zip(&b.samples)
+                        .take(pixels)
+                    {
+                        let [r0, r1] = clamp16(r).to_be_bytes();
+                        let [g0, g1] = clamp16(g).to_be_bytes();
+                        let [b0, b1] = clamp16(b).to_be_bytes();
+                        out.extend_from_slice(&[r0, r1, g0, g1, b0, b1]);
+                    }
+                }
+                _ => unreachable!("output_channels validated to 1 or 3"),
+            }
+        } else {
+            let clamp8 = |v: i32| -> u8 {
+                u8::try_from(u32::try_from(v.max(0)).unwrap_or(0).min(255)).unwrap_or(u8::MAX)
+            };
+            match planes {
+                [gray] => out.extend(gray.samples.iter().take(pixels).map(|&v| clamp8(v))),
+                [r, g, b] => {
+                    for ((&r, &g), &b) in r
+                        .samples
+                        .iter()
+                        .zip(&g.samples)
+                        .zip(&b.samples)
+                        .take(pixels)
+                    {
+                        out.extend_from_slice(&[clamp8(r), clamp8(g), clamp8(b)]);
+                    }
+                }
+                _ => unreachable!("output_channels validated to 1 or 3"),
+            }
+        }
+        debug_assert_eq!(out.len(), total_bytes);
+        return Ok(out);
+    }
+
+    // General path: non-native bit depth, short plane, or alpha flattened onto
+    // an explicit `--background`.
+    let alpha_plane = alpha.and_then(|info| image.planes.get(info.plane));
+    if want_16 {
+        for index in 0..pixels {
+            let alpha_value = alpha_plane.map(|plane| scaled_sample(plane, index, 65_535));
+            if flatten_gray_to_rgb {
+                let mut gray = image
+                    .planes
+                    .first()
+                    .map_or(0, |plane| scaled_sample(plane, index, 65_535));
+                if alpha.is_some_and(|info| info.associated) {
+                    gray = unassociate(gray, alpha_value.unwrap_or(65_535), 65_535);
+                }
+                let bg = background.unwrap_or([0; 3]);
+                let alpha_value = u16::try_from(alpha_value.unwrap_or(65_535)).unwrap_or(u16::MAX);
+                for bg_ch in bg {
+                    let s = composite16(
+                        u16::try_from(gray).unwrap_or(u16::MAX),
+                        u16::from(bg_ch) * 257,
+                        alpha_value,
+                    );
+                    out.extend_from_slice(&s.to_be_bytes());
+                }
+                continue;
+            }
+            for (channel, plane) in image.planes.iter().take(channels).enumerate() {
+                let mut value = scaled_sample(plane, index, 65_535);
+                if let (Some(info), Some(a)) = (alpha, alpha_value) {
+                    if info.associated {
+                        value = unassociate(value, a, 65_535);
+                    }
+                    if let Some(bg) = background {
+                        value = u32::from(composite16(
+                            u16::try_from(value).unwrap_or(u16::MAX),
+                            u16::from(bg.get(channel).copied().unwrap_or(0)) * 257,
+                            u16::try_from(a).unwrap_or(u16::MAX),
+                        ));
+                    }
+                }
+                let s = u16::try_from(value).unwrap_or(u16::MAX);
+                out.extend_from_slice(&s.to_be_bytes());
+            }
+        }
+    } else {
+        for index in 0..pixels {
+            let alpha_value = alpha_plane.map(|plane| scaled_sample(plane, index, 255));
+            if flatten_gray_to_rgb {
+                let mut gray = image
+                    .planes
+                    .first()
+                    .map_or(0, |plane| scaled_sample(plane, index, 255));
+                if alpha.is_some_and(|info| info.associated) {
+                    gray = unassociate(gray, alpha_value.unwrap_or(255), 255);
+                }
+                let bg = background.unwrap_or([0; 3]);
+                let alpha_value = u8::try_from(alpha_value.unwrap_or(255)).unwrap_or(u8::MAX);
+                for bg_ch in bg {
+                    out.push(composite8(
+                        u8::try_from(gray).unwrap_or(u8::MAX),
+                        bg_ch,
+                        alpha_value,
+                    ));
+                }
+                continue;
+            }
+            for (channel, plane) in image.planes.iter().take(channels).enumerate() {
+                let mut value = scaled_sample(plane, index, 255);
+                if let (Some(info), Some(a)) = (alpha, alpha_value) {
+                    if info.associated {
+                        value = unassociate(value, a, 255);
+                    }
+                    if let Some(bg) = background {
+                        value = u32::from(composite8(
+                            u8::try_from(value).unwrap_or(u8::MAX),
+                            bg.get(channel).copied().unwrap_or(0),
+                            u8::try_from(a).unwrap_or(u8::MAX),
+                        ));
+                    }
+                }
+                out.push(u8::try_from(value).unwrap_or(u8::MAX));
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(out)
 }
 
 fn dynamic8(
@@ -678,7 +868,103 @@ mod tests {
             num_colour_channels,
             icc_profile: None,
             float_planes: None,
+            colour_encoding: Default::default(),
+            tone_mapping: Default::default(),
         }
+    }
+
+    #[test]
+    fn direct_pnm_writer_produces_valid_binary_pnm_matching_pnm_encoder_pixels() {
+        use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
+
+        let assert_matches = |image: &jpxl_decode::DecodedImage,
+                              format: RasterFormat,
+                              subtype: PnmSubtype| {
+            let direct = encode_output(&[], image, format, None).expect("direct pnm");
+            let want_16 = image
+                .planes
+                .iter()
+                .take(image.num_colour_channels)
+                .any(|p| p.bits_per_sample > 8);
+            let magic = if format == RasterFormat::Pgm {
+                "P5"
+            } else {
+                "P6"
+            };
+            let maxval = if want_16 { 65_535 } else { 255 };
+            let expected_header = format!("{magic}\n{} {}\n{maxval}\n", image.width, image.height);
+            assert!(
+                direct.starts_with(expected_header.as_bytes()),
+                "unexpected PNM header"
+            );
+
+            let dynamic = if want_16 {
+                dynamic16(image, None, None).expect("dynamic16")
+            } else {
+                dynamic8(image, None, None).expect("dynamic8")
+            };
+            let body_len = (image.width as usize)
+                * (image.height as usize)
+                * image.num_colour_channels
+                * if want_16 { 2 } else { 1 };
+            assert_eq!(direct.len(), expected_header.len() + body_len);
+
+            if !want_16 {
+                let mut ref_buf = Cursor::new(Vec::new());
+                dynamic
+                    .write_with_encoder(PnmEncoder::new(&mut ref_buf).with_subtype(subtype))
+                    .expect("ref pnm");
+                let ref_bytes = ref_buf.into_inner();
+                assert_eq!(
+                    direct.get(direct.len() - body_len..),
+                    ref_bytes.get(ref_bytes.len() - body_len..),
+                );
+            }
+
+            // Both 8-bit and 16-bit big-endian P5/P6 round-trip identically
+            // through `image::load_from_memory`.
+            let decoded_direct = image::load_from_memory(&direct).expect("decode direct PNM");
+            assert_eq!(decoded_direct, dynamic);
+        };
+
+        let rgb8 = decoded_image(vec![vec![0, 255], vec![12, 128], vec![254, 1]], 8);
+        assert_matches(
+            &rgb8,
+            RasterFormat::Ppm,
+            PnmSubtype::Pixmap(SampleEncoding::Binary),
+        );
+
+        let gray8 = decoded_image(vec![vec![7, 200]], 8);
+        assert_matches(
+            &gray8,
+            RasterFormat::Pgm,
+            PnmSubtype::Graymap(SampleEncoding::Binary),
+        );
+
+        let rgb16 = decoded_image(
+            vec![vec![0, 65_535], vec![256, 32_768], vec![1, 65_000]],
+            16,
+        );
+        assert_matches(
+            &rgb16,
+            RasterFormat::Ppm,
+            PnmSubtype::Pixmap(SampleEncoding::Binary),
+        );
+
+        let gray16 = decoded_image(vec![vec![0x1234, 0xABCD]], 16);
+        assert_matches(
+            &gray16,
+            RasterFormat::Pgm,
+            PnmSubtype::Graymap(SampleEncoding::Binary),
+        );
+
+        // Non-native bit depth (10-bit -> 16-bit rescaled).
+        let rgb10 = decoded_image(vec![vec![0, 1023], vec![512, 256], vec![1, 768]], 10);
+        assert_matches(
+            &rgb10,
+            RasterFormat::Ppm,
+            PnmSubtype::Pixmap(SampleEncoding::Binary),
+        );
     }
 
     #[test]

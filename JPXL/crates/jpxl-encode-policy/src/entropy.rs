@@ -118,6 +118,8 @@ struct Cluster {
     cost: f64,
     /// The configuration that cost was achieved with.
     config: (u32, u32, u32),
+    /// Cached `(zero_permille, mean_class_centis)` fingerprint of `values`.
+    fp: (u32, u32),
     /// Bumped on every merge; stale queue entries check it.
     generation: u32,
 }
@@ -239,7 +241,7 @@ fn best_config_with(
 /// A fingerprint that sorts similar raw distributions near each other: the
 /// zero fraction first (the dominant axis for quantized coefficients), then
 /// the mean magnitude class.
-fn fingerprint(values: &[(u32, u64)]) -> (u64, u64) {
+fn fingerprint(values: &[(u32, u64)]) -> (u32, u32) {
     let total: u64 = values.iter().map(|&(_, c)| c).sum();
     if total == 0 {
         return (0, 0);
@@ -269,9 +271,12 @@ fn fingerprint(values: &[(u32, u64)]) -> (u64, u64) {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "both terms are small non-negative fractions scaled to integers"
+        reason = "zero fraction is in 0..=1000 and mean_class * 100 is in 0..=3200, both far inside u32"
     )]
-    ((zeros * 1000 / total), (mean_class * 100.0).max(0.0) as u64)
+    (
+        (zeros * 1000 / total) as u32,
+        (mean_class * 100.0).max(0.0) as u32,
+    )
 }
 
 /// Proposes an I.2.2 HF block-context model from the quantized IR.
@@ -710,15 +715,21 @@ fn train_with_configs(
     });
     let mut clusters: Vec<Cluster> = Vec::with_capacity(live_values.len());
     let mut context_cluster: Vec<Option<usize>> = vec![None; census.len()];
+    let mut live_set: std::collections::BTreeSet<((u32, u32), usize)> =
+        std::collections::BTreeSet::new();
     for ((index, values), (cost, config)) in live_values.into_iter().zip(costs) {
+        let cluster_id = clusters.len();
         if let Some(slot) = context_cluster.get_mut(index) {
-            *slot = Some(clusters.len());
+            *slot = Some(cluster_id);
         }
+        let fp = fingerprint(&values);
+        live_set.insert((fp, cluster_id));
         clusters.push(Cluster {
             contexts: vec![index],
             values,
             cost,
             config,
+            fp,
             generation: 0,
         });
     }
@@ -737,9 +748,9 @@ fn train_with_configs(
 
     // Step 2: candidate edges between fingerprint neighbours (§9.3's buckets
     // as a window over one sorted order), on a max-saving queue with
-    // generation counters.
-    let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| clusters.get(i).map_or((0, 0), |c| fingerprint(&c.values)));
+    // generation counters. `live_set` maintains the exact ascending
+    // `(fingerprint, cluster_id)` order in O(log N) per merge.
+    let order: Vec<usize> = live_set.iter().map(|&(_, i)| i).collect();
 
     // (saving, a, b, gen_a, gen_b) — BinaryHeap on f64 via sortable bits.
     let mut queue: std::collections::BinaryHeap<(i64, usize, usize, u32, u32)> =
@@ -812,6 +823,10 @@ fn train_with_configs(
             continue;
         }
         // Merge b into a.
+        let old_fp_a = ca.fp;
+        let old_fp_b = cb.fp;
+        live_set.remove(&(old_fp_a, a));
+        live_set.remove(&(old_fp_b, b));
         let mut moved = clusters
             .get(b)
             .map(|c| c.contexts.clone())
@@ -826,28 +841,36 @@ fn train_with_configs(
             cb.values.clear();
             cb.generation += 1;
         }
+        let new_fp_a = fingerprint(&merged);
         if let Some(ca) = clusters.get_mut(a) {
             ca.contexts.append(&mut moved);
             ca.contexts.sort_unstable();
             ca.values = merged;
             ca.cost = merged_cost;
             ca.config = merged_config;
+            ca.fp = new_fp_a;
             ca.generation += 1;
         }
+        live_set.insert((new_fp_a, a));
         live -= 1;
         // New candidates for the merged cluster against its LIVE window sorted
-        // by updated fingerprint, preventing tombstone starvation as clusters merge.
-        let mut live_order: Vec<usize> = (0..clusters.len())
-            .filter(|&i| clusters.get(i).is_some_and(|c| !c.contexts.is_empty()))
-            .collect();
-        live_order.sort_by_key(|&i| clusters.get(i).map_or((0, 0), |c| fingerprint(&c.values)));
-        if let Some(position) = live_order.iter().position(|&i| i == a) {
-            let lo = position.saturating_sub(CANDIDATE_WINDOW / 2);
-            for &other in live_order.iter().skip(lo).take(CANDIDATE_WINDOW + 1) {
-                if other != a {
-                    push_edge(&mut queue, &clusters, a, other);
-                }
-            }
+        // by updated fingerprint in O(log N + CANDIDATE_WINDOW), preventing
+        // tombstone starvation without re-fingerprinting or re-sorting.
+        let key = (new_fp_a, a);
+        let mut pred_count = 0usize;
+        for &(_, other) in live_set
+            .range((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(key)))
+            .rev()
+            .take(CANDIDATE_WINDOW / 2)
+        {
+            push_edge(&mut queue, &clusters, a, other);
+            pred_count += 1;
+        }
+        for &(_, other) in live_set
+            .range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
+            .take(CANDIDATE_WINDOW.saturating_sub(pred_count))
+        {
+            push_edge(&mut queue, &clusters, a, other);
         }
     }
 
@@ -855,30 +878,33 @@ fn train_with_configs(
     // remaining excess is folded by the least-costly merges among fingerprint
     // neighbours regardless of sign (rare: > 255 genuinely distinct distributions).
     while live > MAX_CLUSTERS {
-        let mut live_indices: Vec<usize> = (0..clusters.len())
-            .filter(|&i| clusters.get(i).is_some_and(|c| !c.contexts.is_empty()))
-            .collect();
-        live_indices.sort_by_key(|&i| clusters.get(i).map_or((0, 0), |c| fingerprint(&c.values)));
         let mut best: Option<(f64, usize, usize)> = None;
-        for pair in live_indices.windows(2) {
-            let (&a, &b) = (pair.first().unwrap_or(&0), pair.get(1).unwrap_or(&0));
-            let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
-                continue;
-            };
-            let merged = merge_values(&ca.values, &cb.values);
-            let (merged_cost, _) = best_config_with(&merged, candidates);
-            let loss = merged_cost - ca.cost - cb.cost;
-            if best.is_none_or(|(l, _, _)| loss < l) {
-                best = Some((loss, a, b));
+        let mut prev: Option<usize> = None;
+        for &(_, b) in &live_set {
+            if let Some(a) = prev
+                && let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b))
+            {
+                let merged = merge_values(&ca.values, &cb.values);
+                let (merged_cost, _) = best_config_with(&merged, candidates);
+                let loss = merged_cost - ca.cost - cb.cost;
+                if best.is_none_or(|(l, _, _)| loss < l) {
+                    best = Some((loss, a, b));
+                }
             }
+            prev = Some(b);
         }
         let Some((_, a, b)) = best else { break };
+        let old_fp_a = clusters.get(a).map_or((0, 0), |c| c.fp);
+        let old_fp_b = clusters.get(b).map_or((0, 0), |c| c.fp);
+        live_set.remove(&(old_fp_a, a));
+        live_set.remove(&(old_fp_b, b));
         let merged = clusters
             .get(a)
             .zip(clusters.get(b))
             .map(|(ca, cb)| merge_values(&ca.values, &cb.values))
             .unwrap_or_default();
         let (merged_cost, merged_config) = best_config_with(&merged, candidates);
+        let new_fp_a = fingerprint(&merged);
         let mut moved = clusters
             .get(b)
             .map(|c| c.contexts.clone())
@@ -898,7 +924,9 @@ fn train_with_configs(
             ca.values = merged;
             ca.cost = merged_cost;
             ca.config = merged_config;
+            ca.fp = new_fp_a;
         }
+        live_set.insert((new_fp_a, a));
         live -= 1;
     }
 
@@ -1226,5 +1254,28 @@ mod tests {
             "C.2.2 ceiling: {} clusters",
             model.histograms.len()
         );
+    }
+
+    #[test]
+    fn btree_clustering_is_deterministic_across_thread_counts() {
+        // 320 contexts spanning both merge-friendly groups and >MAX_CLUSTERS
+        // distinct shapes so both Step 3 and Step 4 are exercised.
+        let populations: Vec<Vec<(u32, u32)>> = (0..320u32)
+            .map(|i| {
+                let bucket = i % 80;
+                vec![(0, 10 + (i % 7) * 5), (1 + bucket * 3, 20), (2 + i * 2, 12)]
+            })
+            .collect();
+        let refs: Vec<&[(u32, u32)]> = populations.iter().map(Vec::as_slice).collect();
+        let census = census_with(&refs);
+        let serial_exec = jpxl_encode::EncodeResources::serial().executor();
+        let parallel_exec = jpxl_encode::EncodeResources::groups(4).executor();
+
+        let serial = train_with_executor(&census, Some(&serial_exec)).expect("serial");
+        let parallel = train_with_executor(&census, Some(&parallel_exec)).expect("parallel");
+        assert_eq!(serial.context_map, parallel.context_map);
+        assert_eq!(serial.hybrid_uint, parallel.hybrid_uint);
+        assert_eq!(serial.histograms, parallel.histograms);
+        assert!(serial.histograms.len() <= MAX_CLUSTERS);
     }
 }

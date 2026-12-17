@@ -103,9 +103,9 @@ impl<'a> EntropyReader<'a> {
             self.pos = j + 1;
             return Ok(Some(0xFF));
         }
-        // A real marker. Leave `pos` on the 0xFF immediately preceding the
-        // code so the caller sees a contiguous `FF code`, and record it.
-        self.pos = j - 1;
+        // A real marker. Leave `pos` on the first `0xFF` so any extra 10918-1
+        // B.1.1.2 fill bytes preceding a scan-terminating marker remain
+        // visible to `parse::read_marker`.
         self.marker = Some(code);
         Ok(None)
     }
@@ -193,7 +193,13 @@ impl<'a> EntropyReader<'a> {
                 while_reading: "marker code after entropy segment",
             });
         };
-        self.pos = j - 1;
+        if code == 0x00 {
+            return Err(JpegError::Malformed(
+                "0xFF00 where a marker was expected after an entropy segment".into(),
+            ));
+        }
+        // Leave `self.pos` on the first `0xFF` so any extra B.1.1.2 fill bytes
+        // before the terminating marker remain visible to `parse::read_marker`.
         self.marker = Some(code);
         Ok(code)
     }
@@ -209,8 +215,12 @@ impl<'a> EntropyReader<'a> {
                 "expected a restart marker to resume past, found 0xFF{code:02X}"
             )));
         }
-        // `pos` is on the marker's 0xFF; skip the two marker bytes.
-        self.pos += 2;
+        // `pos` is on the first `0xFF` (possibly followed by extra B.1.1.2
+        // fill bytes); skip all `0xFF` bytes plus the restart code byte.
+        while self.data.get(self.pos) == Some(&crate::marker::MARKER_PREFIX) {
+            self.pos += 1;
+        }
+        self.pos += 1;
         self.marker = None;
         self.acc = 0;
         self.nbits = 0;

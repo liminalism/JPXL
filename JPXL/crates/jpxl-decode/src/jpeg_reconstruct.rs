@@ -523,6 +523,13 @@ pub fn reconstruct_jpeg(data: &[u8], limits: &Limits) -> Result<Vec<u8>> {
         .jpeg_reconstruction()
         .ok_or_else(|| jbrd_err("container has no jbrd (JPEG bitstream reconstruction) box"))?;
     let jbrd = JpegBitstreamData::parse(jbrd_payload, &mut guard)?;
+    let num_comp = jbrd.component_ids.len();
+    if num_comp != 1 && num_comp != 3 {
+        return Err(DecodeError::Unsupported {
+            feature: "JPEG reconstruction with component count other than 1 or 3",
+            clause: "ISO/IEC 18181-2 §9.11",
+        });
+    }
     let codestream = tree.codestream(&mut guard)?;
     let vardct = decode_vardct_for_jpeg(&codestream, limits, &mut guard)?;
 
@@ -530,7 +537,7 @@ pub fn reconstruct_jpeg(data: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     let xmls = tree.xml_all(&mut guard)?;
 
     // Map JPEG component index -> JXL channel index ([0=X/Cb, 1=Y, 2=B/Cr]).
-    let num_comp = jbrd.component_ids.len();
+    // `num_comp` is verified to be 1 or 3 above.
     let jxl_channel_for = |comp: usize| -> usize {
         if jbrd.is_grey {
             1
@@ -539,10 +546,10 @@ pub fn reconstruct_jpeg(data: &[u8], limits: &Limits) -> Result<Vec<u8>> {
                 0 => 1, // Y
                 1 => 0, // Cb -> X
                 2 => 2, // Cr -> B
-                _ => comp.min(2),
+                _ => unreachable!("num_comp is 1 or 3"),
             }
         } else {
-            comp.min(2)
+            comp
         }
     };
 
@@ -620,6 +627,12 @@ pub fn reconstruct_jpeg(data: &[u8], limits: &Limits) -> Result<Vec<u8>> {
                 (f64::from(k_lf) * 2048.0).trunc() as i64
             };
 
+            let dc_bias = if !vardct.header.do_ycbcr {
+                (1024 / nat_q_by_jch[jch][0]) as i32
+            } else {
+                0
+            };
+
             let mut coeff = [0i16; 64];
             for r in 0..8 {
                 for c in 0..8 {
@@ -639,6 +652,9 @@ pub fn reconstruct_jpeg(data: &[u8], limits: &Limits) -> Result<Vec<u8>> {
                             let pred = ((yv * m + 1024) >> 11) as i32;
                             val += pred;
                         }
+                    }
+                    if r == 0 && c == 0 {
+                        val -= dc_bias;
                     }
                     coeff[r * 8 + c] = i16::try_from(val)
                         .map_err(|_| jbrd_err("DCT coefficient outside i16 range"))?;
@@ -1513,6 +1529,85 @@ mod tests {
                 "{case}: reconstructed JPEG must be byte-exact"
             );
             eprintln!("{case}: BYTE-EXACT MATCH ({} bytes)!", got.len());
+        }
+    }
+
+    #[test]
+    fn refuses_non_1_or_3_component_jbrd_with_unsupported() {
+        use crate::testsupport::BitWriter;
+
+        for num_comp in [2u32, 4u32] {
+            // Minimal valid `jbrd` box with `comp_type = 3` and `num_comp`
+            // components (e.g. 2 or 4 CMYK/YCCK components).
+            let mut bw = BitWriter::new();
+            bw.bool(false); // is_grey = false
+            bw.u(6, 0xD9 - 0xC0); // single EOI marker -> 0 app/com/scans/intermarker/dri
+            // num_quant_tables = 1 + u(2) -> 1 table
+            bw.u(2, 0);
+            bw.u(1, 0).u(2, 0).bool(true); // precision=0, index=0, is_last=true
+            // comp_type = 3 (custom), num_comp = 1 + u(2)
+            bw.u(2, 3);
+            bw.u(2, num_comp - 1);
+            for cid in 1..=num_comp {
+                bw.u(8, cid);
+            }
+            // component_q_idx[num_comp]
+            for _ in 0..num_comp {
+                bw.u(2, 0);
+            }
+            // num_huff: U32 selector 1 => 2 + u(3), pick 2 (not used since 0 scans)
+            // Wait: selector 0 => Val(4), or let's pick 0 huffman codes? NUM_HUFF_SPEC has min 2.
+            // Pick selector 0 -> Val(4) with minimal empty tables (all counts 0).
+            // Actually NUM_HUFF_SPEC selector 1, u(3)=0 -> 2 tables.
+            bw.u(2, 1).u(3, 0);
+            for _ in 0..2 {
+                bw.bool(false).u(2, 0).bool(true);
+                // 17 counts of 0 (HUFF_COUNT_SPEC selector 0 = Val(0))
+                for _ in 0..17 {
+                    bw.u(2, 0);
+                }
+            }
+            // tail_data_length = 0 (selector 0)
+            bw.u(2, 0);
+            // has_padding = false
+            bw.bool(false);
+            let jbrd_payload = bw.finish_padded(0);
+
+            // Wrap in minimal Part 2 container: Signature + ftyp + jbrd + empty jxlc.
+            let mut container = Vec::new();
+            container.extend_from_slice(&[
+                0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+            ]);
+            container.extend_from_slice(&[
+                0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00,
+                0x00, 0x00, b'j', b'x', b'l', b' ',
+            ]);
+            let jbrd_len = (jbrd_payload.len() + 8) as u32;
+            container.extend_from_slice(&jbrd_len.to_be_bytes());
+            container.extend_from_slice(b"jbrd");
+            container.extend_from_slice(&jbrd_payload);
+            // Minimal jxlc box (never reached because jbrd component check runs first).
+            container.extend_from_slice(&10u32.to_be_bytes());
+            container.extend_from_slice(b"jxlc");
+            container.extend_from_slice(&[0xFF, 0x0A]);
+
+            let err = reconstruct_jpeg(&container, &Limits::default())
+                .expect_err("2- or 4-component jbrd must be refused");
+            match err {
+                DecodeError::Unsupported { feature, clause } => {
+                    assert!(
+                        clause.contains("9.11"),
+                        "num_comp={num_comp}: expected ISO/IEC 18181-2 §9.11 citation, got {clause}"
+                    );
+                    assert!(
+                        feature.contains("component count"),
+                        "num_comp={num_comp}: unexpected message: {feature}"
+                    );
+                }
+                other => {
+                    panic!("num_comp={num_comp}: expected DecodeError::Unsupported, got {other:?}")
+                }
+            }
         }
     }
 }

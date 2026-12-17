@@ -61,8 +61,8 @@ use jpxl_bitstream::{BitWriter, U32Dist, U32Spec};
 use jpxl_core::modular_weighted::WpHeader;
 use jpxl_entropy::HybridUintConfig;
 use jpxl_entropy::encode::{
-    CodingMode, ContextMap, ContextMapForm, EncoderPlan, EntropyTables, Lz77EncodeParams,
-    SymbolEncoder, TokenCensus,
+    CodingMode, ContextMap, ContextMapForm, EncoderPlan, EntropyTables, Histogram,
+    Lz77EncodeParams, PrefixEncoder, SymbolEncoder, TokenCensus,
 };
 
 use crate::entropy::{TREE_CODE, pack_signed};
@@ -1361,6 +1361,12 @@ pub struct ModularSource {
     /// DPCM (maintaining exact decoder-reconstructed neighbours and `Weighted`
     /// state) instead of requiring exact divisibility.
     pub allow_lossy: bool,
+    /// When true (Effort ≤ 1 "fastest" tier), uses fast 256-symbol LZ77
+    /// lookback (without 32-special-distance probing or lazy lookahead), skips
+    /// dedicated-distance local LZ77 re-encodes, and emits single-leaf MA
+    /// trees via `TREE_CODE` directly. Defaults to `false` so Efforts 2–9 and
+    /// direct callers keep full density.
+    pub fast_lz77: bool,
 }
 
 impl ModularSource {
@@ -1368,6 +1374,13 @@ impl ModularSource {
     #[must_use]
     pub const fn with_allow_lossy(mut self, allow_lossy: bool) -> Self {
         self.allow_lossy = allow_lossy;
+        self
+    }
+
+    /// Enables or disables the Effort-1 fast LZ77 / MA-tree emission tier.
+    #[must_use]
+    pub const fn with_fast_lz77(mut self, fast_lz77: bool) -> Self {
+        self.fast_lz77 = fast_lz77;
         self
     }
     /// Direct planes (optional RCT already applied to samples).
@@ -1462,6 +1475,7 @@ impl ModularSource {
             tree,
             allow_lz77,
             allow_lossy: false,
+            fast_lz77: false,
         }
     }
 
@@ -1482,6 +1496,7 @@ impl ModularSource {
             tree,
             allow_lz77,
             allow_lossy: false,
+            fast_lz77: false,
         }
     }
 
@@ -1538,6 +1553,7 @@ impl ModularSource {
             tree,
             allow_lz77,
             allow_lossy: false,
+            fast_lz77: false,
         })
     }
 
@@ -1615,7 +1631,7 @@ fn encode_lf_global_local(source: &ModularSource, geometry: &Geometry) -> Result
     w.write_bool(false);
 
     write_modular_header(&mut w, &source.transforms, false, source.tree.wp_header())?;
-    write_ma_tree(&mut w, &source.tree)?;
+    write_ma_tree_mode(&mut w, &source.tree, source.fast_lz77)?;
 
     // G.1.3: residual-code meta + channels that fit in group_dim.
     let part = partition_channels(source, geometry.group_dim());
@@ -1644,7 +1660,7 @@ pub fn encode_lf_global_with_global_tree(
 
     w.write_bool(true); // LfChannelDequantization all_default
     w.write_bool(true); // G.1.3 have global MA tree
-    write_ma_tree(&mut w, &source.tree)?;
+    write_ma_tree_mode(&mut w, &source.tree, source.fast_lz77)?;
     model
         .tables
         .write_bundle(&mut w)
@@ -1659,7 +1675,13 @@ pub fn encode_lf_global_with_global_tree(
         collect_residuals_indices_stream(source, &part.lf_global, None, 0)?
     };
     let dist_mul = section_dist_multiplier(source, &part.lf_global, None);
-    write_residual_stream_with_tables_dist(&mut w, &model.tables, &events, dist_mul)?;
+    write_residual_stream_with_tables_dist_mode(
+        &mut w,
+        &model.tables,
+        &events,
+        dist_mul,
+        source.fast_lz77,
+    )?;
 
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
@@ -1688,7 +1710,7 @@ fn encode_lf_group_local(
     let stream_idx = lf_group_stream_index(geometry, rect);
     let mut w = BitWriter::new();
     write_modular_header(&mut w, &[], false, source.tree.wp_header())?;
-    write_ma_tree(&mut w, &source.tree)?;
+    write_ma_tree_mode(&mut w, &source.tree, source.fast_lz77)?;
     write_residual_payload_indices_stream(&mut w, source, &part.lf_group, Some(rect), stream_idx)?;
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
@@ -1716,7 +1738,13 @@ pub fn encode_lf_group_with_global_tree(
     write_modular_header(&mut w, &[], true, source.tree.wp_header())?;
     let events = collect_residuals_indices_stream(source, &part.lf_group, Some(rect), stream_idx)?;
     let dist_mul = section_dist_multiplier(source, &part.lf_group, Some(rect));
-    write_residual_stream_with_tables_dist(&mut w, &model.tables, &events, dist_mul)?;
+    write_residual_stream_with_tables_dist_mode(
+        &mut w,
+        &model.tables,
+        &events,
+        dist_mul,
+        source.fast_lz77,
+    )?;
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
 }
@@ -1743,7 +1771,7 @@ fn encode_group_local(source: &ModularSource, rect: Rect, geometry: &Geometry) -
     // A group sub-bitstream declares no transforms of its own: the channel
     // list it works on is the one LfGlobal already transformed.
     write_modular_header(&mut w, &[], false, source.tree.wp_header())?;
-    write_ma_tree(&mut w, &source.tree)?;
+    write_ma_tree_mode(&mut w, &source.tree, source.fast_lz77)?;
     write_residual_payload_indices_stream(
         &mut w,
         source,
@@ -1779,7 +1807,13 @@ pub fn encode_group_with_global_tree(
     let events =
         collect_residuals_indices_stream(source, &part.pass_group, Some(rect), stream_idx)?;
     let dist_mul = section_dist_multiplier(source, &part.pass_group, Some(rect));
-    write_residual_stream_with_tables_dist(&mut w, &model.tables, &events, dist_mul)?;
+    write_residual_stream_with_tables_dist_mode(
+        &mut w,
+        &model.tables,
+        &events,
+        dist_mul,
+        source.fast_lz77,
+    )?;
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
 }
@@ -1869,50 +1903,25 @@ pub(crate) fn build_multi_section_stores_cached(
         })?
     };
 
-    // Assemble non-empty streams in section order for the shared global model.
-    let mut all_secs: Vec<SectionResiduals> = Vec::with_capacity(1 + lf_secs.len() + pg_secs.len());
-    if !part.lf_global.is_empty() {
-        all_secs.push(SectionResiduals {
-            events: lf_global_sec.events.clone(),
-            dist_multiplier: lf_global_sec.dist_multiplier,
-        });
-    }
-    for s in &lf_secs {
-        all_secs.push(SectionResiduals {
-            events: s.events.clone(),
-            dist_multiplier: s.dist_multiplier,
-        });
-    }
-    for s in &pg_secs {
-        all_secs.push(SectionResiduals {
-            events: s.events.clone(),
-            dist_multiplier: s.dist_multiplier,
-        });
-    }
-    if all_secs.is_empty() {
-        all_secs.push(SectionResiduals {
-            events: Vec::new(),
-            dist_multiplier: 0,
-        });
-    }
-
-    // 1. Build local-tree SectionStore from cached events.
+    // 1. Build local-tree SectionStore from cached events (no event clones!).
+    let fast_lz77 = source.fast_lz77;
     let mut local_store = crate::section::SectionStore::new();
     {
         let mut w = BitWriter::new();
         w.write_bool(true);
         w.write_bool(false);
         write_modular_header(&mut w, &source.transforms, false, wp)?;
-        write_ma_tree(&mut w, &source.tree)?;
+        write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
         if part.lf_global.is_empty() {
             write_empty_residual_stream(&mut w, num_contexts)?;
         } else {
-            write_ans_stream(
+            write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &lf_global_sec.events,
                 lf_global_sec.dist_multiplier,
                 source.allow_lz77,
+                fast_lz77,
             )?;
         }
         w.zero_pad_to_byte();
@@ -1930,13 +1939,14 @@ pub(crate) fn build_multi_section_stores_cached(
             })?;
             let mut w = BitWriter::new();
             write_modular_header(&mut w, &[], false, wp)?;
-            write_ma_tree(&mut w, &source.tree)?;
-            write_ans_stream(
+            write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+            write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &sec.events,
                 sec.dist_multiplier,
                 source.allow_lz77,
+                fast_lz77,
             )?;
             w.zero_pad_to_byte();
             Ok::<_, EncodeError>(w.into_bytes())
@@ -1958,13 +1968,14 @@ pub(crate) fn build_multi_section_stores_cached(
             })?;
             let mut w = BitWriter::new();
             write_modular_header(&mut w, &[], false, wp)?;
-            write_ma_tree(&mut w, &source.tree)?;
-            write_ans_stream(
+            write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+            write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &sec.events,
                 sec.dist_multiplier,
                 source.allow_lz77,
+                fast_lz77,
             )?;
             w.zero_pad_to_byte();
             Ok::<_, EncodeError>(w.into_bytes())
@@ -1974,46 +1985,63 @@ pub(crate) fn build_multi_section_stores_cached(
         }
     }
 
-    // 2. Build global model & global-tree SectionStore from the SAME cached events.
+    // 2. Build global model from borrowed references to cached events (zero deep-clone).
     let model_started = crate::lossless::plan_diagnostics_enabled().then(std::time::Instant::now);
-    let model_workers = resources.workers_for(all_secs.len());
-    let plain = tables_from_plain_events(num_contexts.max(1), &all_secs, model_workers)?;
-    let tables = if source.allow_lz77 {
-        match tables_from_lz77_events(num_contexts.max(1), &all_secs, model_workers) {
-            Ok(lz)
-                if residual_model_bits(&lz, &all_secs, true, model_workers)
-                    < residual_model_bits(&plain, &all_secs, false, model_workers) =>
-            {
-                lz
-            }
-            _ => plain,
+    let tables = {
+        let empty_sec = SectionResiduals {
+            events: Vec::new(),
+            dist_multiplier: 0,
+        };
+        let mut all_secs: Vec<&SectionResiduals> =
+            Vec::with_capacity(1 + lf_secs.len() + pg_secs.len());
+        if !part.lf_global.is_empty() {
+            all_secs.push(&lf_global_sec);
         }
-    } else {
-        plain
+        for s in &lf_secs {
+            all_secs.push(s);
+        }
+        for s in &pg_secs {
+            all_secs.push(s);
+        }
+        if all_secs.is_empty() {
+            all_secs.push(&empty_sec);
+        }
+        let model_workers = resources.workers_for(all_secs.len());
+        select_global_residual_tables(
+            num_contexts.max(1),
+            &all_secs,
+            source.allow_lz77,
+            fast_lz77,
+            model_workers,
+        )?
+        .0
     };
     let model_ns = model_started
         .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0);
 
+    // 3. Build global-tree SectionStore, dropping each residual buffer as soon as encoded.
     let mut global_store = crate::section::SectionStore::new();
     {
         let mut w = BitWriter::new();
         w.write_bool(true);
         w.write_bool(true);
-        write_ma_tree(&mut w, &source.tree)?;
+        write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
         tables
             .write_bundle(&mut w)
             .map_err(|_| EncodeError::unsupported("global residual D bundle", "C.2.1"))?;
         write_modular_header(&mut w, &source.transforms, true, wp)?;
-        write_residual_stream_with_tables_dist(
+        write_residual_stream_with_tables_dist_mode(
             &mut w,
             &tables,
             &lf_global_sec.events,
             lf_global_sec.dist_multiplier,
+            fast_lz77,
         )?;
         w.zero_pad_to_byte();
         global_store.push(w.into_bytes());
     }
+    drop(lf_global_sec);
     if part.lf_group.is_empty() {
         for _ in 0..n_lf {
             global_store.push_empty();
@@ -2026,11 +2054,12 @@ pub(crate) fn build_multi_section_stores_cached(
             })?;
             let mut w = BitWriter::new();
             write_modular_header(&mut w, &[], true, wp)?;
-            write_residual_stream_with_tables_dist(
+            write_residual_stream_with_tables_dist_mode(
                 &mut w,
                 &tables,
                 &sec.events,
                 sec.dist_multiplier,
+                fast_lz77,
             )?;
             w.zero_pad_to_byte();
             Ok::<_, EncodeError>(w.into_bytes())
@@ -2039,6 +2068,7 @@ pub(crate) fn build_multi_section_stores_cached(
             global_store.push(b);
         }
     }
+    drop(lf_secs);
     global_store.push_empty(); // HfGlobal
     if part.pass_group.is_empty() {
         for _ in 0..n_pg {
@@ -2052,11 +2082,12 @@ pub(crate) fn build_multi_section_stores_cached(
             })?;
             let mut w = BitWriter::new();
             write_modular_header(&mut w, &[], true, wp)?;
-            write_residual_stream_with_tables_dist(
+            write_residual_stream_with_tables_dist_mode(
                 &mut w,
                 &tables,
                 &sec.events,
                 sec.dist_multiplier,
+                fast_lz77,
             )?;
             w.zero_pad_to_byte();
             Ok::<_, EncodeError>(w.into_bytes())
@@ -2065,6 +2096,7 @@ pub(crate) fn build_multi_section_stores_cached(
             global_store.push(b);
         }
     }
+    drop(pg_secs);
 
     Ok((local_store, global_store, model_ns))
 }
@@ -2083,36 +2115,38 @@ pub(crate) fn exact_multi_section_residual_bits(
         crate::EncodeResources::groups(workers)
     };
     let section_events = collect_all_section_residuals(source, geometry, resources)?;
+    let section_refs: Vec<&SectionResiduals> = section_events.iter().collect();
     let num_contexts = source.tree.num_contexts().max(1);
-    let sec_workers = resources.workers_for(section_events.len());
+    let sec_workers = resources.workers_for(section_refs.len());
 
     // 1. Shared global residual D bundle + per-section streams.
-    let plain = tables_from_plain_events(num_contexts, &section_events, sec_workers)?;
-    let mut global_bits = residual_model_bits(&plain, &section_events, false, sec_workers);
-    if source.allow_lz77
-        && let Ok(lz) = tables_from_lz77_events(num_contexts, &section_events, sec_workers)
-    {
-        global_bits = global_bits.min(residual_model_bits(&lz, &section_events, true, sec_workers));
-    }
+    let (_, global_bits) = select_global_residual_tables(
+        num_contexts,
+        &section_refs,
+        source.allow_lz77,
+        source.fast_lz77,
+        sec_workers,
+    )?;
 
     // 2. Local per-section residual streams (plus extra per-section tree bits).
-    let tree_bits = ma_tree_bit_cost(&source.tree).unwrap_or(0);
-    let local_parts = map_section_chunks(&section_events, sec_workers, |chunk| {
+    let tree_bits = ma_tree_bit_cost_mode(&source.tree, source.fast_lz77).unwrap_or(0);
+    let local_parts = map_section_chunks(&section_refs, sec_workers, |chunk| {
         let mut sum = 0u64;
         for sec in chunk {
             let mut w = BitWriter::counting();
-            write_ans_stream(
+            write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &sec.events,
                 sec.dist_multiplier,
                 source.allow_lz77,
+                source.fast_lz77,
             )?;
             sum = sum.saturating_add(w.bit_len());
         }
         Ok(sum)
     })?;
-    let extra_trees = u64::try_from(section_events.len().saturating_sub(1))
+    let extra_trees = u64::try_from(section_refs.len().saturating_sub(1))
         .unwrap_or(0)
         .saturating_mul(tree_bits);
     let local_bits = local_parts
@@ -2148,23 +2182,66 @@ pub(crate) fn build_global_residual_model_with_resources(
 ) -> Result<GlobalResidualModel> {
     source.validate()?;
     let section_events = collect_all_section_residuals(source, geometry, resources)?;
+    let section_refs: Vec<&SectionResiduals> = section_events.iter().collect();
     let num_contexts = source.tree.num_contexts().max(1);
-    let workers = resources.workers_for(section_events.len());
-    let plain = tables_from_plain_events(num_contexts, &section_events, workers)?;
-    let tables = if source.allow_lz77 {
-        match tables_from_lz77_events(num_contexts, &section_events, workers) {
-            Ok(lz)
-                if residual_model_bits(&lz, &section_events, true, workers)
-                    < residual_model_bits(&plain, &section_events, false, workers) =>
-            {
-                lz
-            }
-            _ => plain,
-        }
-    } else {
-        plain
-    };
+    let workers = resources.workers_for(section_refs.len());
+    let (tables, _) = select_global_residual_tables(
+        num_contexts,
+        &section_refs,
+        source.allow_lz77,
+        source.fast_lz77,
+        workers,
+    )?;
     Ok(GlobalResidualModel { tables })
+}
+
+/// Selects the shorter global residual model (plain vs joint LZ77) with a
+/// single literal census and at most one LZ77 pass across `sections`,
+/// returning both the chosen [`EntropyTables`] and its bit price.
+fn select_global_residual_tables(
+    num_contexts: usize,
+    sections: &[&SectionResiduals],
+    allow_lz77: bool,
+    fast_lz77: bool,
+    workers: usize,
+) -> Result<(EntropyTables, u64)> {
+    let num_contexts = num_contexts.max(1);
+    let total_events: usize = sections.iter().map(|s| s.events.len()).sum();
+    let (mut lit_census, any_lit) = merged_literal_census(num_contexts, sections, workers)?;
+    seed_empty_contexts(&mut lit_census, num_contexts, !any_lit);
+
+    let (plain, plain_bits_opt) =
+        tables_from_plain_events(num_contexts, sections, &lit_census, any_lit, workers)?;
+    let resolve_plain_bits = |opt: Option<u64>| -> u64 {
+        opt.unwrap_or_else(|| {
+            if total_events <= 4096 {
+                residual_model_bits(&plain, sections, false, false, workers)
+            } else {
+                estimate_model_bits_from_census(&plain, &lit_census, None, 0, sections)
+                    .unwrap_or(u64::MAX / 4)
+            }
+        })
+    };
+
+    if allow_lz77
+        && let Ok((lz, lz_bits)) = tables_from_lz77_events(
+            num_contexts,
+            sections,
+            &lit_census,
+            any_lit,
+            workers,
+            fast_lz77,
+        )
+    {
+        let plain_bits = resolve_plain_bits(plain_bits_opt);
+        if lz_bits < plain_bits {
+            return Ok((lz, lz_bits));
+        }
+        return Ok((plain, plain_bits));
+    }
+
+    let plain_bits = resolve_plain_bits(plain_bits_opt);
+    Ok((plain, plain_bits))
 }
 
 /// Splits `sections` into at most `workers` contiguous chunks, maps each
@@ -2177,13 +2254,13 @@ pub(crate) fn build_global_residual_model_with_resources(
 /// so the first error in section order is still the one reported, and the
 /// sums (hence the tables and the bytes) cannot depend on the worker count
 /// (Contract A).
-fn map_section_chunks<T, F>(sections: &[SectionResiduals], workers: usize, f: F) -> Result<Vec<T>>
+fn map_section_chunks<T, F>(sections: &[&SectionResiduals], workers: usize, f: F) -> Result<Vec<T>>
 where
     T: Send,
-    F: Fn(&[SectionResiduals]) -> Result<T> + Sync,
+    F: Fn(&[&SectionResiduals]) -> Result<T> + Sync,
 {
     let chunk = sections.len().div_ceil(workers.max(1)).max(1);
-    let chunks: Vec<&[SectionResiduals]> = sections.chunks(chunk).collect();
+    let chunks: Vec<&[&SectionResiduals]> = sections.chunks(chunk).collect();
     crate::resources::ordered_map(chunks.len(), workers, |index| {
         f(chunks.get(index).copied().unwrap_or(&[]))
     })
@@ -2280,7 +2357,7 @@ fn collect_all_section_residuals(
 /// section order, plus whether there was any event at all.
 fn literal_census(
     num_contexts: usize,
-    sections: &[SectionResiduals],
+    sections: &[&SectionResiduals],
 ) -> Result<(TokenCensus, bool)> {
     let mut census = TokenCensus::new(num_contexts)?;
     let mut any = false;
@@ -2296,7 +2373,7 @@ fn literal_census(
 /// The literal census of every section, built per chunk and merged in order.
 fn merged_literal_census(
     num_contexts: usize,
-    sections: &[SectionResiduals],
+    sections: &[&SectionResiduals],
     workers: usize,
 ) -> Result<(TokenCensus, bool)> {
     let mut census = TokenCensus::new(num_contexts)?;
@@ -2310,23 +2387,168 @@ fn merged_literal_census(
     Ok((census, any))
 }
 
+/// Deterministic (Contract A) bit-length price for `tables` over a precomputed
+/// `TokenCensus` (plus optional per-context LZ77 length-token counts and extra
+/// bits), using exact bundle header bits + exact `Histogram::from_counts` (ANS)
+/// or `PrefixEncoder::from_counts` (Prefix) symbol costs + exact extra bits.
+fn estimate_model_bits_from_census(
+    tables: &EntropyTables,
+    census: &TokenCensus,
+    len_tok_counts: Option<&[Vec<u64>]>,
+    len_extra_bits: u64,
+    sections: &[&SectionResiduals],
+) -> Result<u64> {
+    let nonempty_secs = sections.iter().filter(|s| !s.events.is_empty()).count();
+    let empty_secs = sections.len().saturating_sub(nonempty_secs);
+    estimate_model_bits_from_census_sections(
+        tables,
+        census,
+        len_tok_counts,
+        len_extra_bits,
+        nonempty_secs,
+        empty_secs,
+    )
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "census bit pricing sums non-negative counts well inside f64 exact range"
+)]
+fn estimate_model_bits_from_census_sections(
+    tables: &EntropyTables,
+    census: &TokenCensus,
+    len_tok_counts: Option<&[Vec<u64>]>,
+    len_extra_bits: u64,
+    nonempty_secs: usize,
+    empty_secs: usize,
+) -> Result<u64> {
+    let bundle_bits = tables_bundle_bit_len(tables);
+    let cmap = tables.context_map();
+    let num_dist = cmap.num_dist();
+    let num_clusters = cmap.num_clusters();
+
+    let mut counts: Vec<Vec<u64>> = vec![Vec::new(); num_clusters];
+    let mut val_extra_bits = 0u64;
+    for ctx in 0..num_dist {
+        let cl = cmap.cluster_of(ctx)?;
+        let config = tables
+            .config(cl)
+            .ok_or_else(|| EncodeError::unsupported("missing cluster hybrid config", "C.2.1"))?;
+        let Some(slot) = counts.get_mut(cl) else {
+            continue;
+        };
+        if let Some(hist) = census.context(ctx) {
+            for (value, count) in hist.iter() {
+                let split = config.tokenize(value)?;
+                let tok = split.token as usize;
+                if slot.len() <= tok {
+                    slot.resize(tok + 1, 0);
+                }
+                if let Some(entry) = slot.get_mut(tok) {
+                    *entry = entry.saturating_add(count);
+                }
+                val_extra_bits = val_extra_bits
+                    .saturating_add(count.saturating_mul(u64::from(split.extra_bits)));
+            }
+        }
+        if let Some(len_counts) = len_tok_counts.and_then(|v| v.get(ctx)) {
+            for (tok, &count) in len_counts.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                if slot.len() <= tok {
+                    slot.resize(tok + 1, 0);
+                }
+                if let Some(entry) = slot.get_mut(tok) {
+                    *entry = entry.saturating_add(count);
+                }
+            }
+        }
+    }
+
+    if tables.uses_prefix_code() {
+        let mut sym_bits = 0u64;
+        for cluster_counts in &counts {
+            let mut padded = cluster_counts.clone();
+            if padded.is_empty() {
+                padded.push(0);
+            }
+            let pref = PrefixEncoder::from_counts(&padded)?;
+            for (tok, &c) in padded.iter().enumerate() {
+                if c > 0 {
+                    let tok_u32 = u32::try_from(tok).unwrap_or(u32::MAX);
+                    sym_bits = sym_bits
+                        .saturating_add(c.saturating_mul(u64::from(pref.code_length(tok_u32))));
+                }
+            }
+        }
+        return Ok(bundle_bits
+            .saturating_add(sym_bits)
+            .saturating_add(val_extra_bits)
+            .saturating_add(len_extra_bits));
+    }
+
+    let log_alpha = tables.log_alphabet_size();
+    let mut sym_bits_f64 = 0.0f64;
+    for cluster_counts in &counts {
+        let hist = Histogram::from_counts(cluster_counts, log_alpha)?;
+        let probs = hist.probabilities();
+        for (tok, &c) in cluster_counts.iter().enumerate() {
+            if c > 0 {
+                let p = probs.get(tok).copied().unwrap_or(1).max(1);
+                sym_bits_f64 += (c as f64) * (12.0 - f64::from(p).log2());
+            }
+        }
+    }
+    let sym_bits = if sym_bits_f64.is_finite() {
+        sym_bits_f64.max(0.0).ceil() as u64
+    } else {
+        u64::MAX / 4
+    };
+    let state_overhead = (nonempty_secs as u64)
+        .saturating_mul(20)
+        .saturating_add((empty_secs as u64).saturating_mul(32));
+
+    Ok(bundle_bits
+        .saturating_add(sym_bits)
+        .saturating_add(val_extra_bits)
+        .saturating_add(len_extra_bits)
+        .saturating_add(state_overhead))
+}
+
 fn tables_from_plain_events(
     num_contexts: usize,
-    sections: &[SectionResiduals],
+    sections: &[&SectionResiduals],
+    census: &TokenCensus,
+    any: bool,
     workers: usize,
-) -> Result<EntropyTables> {
+) -> Result<(EntropyTables, Option<u64>)> {
     let num_contexts = num_contexts.max(1);
     let total_events: usize = sections.iter().map(|s| s.events.len()).sum();
-    let (mut census, any) = merged_literal_census(num_contexts, sections, workers)?;
-    seed_empty_contexts(&mut census, num_contexts, !any);
-    let config = best_hybrid_config(&census, num_contexts, None)?;
+    let config = best_hybrid_config(census, num_contexts, None)?;
     let id_plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
-    let mut best = EntropyTables::build(&id_plan, &census)
+    let mut best = EntropyTables::build(&id_plan, census)
         .map_err(|_| EncodeError::unsupported("shared plain residual tables", "C.2.1"))?;
-    let mut best_bits = residual_model_bits(&best, sections, false, workers);
+
+    // Single candidate: skip pricing altogether; caller only prices if LZ77 succeeds.
+    if num_contexts == 1 && total_events > 4096 {
+        return Ok((best, None));
+    }
+
+    let price_plain = |tables: &EntropyTables| -> u64 {
+        if total_events <= 4096 {
+            residual_model_bits(tables, sections, false, false, workers)
+        } else {
+            estimate_model_bits_from_census(tables, census, None, 0, sections)
+                .unwrap_or(u64::MAX / 4)
+        }
+    };
+    let mut best_bits = price_plain(&best);
 
     if num_contexts > 1 {
-        let (cluster_map, num_clusters) = cluster_residual_contexts(&census, num_contexts);
+        let (cluster_map, num_clusters) = cluster_residual_contexts(census, num_contexts);
         if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
             let mut cluster_census = TokenCensus::new(num_clusters)?;
             for ctx in 0..num_contexts {
@@ -2349,8 +2571,8 @@ fn tables_from_plain_events(
                 log_alphabet_size: None,
                 lz77: None,
             };
-            if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census) {
-                let bits = residual_model_bits(&cl_tables, sections, false, workers);
+            if let Ok(cl_tables) = EntropyTables::build(&cl_plan, census) {
+                let bits = price_plain(&cl_tables);
                 if bits < best_bits {
                     best_bits = bits;
                     best = cl_tables;
@@ -2361,33 +2583,35 @@ fn tables_from_plain_events(
 
     if total_events <= 4096
         && let Ok(pref_plan) = EncoderPlan::identity(num_contexts, CodingMode::Prefix, config)
-        && let Ok(pref_tables) = EntropyTables::build(&pref_plan, &census)
+        && let Ok(pref_tables) = EntropyTables::build(&pref_plan, census)
     {
-        let bits = residual_model_bits(&pref_tables, sections, false, workers);
+        let bits = price_plain(&pref_tables);
         if bits < best_bits {
+            best_bits = bits;
             best = pref_tables;
         }
     }
-    Ok(best)
+    Ok((best, Some(best_bits)))
 }
 
 fn tables_from_lz77_events(
     num_contexts: usize,
-    sections: &[SectionResiduals],
+    sections: &[&SectionResiduals],
+    lit_census: &TokenCensus,
+    any_lit: bool,
     workers: usize,
-) -> Result<EntropyTables> {
+    fast_lz77: bool,
+) -> Result<(EntropyTables, u64)> {
     let num_contexts = num_contexts.max(1);
-    // Literal-only census first → min_symbol.
-    let (mut lit_census, any_lit) = merged_literal_census(num_contexts, sections, workers)?;
     if !any_lit {
         return Err(EncodeError::unsupported(
             "LZ77 with no residual samples across sections",
             "C.3.3",
         ));
     }
-    seed_empty_contexts(&mut lit_census, num_contexts, false);
-    let config = best_hybrid_config(&lit_census, num_contexts, None)?;
-    let max_lit_token = max_token_in_census(&lit_census, num_contexts, &config)?;
+    let total_events: usize = sections.iter().map(|s| s.events.len()).sum();
+    let config = best_hybrid_config(lit_census, num_contexts, None)?;
+    let max_lit_token = max_token_in_census(lit_census, num_contexts, &config)?;
     let min_symbol = choose_min_symbol(max_lit_token).ok_or_else(|| {
         EncodeError::unsupported(
             "residual tokens too large for ANS LZ77 min_symbol",
@@ -2399,21 +2623,34 @@ fn tables_from_lz77_events(
 
     let dist_ctx = num_contexts;
     let num_dist = num_contexts + 1;
-    // The greedy LZ77 parse is per section (matches never cross a section),
-    // so each chunk parses and counts its own sections; the merged counts
-    // are the serial loop's.
+    // Keep coded event streams only for tiny frames (<= 4096 events) where exact
+    // replay is instant and costs < 100 KB; larger frames price directly from the
+    // merged census + exact length-token counts with zero extra RSS and a single
+    // LZ77 pass across the frame.
+    let keep_coded = total_events <= 4096;
     let parts = map_section_chunks(sections, workers, |chunk| {
         let mut census = TokenCensus::new(num_dist)?;
+        let mut len_tok_counts: Vec<Vec<u64>> = vec![Vec::new(); num_contexts];
+        let mut len_extra_bits = 0u64;
         let mut any_copy = false;
+        let mut chunk_coded: Vec<Vec<LzEvent>> = if keep_coded {
+            Vec::with_capacity(chunk.len())
+        } else {
+            Vec::new()
+        };
         for sec in chunk {
             if sec.events.is_empty() {
+                if keep_coded {
+                    chunk_coded.push(Vec::new());
+                }
                 continue;
             }
-            let coded = greedy_lz77_events(
+            let coded = greedy_lz77_events_mode(
                 &sec.events,
                 RESIDUAL_LZ77_MIN_LENGTH,
                 max_length,
                 sec.dist_multiplier,
+                fast_lz77,
             );
             for ev in &coded {
                 match *ev {
@@ -2424,18 +2661,59 @@ fn tables_from_lz77_events(
                         raw_distance,
                     } => {
                         any_copy = true;
-                        census.record_copy(ctx, length, raw_distance, dist_ctx, &lz77)?;
+                        let length_tok = lz77.tokenize_length(length)?;
+                        census.record_token(ctx, length_tok.token)?;
+                        census.record(dist_ctx, raw_distance)?;
+                        if let Some(slot) = len_tok_counts.get_mut(ctx) {
+                            let tok = length_tok.token as usize;
+                            if slot.len() <= tok {
+                                slot.resize(tok + 1, 0);
+                            }
+                            if let Some(entry) = slot.get_mut(tok) {
+                                *entry = entry.saturating_add(1);
+                            }
+                        }
+                        len_extra_bits =
+                            len_extra_bits.saturating_add(u64::from(length_tok.extra_bits));
                     }
                 }
             }
+            if keep_coded {
+                chunk_coded.push(coded);
+            }
         }
-        Ok((census, any_copy))
+        Ok((
+            census,
+            len_tok_counts,
+            len_extra_bits,
+            any_copy,
+            chunk_coded,
+        ))
     })?;
     let mut census = TokenCensus::new(num_dist)?;
+    let mut len_tok_counts: Vec<Vec<u64>> = vec![Vec::new(); num_contexts];
+    let mut len_extra_bits = 0u64;
     let mut any_copy = false;
-    for (part, part_any) in parts {
+    let mut all_coded: Vec<Vec<LzEvent>> = if keep_coded {
+        Vec::with_capacity(sections.len())
+    } else {
+        Vec::new()
+    };
+    for (part, part_len_toks, part_extra, part_any, part_coded) in parts {
         census.merge_from(part)?;
+        for (dst, src) in len_tok_counts.iter_mut().zip(part_len_toks) {
+            if dst.len() < src.len() {
+                dst.resize(src.len(), 0);
+            }
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = d.saturating_add(s);
+            }
+        }
+        len_extra_bits = len_extra_bits.saturating_add(part_extra);
         any_copy |= part_any;
+        if keep_coded {
+            all_coded.extend(part_coded);
+        }
     }
     if !any_copy {
         return Err(EncodeError::unsupported(
@@ -2444,75 +2722,100 @@ fn tables_from_lz77_events(
         ));
     }
     seed_empty_contexts(&mut census, num_dist, false);
-    let dist_config = best_hybrid_config_for_ctx(&census, dist_ctx).unwrap_or(config);
+
+    let price_lz = |tables: &EntropyTables| -> u64 {
+        if keep_coded {
+            let streams = all_coded.iter().fold(0u64, |acc, coded| {
+                acc.saturating_add(stream_bit_len_coded(tables, coded))
+            });
+            tables_bundle_bit_len(tables).saturating_add(streams)
+        } else {
+            estimate_model_bits_from_census(
+                tables,
+                &census,
+                Some(&len_tok_counts),
+                len_extra_bits,
+                sections,
+            )
+            .unwrap_or(u64::MAX / 4)
+        }
+    };
+
     let shared_plan = EncoderPlan::identity_with_lz77(num_contexts, CodingMode::Ans, config, lz77)
         .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables", "Table C.1"))?;
     let mut best_tables = EntropyTables::build(&shared_plan, &census)
         .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables build", "C.2.1"))?;
-    let mut best_bits = residual_model_bits(&best_tables, sections, true, workers);
-    if let Ok(ded_plan) = EncoderPlan::identity_with_dedicated_lz77(
-        num_contexts,
-        CodingMode::Ans,
-        config,
-        dist_config,
-        lz77,
-    ) && let Ok(ded_tables) = EntropyTables::build(&ded_plan, &census)
-    {
-        let bits = residual_model_bits(&ded_tables, sections, true, workers);
-        if bits < best_bits {
-            best_bits = bits;
-            best_tables = ded_tables;
-        }
-    }
-    if num_contexts > 1 {
-        let (mut cluster_map, num_lit_clusters) = cluster_residual_contexts(&census, num_contexts);
-        if num_lit_clusters < 255
-            && let Ok(dist_cl) = u8::try_from(num_lit_clusters)
+    let mut best_bits = price_lz(&best_tables);
+
+    if !fast_lz77 {
+        let dist_config = best_hybrid_config_for_ctx(&census, dist_ctx).unwrap_or(config);
+        if let Ok(ded_plan) = EncoderPlan::identity_with_dedicated_lz77(
+            num_contexts,
+            CodingMode::Ans,
+            config,
+            dist_config,
+            lz77,
+        ) && let Ok(ded_tables) = EntropyTables::build(&ded_plan, &census)
         {
-            cluster_map.push(dist_cl);
-            let total_clusters = num_lit_clusters + 1;
-            if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
-                let mut cluster_census = TokenCensus::new(total_clusters)?;
-                for ctx in 0..num_dist {
-                    let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
-                    if let Some(hist) = census.context(ctx) {
-                        for (val, cnt) in hist.iter() {
-                            cluster_census.record_many(cl, val, cnt)?;
+            let bits = price_lz(&ded_tables);
+            if bits < best_bits {
+                best_bits = bits;
+                best_tables = ded_tables;
+            }
+        }
+        if num_contexts > 1 {
+            let (mut cluster_map, num_lit_clusters) =
+                cluster_residual_contexts(&census, num_contexts);
+            if num_lit_clusters < 255
+                && let Ok(dist_cl) = u8::try_from(num_lit_clusters)
+            {
+                cluster_map.push(dist_cl);
+                let total_clusters = num_lit_clusters + 1;
+                if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+                    let mut cluster_census = TokenCensus::new(total_clusters)?;
+                    for ctx in 0..num_dist {
+                        let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+                        if let Some(hist) = census.context(ctx) {
+                            for (val, cnt) in hist.iter() {
+                                cluster_census.record_many(cl, val, cnt)?;
+                            }
                         }
                     }
-                }
-                seed_empty_contexts(&mut cluster_census, total_clusters, false);
-                let mut configs: Vec<HybridUintConfig> = (0..num_lit_clusters)
-                    .map(|cl| {
-                        best_hybrid_config_for_ctx_capped(&cluster_census, cl, min_symbol)
-                            .unwrap_or(config)
-                    })
-                    .collect();
-                configs.push(dist_config);
-                let cl_plan = EncoderPlan {
-                    mode: CodingMode::Ans,
-                    context_map: cmap,
-                    context_map_form: ContextMapForm::Auto,
-                    configs,
-                    log_alphabet_size: None,
-                    lz77: Some(lz77),
-                };
-                if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census) {
-                    let bits = residual_model_bits(&cl_tables, sections, true, workers);
-                    if bits < best_bits {
-                        best_tables = cl_tables;
+                    seed_empty_contexts(&mut cluster_census, total_clusters, false);
+                    let mut configs: Vec<HybridUintConfig> = (0..num_lit_clusters)
+                        .map(|cl| {
+                            best_hybrid_config_for_ctx_capped(&cluster_census, cl, min_symbol)
+                                .unwrap_or(config)
+                        })
+                        .collect();
+                    configs.push(dist_config);
+                    let cl_plan = EncoderPlan {
+                        mode: CodingMode::Ans,
+                        context_map: cmap,
+                        context_map_form: ContextMapForm::Auto,
+                        configs,
+                        log_alphabet_size: None,
+                        lz77: Some(lz77),
+                    };
+                    if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census) {
+                        let bits = price_lz(&cl_tables);
+                        if bits < best_bits {
+                            best_bits = bits;
+                            best_tables = cl_tables;
+                        }
                     }
                 }
             }
         }
     }
-    Ok(best_tables)
+    Ok((best_tables, best_bits))
 }
 
 fn residual_model_bits(
     tables: &EntropyTables,
-    sections: &[SectionResiduals],
+    sections: &[&SectionResiduals],
     use_lz77: bool,
+    fast_lz77: bool,
     workers: usize,
 ) -> u64 {
     // Saturating sums of non-negative terms are min(true sum, MAX) in any
@@ -2524,6 +2827,7 @@ fn residual_model_bits(
                 &sec.events,
                 sec.dist_multiplier,
                 use_lz77,
+                fast_lz77,
             ))
         }))
     });
@@ -2546,11 +2850,41 @@ fn stream_bit_len(
     events: &[(usize, u32)],
     dist_multiplier: u32,
     use_lz77: bool,
+    fast_lz77: bool,
 ) -> u64 {
     let mut w = BitWriter::counting();
-    if write_residual_stream_with_tables_inner(&mut w, tables, events, dist_multiplier, use_lz77)
-        .is_err()
+    if write_residual_stream_with_tables_inner(
+        &mut w,
+        tables,
+        events,
+        dist_multiplier,
+        use_lz77,
+        fast_lz77,
+    )
+    .is_err()
     {
+        return u64::MAX / 4;
+    }
+    w.bit_len()
+}
+
+fn stream_bit_len_coded(tables: &EntropyTables, coded: &[LzEvent]) -> u64 {
+    let mut w = BitWriter::counting();
+    let mut encoder = SymbolEncoder::new(tables);
+    for ev in coded {
+        let res = match *ev {
+            LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value),
+            LzEvent::Copy {
+                ctx,
+                length,
+                raw_distance,
+            } => encoder.push_copy(ctx, length, raw_distance),
+        };
+        if res.is_err() {
+            return u64::MAX / 4;
+        }
+    }
+    if encoder.write_stream(&mut w).is_err() {
         return u64::MAX / 4;
     }
     w.bit_len()
@@ -2633,6 +2967,10 @@ fn write_modular_header(
 ///
 /// Tree-code emission or a bit writer error.
 pub fn write_ma_tree(w: &mut BitWriter, tree: &MaTree) -> Result<()> {
+    write_ma_tree_mode(w, tree, false)
+}
+
+fn write_ma_tree_mode(w: &mut BitWriter, tree: &MaTree, fast: bool) -> Result<()> {
     let mut events: Vec<(usize, u32)> = Vec::new();
     let mut max_val = 0u32;
     let mut queue = std::collections::VecDeque::new();
@@ -2691,6 +3029,13 @@ pub fn write_ma_tree(w: &mut BitWriter, tree: &MaTree) -> Result<()> {
                 }
             }
             if ok {
+                // At Effort 1 (`fast == true`), single-leaf trees emit
+                // `TREE_CODE` directly instead of running 12 `EntropyTables`
+                // trial builds per group.
+                if fast && tree.num_contexts() == 1 {
+                    append_bits(w, &flat_w);
+                    return Ok(());
+                }
                 best = Some(flat_w);
             }
         }
@@ -2751,8 +3096,12 @@ pub fn write_ma_tree(w: &mut BitWriter, tree: &MaTree) -> Result<()> {
 ///
 /// As [`write_ma_tree`].
 pub fn ma_tree_bit_cost(tree: &MaTree) -> Result<u64> {
+    ma_tree_bit_cost_mode(tree, false)
+}
+
+fn ma_tree_bit_cost_mode(tree: &MaTree, fast: bool) -> Result<u64> {
     let mut w = BitWriter::counting();
-    write_ma_tree(&mut w, tree)?;
+    write_ma_tree_mode(&mut w, tree, fast)?;
     Ok(w.bit_len())
 }
 
@@ -2977,12 +3326,13 @@ fn write_residual_payload_indices_stream(
 ) -> Result<()> {
     let events = collect_residuals_indices_stream(source, indices, rect, stream_index)?;
     let dist_mul = section_dist_multiplier(source, indices, rect);
-    write_ans_stream(
+    write_ans_stream_mode(
         w,
         source.tree.num_contexts(),
         &events,
         dist_mul,
         source.allow_lz77,
+        source.fast_lz77,
     )
 }
 
@@ -3018,14 +3368,15 @@ fn write_empty_residual_stream(w: &mut BitWriter, num_contexts: usize) -> Result
 /// Residual stream only (ANS seed + tokens), reusing a shared D bundle.
 ///
 /// Used after G.1.3 global residual tables when `use_global_tree` is true.
-fn write_residual_stream_with_tables_dist(
+fn write_residual_stream_with_tables_dist_mode(
     w: &mut BitWriter,
     tables: &EntropyTables,
     events: &[(usize, u32)],
     dist_multiplier: u32,
+    fast_lz77: bool,
 ) -> Result<()> {
     let use_lz77 = tables.lz77().is_some();
-    write_residual_stream_with_tables_inner(w, tables, events, dist_multiplier, use_lz77)
+    write_residual_stream_with_tables_inner(w, tables, events, dist_multiplier, use_lz77, fast_lz77)
 }
 
 fn write_residual_stream_with_tables_inner(
@@ -3034,6 +3385,7 @@ fn write_residual_stream_with_tables_inner(
     events: &[(usize, u32)],
     dist_multiplier: u32,
     use_lz77: bool,
+    fast_lz77: bool,
 ) -> Result<()> {
     let mut encoder = SymbolEncoder::new(tables);
     if use_lz77 {
@@ -3046,7 +3398,13 @@ fn write_residual_stream_with_tables_inner(
         let coded = if events.is_empty() {
             Vec::new()
         } else {
-            greedy_lz77_events(events, lz77.min_length, max_length, dist_multiplier)
+            greedy_lz77_events_mode(
+                events,
+                lz77.min_length,
+                max_length,
+                dist_multiplier,
+                fast_lz77,
+            )
         };
         for ev in coded {
             match ev {
@@ -3087,9 +3445,22 @@ fn write_ans_stream(
     dist_multiplier: u32,
     allow_lz77: bool,
 ) -> Result<()> {
+    write_ans_stream_mode(w, num_contexts, events, dist_multiplier, allow_lz77, false)
+}
+
+fn write_ans_stream_mode(
+    w: &mut BitWriter,
+    num_contexts: usize,
+    events: &[(usize, u32)],
+    dist_multiplier: u32,
+    allow_lz77: bool,
+    fast_lz77: bool,
+) -> Result<()> {
     let plain = encode_ans_stream_plain(num_contexts, events)?;
     let best = if allow_lz77 {
-        match encode_ans_stream_lz77(num_contexts, events, dist_multiplier) {
+        let bit_cap = fast_lz77.then(|| plain.bit_len());
+        match encode_ans_stream_lz77_mode(num_contexts, events, dist_multiplier, fast_lz77, bit_cap)
+        {
             Ok(lz) if lz.bit_len() < plain.bit_len() => lz,
             _ => plain,
         }
@@ -3191,6 +3562,16 @@ pub(crate) fn encode_ans_stream_lz77(
     events: &[(usize, u32)],
     dist_multiplier: u32,
 ) -> Result<BitWriter> {
+    encode_ans_stream_lz77_mode(num_contexts, events, dist_multiplier, false, None)
+}
+
+fn encode_ans_stream_lz77_mode(
+    num_contexts: usize,
+    events: &[(usize, u32)],
+    dist_multiplier: u32,
+    fast_lz77: bool,
+    plain_bit_cap: Option<u64>,
+) -> Result<BitWriter> {
     if events.is_empty() {
         return Err(EncodeError::unsupported(
             "LZ77 on an empty residual stream",
@@ -3217,7 +3598,13 @@ pub(crate) fn encode_ans_stream_lz77(
     // length_base ≤ 255 - min_symbol so the length trigger stays in 0..255.
     let max_length = RESIDUAL_LZ77_MIN_LENGTH + (255 - min_symbol);
     let lz77 = residual_lz77_params(min_symbol)?;
-    let coded = greedy_lz77_events(events, lz77.min_length, max_length, dist_multiplier);
+    let coded = greedy_lz77_events_mode(
+        events,
+        lz77.min_length,
+        max_length,
+        dist_multiplier,
+        fast_lz77,
+    );
     if !coded.iter().any(|e| matches!(e, LzEvent::Copy { .. })) {
         return Err(EncodeError::unsupported(
             "LZ77 with no copies adopted",
@@ -3228,6 +3615,13 @@ pub(crate) fn encode_ans_stream_lz77(
     let dist_ctx = num_contexts;
     let num_dist = num_contexts + 1;
     let mut census = TokenCensus::new(num_dist)?;
+    let track_len_counts = fast_lz77 && plain_bit_cap.is_some() && events.len() > 4096;
+    let mut len_tok_counts: Vec<Vec<u64>> = if track_len_counts {
+        vec![Vec::new(); num_contexts]
+    } else {
+        Vec::new()
+    };
+    let mut len_extra_bits = 0u64;
     for ev in &coded {
         match *ev {
             LzEvent::Lit { ctx, value } => census.record(ctx, value)?,
@@ -3235,7 +3629,26 @@ pub(crate) fn encode_ans_stream_lz77(
                 ctx,
                 length,
                 raw_distance,
-            } => census.record_copy(ctx, length, raw_distance, dist_ctx, &lz77)?,
+            } => {
+                if track_len_counts {
+                    let length_tok = lz77.tokenize_length(length)?;
+                    census.record_token(ctx, length_tok.token)?;
+                    census.record(dist_ctx, raw_distance)?;
+                    if let Some(slot) = len_tok_counts.get_mut(ctx) {
+                        let tok = length_tok.token as usize;
+                        if slot.len() <= tok {
+                            slot.resize(tok + 1, 0);
+                        }
+                        if let Some(entry) = slot.get_mut(tok) {
+                            *entry = entry.saturating_add(1);
+                        }
+                    }
+                    len_extra_bits =
+                        len_extra_bits.saturating_add(u64::from(length_tok.extra_bits));
+                } else {
+                    census.record_copy(ctx, length, raw_distance, dist_ctx, &lz77)?;
+                }
+            }
         }
     }
     seed_empty_contexts(&mut census, num_dist, false);
@@ -3246,11 +3659,10 @@ pub(crate) fn encode_ans_stream_lz77(
             "C.3.3",
         ));
     }
-    let encode_with_plan = |plan: EncoderPlan| -> Result<BitWriter> {
-        let tables = EntropyTables::build(&plan, &census)?;
+    let encode_with_tables = |tables: &EntropyTables| -> Result<BitWriter> {
         let mut w = BitWriter::new();
         tables.write_bundle(&mut w)?;
-        let mut encoder = SymbolEncoder::new(&tables);
+        let mut encoder = SymbolEncoder::new(tables);
         for ev in &coded {
             match *ev {
                 LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value)?,
@@ -3264,12 +3676,29 @@ pub(crate) fn encode_ans_stream_lz77(
         encoder.write_stream(&mut w)?;
         Ok(w)
     };
-    let mut best_w = encode_with_plan(EncoderPlan::identity_with_lz77(
-        num_contexts,
-        CodingMode::Ans,
-        config,
-        lz77,
-    )?)?;
+    let shared_plan = EncoderPlan::identity_with_lz77(num_contexts, CodingMode::Ans, config, lz77)?;
+    let shared_tables = EntropyTables::build(&shared_plan, &census)?;
+    if track_len_counts
+        && let Some(cap) = plain_bit_cap
+        && let Ok(est) = estimate_model_bits_from_census_sections(
+            &shared_tables,
+            &census,
+            Some(&len_tok_counts),
+            len_extra_bits,
+            1,
+            0,
+        )
+        && est >= cap.saturating_add(64)
+    {
+        return Err(EncodeError::unsupported(
+            "fast LZ77 estimated larger than plain stream",
+            "C.3.3",
+        ));
+    }
+    let mut best_w = encode_with_tables(&shared_tables)?;
+    if fast_lz77 {
+        return Ok(best_w);
+    }
     let dist_config = best_hybrid_config_for_ctx(&census, dist_ctx).unwrap_or(config);
     if let Ok(ded_plan) = EncoderPlan::identity_with_dedicated_lz77(
         num_contexts,
@@ -3277,7 +3706,8 @@ pub(crate) fn encode_ans_stream_lz77(
         config,
         dist_config,
         lz77,
-    ) && let Ok(ded_w) = encode_with_plan(ded_plan)
+    ) && let Ok(ded_tables) = EntropyTables::build(&ded_plan, &census)
+        && let Ok(ded_w) = encode_with_tables(&ded_tables)
         && ded_w.bit_len() < best_w.bit_len()
     {
         best_w = ded_w;
@@ -3315,7 +3745,8 @@ pub(crate) fn encode_ans_stream_lz77(
                     log_alphabet_size: None,
                     lz77: Some(lz77),
                 };
-                if let Ok(cl_w) = encode_with_plan(cl_plan)
+                if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census)
+                    && let Ok(cl_w) = encode_with_tables(&cl_tables)
                     && cl_w.bit_len() < best_w.bit_len()
                 {
                     best_w = cl_w;
@@ -3413,14 +3844,159 @@ enum LzEvent {
 /// Match finding uses a 3-symbol hash chain over the lookback window (Phase 4D).
 /// Ties keep the nearest (smallest distance) match, matching the pre-4D reverse
 /// linear scan.
+#[cfg(test)]
 fn greedy_lz77_events(
     events: &[(usize, u32)],
     min_length: u32,
     max_length: u32,
     dist_multiplier: u32,
 ) -> Vec<LzEvent> {
+    greedy_lz77_events_mode(events, min_length, max_length, dist_multiplier, false)
+}
+
+fn greedy_lz77_events_mode(
+    events: &[(usize, u32)],
+    min_length: u32,
+    max_length: u32,
+    dist_multiplier: u32,
+    fast_lz77: bool,
+) -> Vec<LzEvent> {
+    if fast_lz77 {
+        return greedy_lz77_events_fast(events, min_length, max_length, dist_multiplier);
+    }
     let lookback = residual_lz77_lookback(dist_multiplier);
     greedy_lz77_events_lookback(events, min_length, max_length, dist_multiplier, lookback)
+}
+
+/// Fast Effort-1 LZ77 matcher: fixed 256-symbol lookback, stack-resident
+/// hash/ring table (zero heap allocation for chain links), no 32-special-distance
+/// per-pixel probe, and no 1-step lazy lookahead.
+fn greedy_lz77_events_fast(
+    events: &[(usize, u32)],
+    min_length: u32,
+    max_length: u32,
+    dist_multiplier: u32,
+) -> Vec<LzEvent> {
+    let n = events.len();
+    let min_len = min_length as usize;
+    let max_len = max_length as usize;
+    if n < min_len {
+        return events
+            .iter()
+            .map(|&(ctx, value)| LzEvent::Lit { ctx, value })
+            .collect();
+    }
+    const FAST_LOOKBACK: usize = 256;
+    const RING_MASK: usize = FAST_LOOKBACK - 1;
+    const NONE: u32 = u32::MAX;
+    const BUCKETS: usize = 1024;
+    const BUCKET_MASK: usize = BUCKETS - 1;
+    const MAX_CHAIN_STEPS: usize = 16;
+
+    let mut head = [NONE; BUCKETS];
+    let mut prev = [NONE; FAST_LOOKBACK];
+    let mut out = Vec::with_capacity(n);
+
+    let insert =
+        |pos: usize, head_ref: &mut [u32; BUCKETS], prev_ref: &mut [u32; FAST_LOOKBACK]| {
+            if pos + 2 >= n {
+                return;
+            }
+            let h = residual_lz77_hash3(events, pos) & BUCKET_MASK;
+            if let Some(slot) = prev_ref.get_mut(pos & RING_MASK) {
+                *slot = head_ref.get(h).copied().unwrap_or(NONE);
+            }
+            if let Some(slot) = head_ref.get_mut(h) {
+                *slot = u32::try_from(pos).unwrap_or(NONE);
+            }
+        };
+
+    let mut i = 0usize;
+    while i < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let search_start = i.saturating_sub(FAST_LOOKBACK);
+        if min_len >= 3 && i + 2 < n {
+            let a0 = events.get(i).map(|e| e.1);
+            let a1 = events.get(i + 1).map(|e| e.1);
+            let a2 = events.get(i + 2).map(|e| e.1);
+            let h = residual_lz77_hash3(events, i) & BUCKET_MASK;
+            let mut pos = head.get(h).copied().unwrap_or(NONE);
+            let mut steps = 0usize;
+            while pos != NONE && steps < MAX_CHAIN_STEPS {
+                let start = pos as usize;
+                if start < search_start {
+                    break;
+                }
+                if events.get(start).map(|e| e.1) == a0
+                    && events.get(start + 1).map(|e| e.1) == a1
+                    && events.get(start + 2).map(|e| e.1) == a2
+                {
+                    let mut len = 3usize;
+                    while len < max_len
+                        && i + len < n
+                        && events.get(start + len).map(|e| e.1) == events.get(i + len).map(|e| e.1)
+                    {
+                        len += 1;
+                    }
+                    if len >= min_len && len > best_len {
+                        best_len = len;
+                        best_dist = i - start;
+                        if best_len == max_len {
+                            break;
+                        }
+                    }
+                }
+                pos = prev.get(start & RING_MASK).copied().unwrap_or(NONE);
+                steps += 1;
+            }
+        } else {
+            for start in (search_start..i).rev() {
+                if best_len == max_len {
+                    break;
+                }
+                if events.get(start).map(|e| e.1) != events.get(i).map(|e| e.1) {
+                    continue;
+                }
+                let mut len = 1usize;
+                while len < max_len
+                    && i + len < n
+                    && events.get(start + len).map(|e| e.1) == events.get(i + len).map(|e| e.1)
+                {
+                    len += 1;
+                }
+                if len >= min_len && len > best_len {
+                    best_len = len;
+                    best_dist = i - start;
+                }
+            }
+        }
+
+        let short_zero_run = best_len > 0
+            && best_len <= 4
+            && (0..best_len).all(|k| events.get(i + k).is_some_and(|e| e.1 == 0));
+
+        if best_len >= min_len && !short_zero_run {
+            let ctx = events.get(i).map_or(0, |e| e.0);
+            if let Ok(raw_distance) = encode_raw_distance(best_dist as u64, dist_multiplier) {
+                out.push(LzEvent::Copy {
+                    ctx,
+                    length: u32::try_from(best_len).unwrap_or(max_length),
+                    raw_distance,
+                });
+                for k in 0..best_len {
+                    insert(i + k, &mut head, &mut prev);
+                }
+                i += best_len;
+                continue;
+            }
+        }
+        let (ctx, value) = events.get(i).copied().unwrap_or((0, 0));
+        out.push(LzEvent::Lit { ctx, value });
+        insert(i, &mut head, &mut prev);
+        i += 1;
+    }
+    out
 }
 
 /// Same as [`greedy_lz77_events`] with an explicit lookback (tests / measurement).
@@ -5003,6 +5579,62 @@ mod tests {
             "LZ77 must beat plain on a long repeating residual pattern: {} vs {}",
             lz.bit_len(),
             plain.bit_len()
+        );
+    }
+
+    #[test]
+    fn fast_lz77_expands_losslessly_and_respects_256_lookback() {
+        let width = 320usize;
+        let mut events = Vec::with_capacity(width * 2 + 128);
+        for x in 0..width {
+            let mut h = x as u32;
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x7feb_352d);
+            h ^= h >> 15;
+            events.push((0usize, h | 1));
+        }
+        // Repeat the 320-wide row (distance 320 > 256 lookback).
+        for x in 0..width {
+            events.push(events[x]);
+        }
+        // Plus a near-repeating 16-symbol period (distance 16 <= 256 lookback).
+        for _ in 0..8 {
+            for v in 1..=16u32 {
+                events.push((0usize, v));
+            }
+        }
+        let coded = greedy_lz77_events_fast(&events, 3, 200, width as u32);
+        let mut expanded = Vec::with_capacity(events.len());
+        let mut max_dist = 0usize;
+        let mut any_copy = false;
+        for ev in &coded {
+            match *ev {
+                LzEvent::Lit { value, .. } => expanded.push(value),
+                LzEvent::Copy {
+                    length,
+                    raw_distance,
+                    ..
+                } => {
+                    any_copy = true;
+                    let dist = jpxl_entropy::lz77::resolve_distance(raw_distance, width as u32)
+                        .expect("res") as usize;
+                    max_dist = max_dist.max(dist);
+                    for _ in 0..length {
+                        let v = expanded[expanded.len() - dist];
+                        expanded.push(v);
+                    }
+                }
+            }
+        }
+        let want: Vec<u32> = events.iter().map(|e| e.1).collect();
+        assert_eq!(expanded, want, "fast LZ77 must expand to exact input");
+        assert!(
+            any_copy,
+            "fast LZ77 must find near copies within 256 symbols"
+        );
+        assert!(
+            max_dist <= 256,
+            "fast LZ77 must stay within 256-symbol lookback, saw {max_dist}"
         );
     }
 }

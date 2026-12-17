@@ -337,6 +337,11 @@ struct JpegRecompressSpec {
     /// Subsampling right-shifts in JXL `[X/Cb, Y, B/Cr]` order.
     hshift: [u32; 3],
     vshift: [u32; 3],
+    /// Maximum raw sampling shifts across all channels per ISO/IEC 18181-1 §F.2
+    /// (`0` for 1x, `1` for 2x). Differs from `hshift.max()`/`vshift.max()`
+    /// when all components share a redundant `2x` factor (e.g. `1x2` everywhere).
+    max_h: u32,
+    max_v: u32,
     /// Natural-order 8×8 JPEG quantization values per JXL channel `[X/Cb, Y, B/Cr]`.
     nat_q_by_jch: [[u16; 64]; 3],
     /// Map JXL channel (`0..3`) -> `Some(jpeg_comp_idx)` or `None` (zero channel in greyscale).
@@ -362,7 +367,7 @@ const fn code_shifts(code: u32) -> (u32, u32) {
     }
 }
 
-fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u32; 3]) {
+fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u32; 3], u32, u32) {
     let (h0, v0) = code_shifts(jpeg_upsampling[0]);
     let (h1, v1) = code_shifts(jpeg_upsampling[1]);
     let (h2, v2) = code_shifts(jpeg_upsampling[2]);
@@ -371,6 +376,8 @@ fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u32; 3]) {
     (
         [max_h - h0, max_h - h1, max_h - h2],
         [max_v - v0, max_v - v1, max_v - v2],
+        max_h,
+        max_v,
     )
 }
 
@@ -407,7 +414,8 @@ fn analyse_jpeg(jpeg: &Jpeg, frame: &FrameHeader) -> Result<JpegRecompressSpec> 
     let num_comp = frame.components.len();
     if num_comp != 1 && num_comp != 3 {
         return Err(EncodeError::unsupported(
-            "JPEG component count other than 1 (greyscale) or 3 (YCbCr/RGB)",
+            "JPEG component count other than 1 (greyscale) or 3 (YCbCr/RGB): \
+             ISO/IEC 18181-1 VarDCT is 3-channel only and cannot carry 4-component CMYK/YCCK in jbrd",
             "9.11",
         ));
     }
@@ -462,7 +470,7 @@ fn analyse_jpeg(jpeg: &Jpeg, frame: &FrameHeader) -> Result<JpegRecompressSpec> 
         jpeg_upsampling[comp_to_jch[comp]] = code;
     }
 
-    let (hshift, vshift) = jpeg_upsampling_shifts(jpeg_upsampling);
+    let (hshift, vshift, max_h, max_v) = jpeg_upsampling_shifts(jpeg_upsampling);
 
     // Collect DQT tables and ensure every defined table is referenced and
     // consistent across segments (Part 2 recovers DQT from the 3 JXL channels).
@@ -580,6 +588,8 @@ fn analyse_jpeg(jpeg: &Jpeg, frame: &FrameHeader) -> Result<JpegRecompressSpec> 
         jpeg_upsampling,
         hshift,
         vshift,
+        max_h,
+        max_v,
         nat_q_by_jch,
         jch_to_comp,
     })
@@ -849,8 +859,8 @@ fn write_jpeg_lf_group(
     spec: &JpegRecompressSpec,
     lf_rect: &Rect,
 ) -> Result<()> {
-    let max_h = spec.hshift[0].max(spec.hshift[1]).max(spec.hshift[2]);
-    let max_v = spec.vshift[0].max(spec.vshift[1]).max(spec.vshift[2]);
+    let max_h = spec.max_h;
+    let max_v = spec.max_v;
     let cols = lf_rect.width.div_ceil(8);
     let rows = lf_rect.height.div_ceil(8);
 
@@ -868,6 +878,17 @@ fn write_jpeg_lf_group(
         let count = usize::try_from(u64::from(cw) * u64::from(ch_h)).unwrap_or(0);
         let mut samples = vec![0i32; count];
 
+        // Non-YCbCr RGB JPEGs (`do_YCbCr == false`, `xyb_encoded == false`) do
+        // not pass through Part 1 L.3's `+128/255` offset, whereas JPEG DCT
+        // samples are level-shifted by `-128`. Carry the `+1024 / Q0` DC bias
+        // (integer division, 8 * 128 = 1024) in JXL LfQuant so rendered pixels
+        // land in [0, 1] and `djxl`/`reconstruct_jpeg` recover exact JPEG DCs.
+        let dc_bias = if !spec.do_ycbcr {
+            1024i32 / i32::from(spec.nat_q_by_jch[jch][0].max(1))
+        } else {
+            0
+        };
+
         if let Some(comp_idx) = spec.jch_to_comp[jch]
             && let Some(plane) = planes.get(comp_idx)
         {
@@ -879,7 +900,7 @@ fn write_jpeg_lf_group(
                         .block((bx0 + x) as usize, (by0 + y) as usize)
                         .map_or(0, |b| i32::from(b[0]));
                     if let Some(dst) = samples.get_mut((y * cw + x) as usize) {
-                        *dst = dc;
+                        *dst = dc + dc_bias;
                     }
                 }
             }
@@ -1056,8 +1077,8 @@ fn walk_jpeg_pass_group(
     natural_order_8x8: &[u32],
     mut emit: impl FnMut(usize, u32) -> Result<()>,
 ) -> Result<()> {
-    let max_h = spec.hshift[0].max(spec.hshift[1]).max(spec.hshift[2]);
-    let max_v = spec.vshift[0].max(spec.vshift[1]).max(spec.vshift[2]);
+    let max_h = spec.max_h;
+    let max_v = spec.max_v;
     let blocks_w = (rect.width.div_ceil(8 << max_h) << max_h) as usize;
     let blocks_h = (rect.height.div_ceil(8 << max_v) << max_v) as usize;
 
@@ -1503,6 +1524,19 @@ fn build_jbrd_and_metadata(
                         }
                         padding_bits.push(b);
                     }
+                }
+            }
+            Segment::Fill(count) => {
+                // ISO/IEC 18181-2 §9.11 / Annex A.11: preserve extra 0xFF
+                // marker fill bytes (10918-1 B.1.1.2) as raw 0xFF intermarker
+                // segments, chunked at the 16-bit intermarker_length limit.
+                let mut remaining = *count;
+                while remaining > 0 {
+                    let chunk = remaining.min(65535);
+                    markers.push(0xFF);
+                    intermarker_lengths.push(chunk as u32);
+                    raw_inter_bytes.resize(raw_inter_bytes.len() + chunk, 0xFF);
+                    remaining -= chunk;
                 }
             }
             Segment::Other(other) => {
@@ -2295,5 +2329,113 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn refuses_four_component_cmyk_and_ycck_jpegs_normatively() {
+        use jpxl_jpeg::bitio::{EntropyWriter, Padding};
+        use jpxl_jpeg::coeff::{magnitude_category, mantissa_bits};
+        use jpxl_jpeg::huffman::HuffmanTable;
+
+        for transform in [0u8, 2u8] {
+            let dc = HuffmanTable::new(
+                0,
+                0,
+                [0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                (0..12u8).collect(),
+            )
+            .expect("dc huff");
+            let mut ac_vals = vec![0x00u8, 0xF0];
+            for run in 0..16u8 {
+                for size in 1..=10u8 {
+                    ac_vals.push((run << 4) | size);
+                }
+            }
+            let ac = HuffmanTable::new(
+                1,
+                0,
+                [0, 0, 0, 0, 0, 0, 0, 162, 0, 0, 0, 0, 0, 0, 0, 0],
+                ac_vals,
+            )
+            .expect("ac huff");
+
+            let mut bytes = Vec::new();
+            // SOI
+            bytes.extend_from_slice(&[0xFF, 0xD8]);
+            // Adobe APP14 (transform = 0 for CMYK, 2 for YCCK)
+            bytes.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E]);
+            bytes.extend_from_slice(b"Adobe");
+            bytes.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, transform]);
+            // DQT with 4 tables (ids 0..=3)
+            let mut dqt_body = Vec::new();
+            for id in 0..4u8 {
+                dqt_body.push(id);
+                dqt_body.extend_from_slice(&[16 + id * 4; 64]);
+            }
+            bytes.extend_from_slice(&[0xFF, 0xDB]);
+            bytes.extend_from_slice(&(2 + dqt_body.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(&dqt_body);
+            // SOF0: 16x16, 4 components (4:4:4)
+            bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 20, 8, 0, 16, 0, 16, 4]);
+            for ci in 0..4u8 {
+                bytes.extend_from_slice(&[ci + 1, 0x11, ci]);
+            }
+            // DHT: DC 0 + AC 0
+            let mut dht_body = Vec::new();
+            for tbl in [&dc, &ac] {
+                dht_body.push((tbl.class << 4) | tbl.id);
+                dht_body.extend_from_slice(&tbl.counts);
+                dht_body.extend_from_slice(&tbl.values);
+            }
+            bytes.extend_from_slice(&[0xFF, 0xC4]);
+            bytes.extend_from_slice(&(2 + dht_body.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(&dht_body);
+            // SOS: 4 interleaved components
+            bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 14, 4]);
+            for ci in 0..4u8 {
+                bytes.extend_from_slice(&[ci + 1, 0x00]);
+            }
+            bytes.extend_from_slice(&[0, 63, 0]);
+            // Entropy-coded data for 2x2 MCUs x 4 components (DC + EOB)
+            {
+                let mut ew = EntropyWriter::new(&mut bytes);
+                let mut pred = [0i32; 4];
+                for mcu in 0..4 {
+                    for (ci, prev) in pred.iter_mut().enumerate() {
+                        let dc_val = (ci as i32) * 5 + mcu - 3;
+                        let diff = dc_val - *prev;
+                        *prev = dc_val;
+                        let s = magnitude_category(diff);
+                        dc.encode(&mut ew, s as u8).expect("dc enc");
+                        ew.put_bits(mantissa_bits(diff, s), s);
+                        ac.encode(&mut ew, 0x00).expect("eob");
+                    }
+                }
+                let rem = ew.bits_to_byte_boundary();
+                let pad = Padding {
+                    nbits: rem as u8,
+                    bits: if rem == 0 {
+                        0
+                    } else {
+                        ((1u32 << rem) - 1) as u8
+                    },
+                };
+                ew.flush_padding(pad).expect("flush");
+            }
+            // EOI
+            bytes.extend_from_slice(&[0xFF, 0xD9]);
+
+            let err = recompress_jpeg(&bytes).expect_err("4-comp JPEG must be refused");
+            match err {
+                EncodeError::Unsupported { what, clause } => {
+                    assert_eq!(clause, "9.11");
+                    assert!(
+                        what.contains("VarDCT is 3-channel only"),
+                        "unexpected refusal message for transform={transform}: {what}"
+                    );
+                }
+                other => panic!("expected EncodeError::Unsupported, got {other:?}"),
+            }
+        }
     }
 }

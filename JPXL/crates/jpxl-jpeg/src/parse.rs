@@ -87,7 +87,10 @@ pub fn parse_with_limits(data: &[u8], limits: &Limits) -> Result<Jpeg> {
     let tail;
 
     loop {
-        let code = read_marker(&mut cur)?;
+        let (code, fill_bytes) = read_marker(&mut cur)?;
+        if fill_bytes > 0 {
+            segments.push(Segment::Fill(fill_bytes));
+        }
         match code {
             marker::EOI => {
                 tail = data.get(cur.pos..).unwrap_or(&[]).to_vec();
@@ -212,16 +215,18 @@ pub fn parse_with_limits(data: &[u8], limits: &Limits) -> Result<Jpeg> {
     })
 }
 
-/// Reads the next marker code, skipping any leading `0xFF` fill bytes.
-fn read_marker(cur: &mut Cursor<'_>) -> Result<u8> {
-    let mut saw_ff = false;
+/// Reads the next marker code, returning `(code, fill_bytes)` where
+/// `fill_bytes` is the count of extra `0xFF` fill bytes preceding the single
+/// mandatory `0xFF` marker prefix (10918-1 B.1.1.2).
+fn read_marker(cur: &mut Cursor<'_>) -> Result<(u8, usize)> {
+    let mut ff_count = 0usize;
     loop {
         let b = cur.u8("marker")?;
         if b == marker::MARKER_PREFIX {
-            saw_ff = true;
+            ff_count += 1;
             continue;
         }
-        if !saw_ff {
+        if ff_count == 0 {
             return Err(JpegError::Malformed(format!(
                 "expected a marker prefix 0xFF, found 0x{b:02X}"
             )));
@@ -231,7 +236,7 @@ fn read_marker(cur: &mut Cursor<'_>) -> Result<u8> {
                 "0xFF00 where a marker was expected".into(),
             ));
         }
-        return Ok(b);
+        return Ok((b, ff_count - 1));
     }
 }
 

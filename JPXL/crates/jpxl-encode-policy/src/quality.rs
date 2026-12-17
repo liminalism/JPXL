@@ -2619,22 +2619,11 @@ pub fn search_frame_perceptual_with_budget(
     // --- Policy bank (coordinate descent over ranked single-axis alternatives).
     // Skipped when the bank is disabled, when nothing met the target, or when
     // the ladder saturated — there is no reserve to trade in those cases.
-    let alt_gaborish_owned: Option<PreparedFrame> = if budget.policy_trials > 0
-        && !under_target
-        && !saturated
-        && !base_request.restoration.gaborish
-    {
-        Some(crate::prepare_gaborish_frame(frame)?)
-    } else {
-        None
-    };
+    // `alt_gaborish_cell` is populated lazily inside the loop ONLY if a chosen
+    // trial actually flips `gaborish` away from `base_request`.
+    let alt_gaborish_cell: std::cell::OnceCell<PreparedFrame> = std::cell::OnceCell::new();
     let mut alt_base_request = base_request;
     alt_base_request.restoration.gaborish = !base_request.restoration.gaborish;
-    let alt_tf_frame: &PreparedFrame = if alt_base_request.restoration.gaborish {
-        alt_gaborish_owned.as_ref().unwrap_or(frame)
-    } else {
-        frame
-    };
     let mut alt_ctx_opt: Option<CandidateSearchContext<'_>> = None;
     if budget.policy_trials > 0 && !under_target && !saturated {
         let per_pass = usize::try_from(budget.policy_trials).unwrap_or(0);
@@ -2679,15 +2668,26 @@ pub fn search_frame_perceptual_with_budget(
                     if policy.gaborish == base_request.restoration.gaborish {
                         &mut ctx
                     } else {
-                        alt_ctx_opt.get_or_insert_with(|| {
-                            CandidateSearchContext::new(
+                        if alt_ctx_opt.is_none() {
+                            let alt_tf_frame: &PreparedFrame =
+                                if alt_base_request.restoration.gaborish {
+                                    if alt_gaborish_cell.get().is_none() {
+                                        let prepared = crate::prepare_gaborish_frame(frame)?;
+                                        let _ = alt_gaborish_cell.set(prepared);
+                                    }
+                                    alt_gaborish_cell.get().unwrap_or(frame)
+                                } else {
+                                    frame
+                                };
+                            alt_ctx_opt = Some(CandidateSearchContext::new(
                                 frame,
                                 alt_tf_frame,
                                 atlas,
                                 &alt_base_request,
                                 executor,
-                            )
-                        })
+                            ));
+                        }
+                        alt_ctx_opt.as_mut().unwrap_or(&mut ctx)
                     };
                 let (trial_finalist, trial_stats, trial_anchor) = solve_trial(
                     trial_ctx,
@@ -2778,7 +2778,7 @@ pub fn search_frame_perceptual_with_budget(
         let winner_tf = if winner_policy.gaborish == base_request.restoration.gaborish {
             transform_frame
         } else if winner_policy.gaborish {
-            alt_gaborish_owned.as_ref().unwrap_or(frame)
+            alt_gaborish_cell.get().unwrap_or(frame)
         } else {
             frame
         };

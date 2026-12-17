@@ -492,9 +492,11 @@ pub fn encode_codestream_with_plan_options(
     }
     let geometry = Geometry::new(width, height, plan.group_size_shift)?;
     let allow_lossy = options.modular_max_error > 0;
+    let fast_lz77 = options.effort.level() <= 1;
 
     let source = if let Some(ref palette) = plan.palette {
         ModularSource::from_palette(palette.clone(), plan.tree.clone(), true)
+            .with_fast_lz77(fast_lz77)
     } else if plan.squeeze {
         ModularSource::with_default_squeeze_rct(
             width,
@@ -505,12 +507,15 @@ pub fn encode_codestream_with_plan_options(
             true,
         )?
         .with_allow_lossy(allow_lossy)
+        .with_fast_lz77(fast_lz77)
     } else {
         ModularSource::direct_with_rct(width, height, planes, rct_type, plan.tree.clone(), true)
             .with_allow_lossy(allow_lossy)
+            .with_fast_lz77(fast_lz77)
     };
 
     let store = build_sections(&source, &geometry, options.resources)?;
+    drop(source);
     let extra_meta: Vec<headers::ExtraChannelMeta> = if image.num_channels() == 4 {
         vec![headers::ExtraChannelMeta {
             bits_per_sample: image.bits_per_sample(),

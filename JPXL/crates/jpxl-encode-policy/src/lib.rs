@@ -200,26 +200,44 @@ const HF_FACTOR_MAX: i32 = 127;
 /// a bug in this crate, never in the caller's image — and
 /// [`PolicyError::Unsupported`] for a frame this policy cannot plan.
 pub fn plan_frame(frame: &PreparedFrame, request: &EncodeRequest) -> Result<ValidatedEmissionPlan> {
-    if request.enable_patches
-        || request.enable_splines
-        || request.enable_noise
-        || request.upsampling > 1
-    {
+    if !matches!(request.upsampling, 1 | 2 | 4 | 8) {
+        return Err(PolicyError::Unsupported {
+            what: "upsampling factor outside {1, 2, 4, 8}",
+        });
+    }
+    let executor = request
+        .resources
+        .parallel_groups()
+        .then(|| request.resources.executor());
+    if needs_frame_preprocessing(request) {
         let prepared = preprocess_frame_for_request(frame, request)?;
-        let atlas = AnalysisAtlas::analyze(&prepared);
+        let atlas = AnalysisAtlas::analyze_with(&prepared, executor.as_ref());
         return plan_frame_with_atlas(&prepared, &atlas, request);
     }
-    let atlas = AnalysisAtlas::analyze(frame);
+    let atlas = AnalysisAtlas::analyze_with(frame, executor.as_ref());
     plan_frame_with_atlas(frame, &atlas, request)
 }
 
+/// Returns whether `request` asks for any Annex K source-domain pre-pass
+/// (`enable_patches`, `enable_splines`, `enable_noise`, or `upsampling != 1`).
+#[must_use]
+pub const fn needs_frame_preprocessing(request: &EncodeRequest) -> bool {
+    request.enable_patches
+        || request.enable_splines
+        || request.enable_noise
+        || request.upsampling != 1
+}
+
 /// Applies Annex K source-domain pre-passes (`enable_patches`, `enable_splines`,
-/// `upsampling`, and `enable_noise`) requested by `request` onto `frame`.
+/// `upsampling`, and `enable_noise`) requested by `request`, moving `frame`
+/// through with zero cloning when [`needs_frame_preprocessing`] is `false`.
 ///
-/// Ordinary requests (`enable_* == false && upsampling == 1`) return a cheap
-/// clone with no analysis or modification.
-pub fn preprocess_frame_for_request(
-    frame: &PreparedFrame,
+/// # Errors
+///
+/// [`PolicyError::Unsupported`] if `request.upsampling` is outside
+/// `{1, 2, 4, 8}`, or any error returned by the enabled pre-passes.
+pub fn preprocess_frame_owned(
+    frame: PreparedFrame,
     request: &EncodeRequest,
 ) -> Result<PreparedFrame> {
     if !matches!(request.upsampling, 1 | 2 | 4 | 8) {
@@ -227,14 +245,10 @@ pub fn preprocess_frame_for_request(
             what: "upsampling factor outside {1, 2, 4, 8}",
         });
     }
-    if !request.enable_patches
-        && !request.enable_splines
-        && !request.enable_noise
-        && request.upsampling == 1
-    {
-        return Ok(frame.clone());
+    if !needs_frame_preprocessing(request) {
+        return Ok(frame);
     }
-    let mut work = frame.clone();
+    let mut work = frame;
     if request.enable_patches
         && work.patch_bundle().is_none()
         && let Some((residual, atlas, entries)) = patches::extract_patches_for_frame(&work)?
@@ -256,6 +270,22 @@ pub fn preprocess_frame_for_request(
         work = work.with_noise(noise);
     }
     Ok(work)
+}
+
+/// Applies Annex K source-domain pre-passes (`enable_patches`, `enable_splines`,
+/// `upsampling`, and `enable_noise`) requested by `request` onto a borrowed
+/// `frame`. Prefer [`preprocess_frame_owned`] when you own `frame` to avoid
+/// cloning its XYB planes when [`needs_frame_preprocessing`] is `false`.
+pub fn preprocess_frame_for_request(
+    frame: &PreparedFrame,
+    request: &EncodeRequest,
+) -> Result<PreparedFrame> {
+    if !matches!(request.upsampling, 1 | 2 | 4 | 8) {
+        return Err(PolicyError::Unsupported {
+            what: "upsampling factor outside {1, 2, 4, 8}",
+        });
+    }
+    preprocess_frame_owned(frame.clone(), request)
 }
 
 /// [`plan_frame`] with an atlas the caller already computed.
@@ -5704,8 +5734,11 @@ fn block_cost_bounded_ex(
         clippy::cast_precision_loss,
         reason = "cells is at most 65536; exact in f64"
     )]
-    let to_sample_domain =
-        cells as f64 * hf_quants.size_penalty(transform) * hf_quants.mul_lambda_scale(hf_mul);
+    // Cover partition comparisons evaluate parent and child varblocks against
+    // the same frame-wide lambda (matching the LLF distortion term below), so
+    // refined child blocks are not double-penalized by `(hf_mul / baseline)^2`
+    // on top of their higher bit cost.
+    let to_sample_domain = cells as f64 * hf_quants.size_penalty(transform);
     let freq_y = hf_quants.frequency_weights(transform, 1);
     let rate_scale = hf_quants.rate_scale(transform);
     let [cx, cy, cb] = [fwd.coeffs[0], fwd.coeffs[1], fwd.coeffs[2]];
@@ -7253,8 +7286,8 @@ pub fn encode_srgb8_to_target(
     // uses it too instead of running on the calling thread alone.
     let executor = resolved.resources.executor();
     let raw_frame = PreparedFrame::from_srgb8_with(width, height, rgb, Some(&executor))?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7288,8 +7321,8 @@ pub fn encode_srgb16_to_target(
     let executor = resolved.resources.executor();
     let raw_frame =
         PreparedFrame::from_srgb16_with(width, height, rgb, bits_per_sample, Some(&executor))?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7339,8 +7372,8 @@ pub fn encode_gray8_to_target(
     resolved.x_qm_scale = request.effective_x_qm_scale();
     let executor = resolved.resources.executor();
     let raw_frame = PreparedFrame::from_gray8_with(width, height, gray, Some(&executor))?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7384,8 +7417,8 @@ pub fn encode_gray16_to_target(
     let executor = resolved.resources.executor();
     let raw_frame =
         PreparedFrame::from_gray16_with(width, height, gray, bits_per_sample, Some(&executor))?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7433,8 +7466,8 @@ pub fn encode_rgba8_to_target(
     let executor = resolved.resources.executor();
     let raw_frame =
         PreparedFrame::from_rgba8_with(width, height, rgba, premultiplied, Some(&executor))?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7486,8 +7519,8 @@ pub fn encode_rgba16_to_target(
         premultiplied,
         Some(&executor),
     )?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7565,8 +7598,8 @@ pub fn encode_linear_srgb_to_target(
     resolved.x_qm_scale = request.effective_x_qm_scale();
     let executor = resolved.resources.executor();
     let raw_frame = PreparedFrame::from_linear_srgb(width, height, r, g, b)?;
-    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze(&frame);
+    let frame = preprocess_frame_owned(raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 

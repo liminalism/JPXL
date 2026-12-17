@@ -368,3 +368,333 @@ fn lossy_greyscale_pgm_and_transparent_rgba_png_encode_via_cli() {
     assert_eq!(dec_alpha.planes.len(), 4, "alpha plane preserved");
     assert_eq!(dec_alpha.num_colour_channels, 3);
 }
+
+#[test]
+fn cli_text_routing_is_default_on_with_opt_out_and_compat_flag() {
+    let dir = std::env::temp_dir().join(format!("jpxl_cli_text_routing_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 256x256 two-colour stroke pattern: census-sparse, crisp-edged.
+    let (w, h) = (256u32, 256u32);
+    let input = dir.join("text.ppm");
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let px = if (x / 3 + y / 7) % 2 == 0 {
+                [20u8, 20, 20]
+            } else {
+                [250u8, 250, 245]
+            };
+            rgb.extend_from_slice(&px);
+            ppm.extend_from_slice(&px);
+        }
+    }
+    std::fs::write(&input, &ppm).expect("write text ppm");
+
+    let default_jxl = dir.join("default.jxl");
+    let no_route_jxl = dir.join("no_route.jxl");
+    let explicit_jxl = dir.join("explicit.jxl");
+
+    let default_out = encode(
+        &input,
+        &default_jxl,
+        &[
+            "--quality",
+            "85",
+            "--quality-fallback",
+            "best-effort",
+            "--threads",
+            "1",
+        ],
+    );
+    assert_eq!(
+        default_out.status.code(),
+        Some(0),
+        "default encode failed: {}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_stdout.contains("achieved=100.0000") && default_stdout.contains("status=met"),
+        "default `--quality` should route text to exact candidate: {default_stdout}"
+    );
+
+    let no_route_out = encode(
+        &input,
+        &no_route_jxl,
+        &[
+            "--no-text-routing",
+            "--quality",
+            "85",
+            "--quality-fallback",
+            "best-effort",
+            "--threads",
+            "1",
+        ],
+    );
+    assert_eq!(
+        no_route_out.status.code(),
+        Some(0),
+        "--no-text-routing encode failed: {}",
+        String::from_utf8_lossy(&no_route_out.stderr)
+    );
+    let no_route_stdout = String::from_utf8_lossy(&no_route_out.stdout);
+    assert!(
+        !no_route_stdout.contains("achieved=100.0000"),
+        "--no-text-routing must disable routed lossless candidate: {no_route_stdout}"
+    );
+
+    let explicit_out = encode(
+        &input,
+        &explicit_jxl,
+        &[
+            "--text-routing",
+            "--quality",
+            "85",
+            "--quality-fallback",
+            "best-effort",
+            "--threads",
+            "1",
+        ],
+    );
+    assert_eq!(
+        explicit_out.status.code(),
+        Some(0),
+        "--text-routing compat flag failed: {}",
+        String::from_utf8_lossy(&explicit_out.stderr)
+    );
+
+    let default_bytes = std::fs::read(&default_jxl).expect("read default jxl");
+    let no_route_bytes = std::fs::read(&no_route_jxl).expect("read no_route jxl");
+    let explicit_bytes = std::fs::read(&explicit_jxl).expect("read explicit jxl");
+    assert_eq!(
+        default_bytes, explicit_bytes,
+        "`--text-routing` must remain accepted and match default output"
+    );
+    assert!(
+        default_bytes.len() <= no_route_bytes.len(),
+        "default routed ({}) should not exceed --no-text-routing ({})",
+        default_bytes.len(),
+        no_route_bytes.len()
+    );
+
+    let decoded = jpxl::decode(&default_bytes).expect("decode default routed");
+    let decoded_rgb: Vec<u8> = decoded
+        .interleaved_colour()
+        .into_iter()
+        .map(|s| u8::try_from(s).unwrap_or(u8::MAX))
+        .collect();
+    assert_eq!(decoded_rgb, rgb, "default routed output is exact");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_decode_tone_map_and_display_nits_flags() {
+    let dir = std::env::temp_dir().join(format!("jpxl_cli_tone_map_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Encode a 32x32 linear-f32 JXL image so tone mapping visibly transforms linear -> sRGB.
+    let (w, h) = (32u32, 32u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "small test dimensions 32x32 are exact in f32"
+            )]
+            {
+                rgb.push((x as f32 / w as f32) * 0.9);
+                rgb.push((y as f32 / h as f32) * 0.7);
+                rgb.push(0.25);
+            }
+        }
+    }
+    let jxl_bytes = jpxl::Encoder::new()
+        .with_colour_space(jpxl::ColourSpace::LinearSrgb)
+        .with_target_bpp(2.0)
+        .expect("bpp")
+        .with_effort(jpxl::Effort::Fast)
+        .with_threads(1)
+        .expect("threads")
+        .encode_rgb_f32_linear(w, h, &rgb)
+        .expect("encode linear f32");
+
+    let input = dir.join("hdr.jxl");
+    std::fs::write(&input, &jxl_bytes).expect("write hdr jxl");
+    let input_s = input.to_str().expect("utf8");
+
+    let as_stored = dir.join("as_stored.ppm");
+    let bare = dir.join("bare.ppm");
+    let rec_space = dir.join("rec_space.ppm");
+    let rec_eq = dir.join("rec_eq.ppm");
+    let nits_only = dir.join("nits_only.ppm");
+    let nits_explicit = dir.join("nits_explicit.ppm");
+    let reinhard = dir.join("reinhard.ppm");
+    let hable = dir.join("hable.ppm");
+
+    for (label, args) in [
+        (
+            "as_stored",
+            vec!["decode", input_s, as_stored.to_str().expect("utf8")],
+        ),
+        (
+            "bare --tone-map",
+            vec![
+                "decode",
+                "--tone-map",
+                input_s,
+                bare.to_str().expect("utf8"),
+            ],
+        ),
+        (
+            "--tone-map rec2408",
+            vec![
+                "decode",
+                "--tone-map",
+                "rec2408",
+                input_s,
+                rec_space.to_str().expect("utf8"),
+            ],
+        ),
+        (
+            "--tone-map=rec2408",
+            vec![
+                "decode",
+                "--tone-map=rec2408",
+                input_s,
+                rec_eq.to_str().expect("utf8"),
+            ],
+        ),
+        (
+            "--display-nits 100",
+            vec![
+                "decode",
+                "--display-nits",
+                "100",
+                input_s,
+                nits_only.to_str().expect("utf8"),
+            ],
+        ),
+        (
+            "--tone-map rec2408 --display-nits 100",
+            vec![
+                "decode",
+                "--tone-map",
+                "rec2408",
+                "--display-nits",
+                "100",
+                input_s,
+                nits_explicit.to_str().expect("utf8"),
+            ],
+        ),
+        (
+            "--tone-map reinhard --display-nits 100",
+            vec![
+                "decode",
+                "--tone-map",
+                "reinhard",
+                "--display-nits",
+                "100",
+                input_s,
+                reinhard.to_str().expect("utf8"),
+            ],
+        ),
+        (
+            "--tone-map=hable --display-nits=150",
+            vec![
+                "decode",
+                "--tone-map=hable",
+                "--display-nits=150",
+                input_s,
+                hable.to_str().expect("utf8"),
+            ],
+        ),
+    ] {
+        let out = run(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let as_stored_bytes = std::fs::read(&as_stored).expect("read as_stored");
+    let bare_bytes = std::fs::read(&bare).expect("read bare");
+    let rec_space_bytes = std::fs::read(&rec_space).expect("read rec_space");
+    let rec_eq_bytes = std::fs::read(&rec_eq).expect("read rec_eq");
+    let nits_only_bytes = std::fs::read(&nits_only).expect("read nits_only");
+    let nits_explicit_bytes = std::fs::read(&nits_explicit).expect("read nits_explicit");
+
+    assert!(bare_bytes.starts_with(b"P6\n"));
+    assert_ne!(
+        bare_bytes, as_stored_bytes,
+        "tone-mapped output must differ from as-stored linear output"
+    );
+    assert_eq!(bare_bytes, rec_space_bytes);
+    assert_eq!(bare_bytes, rec_eq_bytes);
+    assert_eq!(
+        nits_only_bytes, nits_explicit_bytes,
+        "`--display-nits` implies `--tone-map rec2408`"
+    );
+
+    // Invalid option values and conflict with `--reconstruct-jpeg` are rejected.
+    let bad_out = dir.join("bad.ppm");
+    let bad_s = bad_out.to_str().expect("utf8");
+    for (label, args) in [
+        (
+            "invalid method",
+            vec!["decode", "--tone-map=bogus", input_s, bad_s],
+        ),
+        (
+            "zero display-nits",
+            vec!["decode", "--display-nits", "0", input_s, bad_s],
+        ),
+        (
+            "negative display-nits",
+            vec!["decode", "--display-nits", "-10", input_s, bad_s],
+        ),
+        (
+            "nan display-nits",
+            vec!["decode", "--display-nits", "nan", input_s, bad_s],
+        ),
+        (
+            "inf display-nits",
+            vec!["decode", "--display-nits", "inf", input_s, bad_s],
+        ),
+        (
+            "non-numeric display-nits",
+            vec!["decode", "--display-nits", "abc", input_s, bad_s],
+        ),
+        (
+            "conflict --tone-map + --reconstruct-jpeg",
+            vec!["decode", "--tone-map", "--reconstruct-jpeg", input_s, bad_s],
+        ),
+        (
+            "conflict --display-nits + --reconstruct-jpeg",
+            vec![
+                "decode",
+                "--display-nits",
+                "100",
+                "--reconstruct-jpeg",
+                input_s,
+                bad_s,
+            ],
+        ),
+    ] {
+        let out = run(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label} should fail with exit 1; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

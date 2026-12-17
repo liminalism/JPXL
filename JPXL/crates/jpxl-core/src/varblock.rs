@@ -39,8 +39,8 @@
 #![allow(clippy::indexing_slicing)]
 
 use crate::dct::{
-    coeff_dims, dct_2d_raw, half_idct_2d_in_place, idct_2d_into, idct_2d_raw,
-    lowpass_half_idct_2d_in_place,
+    coeff_dims, dct_2d_in_place, half_idct_2d_in_place, idct_2d_into, idct_2d_raw,
+    is_supported_length, lowpass_half_idct_2d_in_place,
 };
 use crate::error::{JpxlError, Result};
 use std::sync::OnceLock;
@@ -551,9 +551,22 @@ impl CoeffMatrix {
     /// Copies `llf` into the top-left corner, as I.8 requires of the LLF
     /// sub-rectangle.
     pub fn write_llf(&mut self, llf: &Self) {
-        for y in 0..llf.rows().min(self.rows) {
-            for x in 0..llf.cols().min(self.cols) {
-                self.data[y * self.cols + x] = llf.at(x, y);
+        self.write_llf_slice(llf.as_slice(), llf.rows(), llf.cols());
+    }
+
+    /// Allocation-free sibling of [`Self::write_llf`]: copies a row-major
+    /// `llf_rows x llf_cols` landscape LLF slice (such as the output of
+    /// [`llf_from_lf_into`]) into the top-left corner of `self`.
+    pub fn write_llf_slice(&mut self, llf: &[f32], llf_rows: usize, llf_cols: usize) {
+        let rows = llf_rows.min(self.rows);
+        let cols = llf_cols.min(self.cols);
+        if llf.len() < llf_rows.saturating_mul(llf_cols) {
+            debug_assert!(false, "LLF slice is shorter than {llf_rows}x{llf_cols}");
+            return;
+        }
+        for y in 0..rows {
+            for x in 0..cols {
+                self.data[y * self.cols + x] = llf[y * llf_cols + x];
             }
         }
     }
@@ -803,6 +816,71 @@ fn scale_f_closed_form(c: usize, lf_count: usize) -> f32 {
     (1.0 / inverse_scale_f) as f32
 }
 
+/// Allocation-free I.8 LLF derivation into caller-supplied buffers.
+///
+/// `lf` holds the `rows x cols` rectangle of LF samples in **image
+/// orientation** (row-major, `rows = block_dims().0`, `cols = block_dims().1`).
+/// On return, `out[..rows * cols]` holds the landscape LLF coefficient matrix
+/// of shape `min(rows, cols)` rows by `max(rows, cols)` columns, bit-identical
+/// to [`llf_from_lf`].
+///
+/// When `cols == 1 && rows == 1` (covering `DCT8x8` and every non-`DCTRxC`
+/// transform type), takes a direct `out[0] = lf[0]` fast path without touching
+/// `scratch` or running a DCT. For larger rectangles, `scratch` must hold at
+/// least `rows * cols` elements and is clobbered.
+pub fn llf_from_lf_into(
+    lf: &[f32],
+    cols: usize,
+    rows: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) {
+    if cols == 1 && rows == 1 {
+        if let (Some(&src), Some(dst)) = (lf.first(), out.first_mut()) {
+            *dst = src;
+        } else {
+            debug_assert!(false, "1x1 LLF buffers must have length >= 1");
+        }
+        return;
+    }
+
+    let n = rows.saturating_mul(cols);
+    if rows == 0
+        || cols == 0
+        || !is_supported_length(rows)
+        || !is_supported_length(cols)
+        || lf.len() < n
+        || out.len() < n
+        || scratch.len() < n
+    {
+        debug_assert!(false, "bad LLF shape {rows}x{cols} or short buffers");
+        out.iter_mut().take(n).for_each(|s| *s = 0.0);
+        return;
+    }
+
+    let cx = rows.max(cols);
+    let cy = rows.min(cols);
+
+    // I.8's input has `bwidth/8` columns and `bheight/8` rows (landscape). For
+    // portrait varblocks (`rows > cols`) transpose into `out` first.
+    if rows > cols {
+        crate::dct::transpose_into(&lf[..n], &mut out[..n], rows, cols);
+    } else {
+        out[..n].copy_from_slice(&lf[..n]);
+    }
+
+    // `DCT_2D` on a `cy x cx` matrix with `cx >= cy` writes back `cy x cx`.
+    debug_assert_eq!(coeff_dims(cy, cx), (cy, cx));
+    dct_2d_in_place(&mut out[..n], &mut scratch[..n], cy, cx);
+
+    for y in 0..cy {
+        let sy = scale_f(y, cy);
+        for x in 0..cx {
+            out[y * cx + x] = out[y * cx + x] * sy * scale_f(x, cx);
+        }
+    }
+}
+
 /// I.8: the LLF coefficients of `transform`, from its rectangle of the 8x
 /// downsampled image.
 ///
@@ -824,33 +902,36 @@ pub fn llf_from_lf(transform: TransformType, lf: &SampleBlock) -> CoeffMatrix {
         return CoeffMatrix::zeros(cy, cx);
     }
 
-    if !transform.llf_is_transformed() {
-        // 1x1 for every such type, so orientation cannot differ.
+    if !transform.llf_is_transformed() || (block_rows == 1 && block_cols == 1) {
+        // 1x1 for every such type, so orientation cannot differ and DCT/ScaleF
+        // are both the identity.
         return CoeffMatrix::from_landscape(cy, cx, lf.as_slice().to_vec());
     }
 
-    // I.8's input has `bwidth/8` columns and `bheight/8` rows, i.e. it is
-    // landscape. For a portrait varblock (DCT16x8 and friends) the LF rectangle
-    // therefore has to be transposed on the way in — the same flip `IDCT_2D`
-    // performs on the way out.
-    let input = if block_rows > block_cols {
-        crate::dct::transpose(lf.as_slice(), block_rows, block_cols)
+    let n = block_rows * block_cols;
+    let mut out = vec![0.0f32; n];
+    // Table I.1's largest LF rectangle is 32x32 = 1024 cells; keep scratch on
+    // the stack for all standard shapes.
+    if n <= 1024 {
+        let mut scratch = [0.0f32; 1024];
+        llf_from_lf_into(
+            lf.as_slice(),
+            block_cols,
+            block_rows,
+            &mut out,
+            &mut scratch[..n],
+        );
     } else {
-        lf.as_slice().to_vec()
-    };
-
-    // `DCT_2D` on a `cy x cx` matrix with `cx >= cy` gives back `cy x cx`.
-    debug_assert_eq!(coeff_dims(cy, cx), (cy, cx));
-    let dc = dct_2d_raw(&input, cy, cx);
-
-    let mut out = CoeffMatrix::zeros(cy, cx);
-    for y in 0..cy {
-        for x in 0..cx {
-            let value = dc[y * cx + x] * scale_f(y, cy) * scale_f(x, cx);
-            out.set(x, y, value);
-        }
+        let mut scratch = vec![0.0f32; n];
+        llf_from_lf_into(
+            lf.as_slice(),
+            block_cols,
+            block_rows,
+            &mut out,
+            &mut scratch,
+        );
     }
-    out
+    CoeffMatrix::from_landscape(cy, cx, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2010,6 +2091,51 @@ mod tests {
         s.set(1, 3, 9.0);
         assert_close(s.at(1, 3), 9.0, 0.0, "sample write");
         assert_eq!(s.as_slice()[7], 9.0, "sample storage index");
+    }
+
+    /// `llf_from_lf_into` is bit-identical to `llf_from_lf` across every
+    /// Table I.1 transform shape (1x1 through 32x32, square and rectangular in
+    /// both orientations), and the 1x1 fast path needs no scratch storage.
+    #[test]
+    fn llf_from_lf_into_matches_llf_from_lf_bitwise() {
+        let mut rng = Lcg::new(0x11f0_1a70);
+        let mut out = vec![0.0f32; 1024];
+        let mut scratch = vec![0.0f32; 1024];
+
+        for t in TransformType::ALL {
+            let (block_rows, block_cols) = t.block_dims();
+            let n = block_rows * block_cols;
+            let lf: Vec<f32> = (0..n).map(|_| rng.next(4.0)).collect();
+            let want = llf_from_lf(
+                t,
+                &SampleBlock::from_rows_cols(block_rows, block_cols, lf.clone()),
+            );
+
+            // Pre-poison output and scratch to verify every cell is written.
+            out[..n].fill(f32::NAN);
+            scratch[..n].fill(f32::NAN);
+            if block_rows == 1 && block_cols == 1 {
+                // 1x1 fast path must not touch scratch at all.
+                llf_from_lf_into(&lf, block_cols, block_rows, &mut out[..1], &mut []);
+            } else {
+                llf_from_lf_into(
+                    &lf,
+                    block_cols,
+                    block_rows,
+                    &mut out[..n],
+                    &mut scratch[..n],
+                );
+            }
+
+            assert_eq!(want.as_slice().len(), n, "{t:?} length");
+            for (i, (w, g)) in want.as_slice().iter().zip(out[..n].iter()).enumerate() {
+                assert_eq!(
+                    w.to_bits(),
+                    g.to_bits(),
+                    "{t:?} ({block_rows}x{block_cols}) cell {i}: want {w}, got {g}"
+                );
+            }
+        }
     }
 
     /// `write_llf` lands in the top-left corner and leaves the HF cells alone.

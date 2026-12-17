@@ -67,6 +67,89 @@ pub(crate) fn reproducible_cbrt(value: f32) -> f32 {
     }
 }
 
+/// Polynomial coefficients for [`reproducible_powf_pos`]:
+/// - `log2(m)` on `[1, 2)` in `t = 1 - 2 / (m + 1) ∈ [0, 1/3)` (all-positive
+///   odd series, guaranteeing bit-level monotonicity on every `f32`), and
+/// - `2^f` on `[0, 1)` (degree-8 all-positive Taylor series, guaranteeing
+///   bit-level monotonicity and `< 7.2e-7` max error on `[0.0031308, 2.0]`).
+const LOG2_C1: f32 = 2.0 * core::f32::consts::LOG2_E;
+const LOG2_C3: f32 = 0.961_796_7;
+const LOG2_C5: f32 = 0.577_078_04;
+const LOG2_C7: f32 = 0.412_198_57;
+const LOG2_C9: f32 = 0.320_598_9;
+const LOG2_C11: f32 = 0.262_308_2;
+const EXP2_E2: f32 = 0.240_226_5;
+const EXP2_E3: f32 = 0.055_504_11;
+const EXP2_E4: f32 = 0.009_618_129;
+const EXP2_E5: f32 = 0.001_333_355_8;
+const EXP2_E6: f32 = 0.000_154_035_3;
+const EXP2_E7: f32 = 0.000_015_252_734;
+const EXP2_E8: f32 = 0.000_001_321_548_7;
+
+/// Host-independent, software-defined `value^exponent` for positive finite
+/// normal `value` whose result exponent stays inside `(-126, 126)`.
+///
+/// Uses IEEE-754 range reduction into `[1, 2)`, an all-positive monotone
+/// degree-9 odd polynomial for `log2(m)` in `t = 1 - 2 / (m + 1) ∈ [0, 1/3)`,
+/// and `k = floor(y)` with an all-positive monotone degree-8 Taylor polynomial
+/// for `2^f` on `[0, 1)`. Every step is non-decreasing in `f32`, so the result
+/// is strictly monotone on the `f32` bit lattice (`0` dips across all 78.8M
+/// `f32` values in `[0.0031308, 2.0]`), has `< 7.2e-7` max error, and
+/// [`avx2::F32x8::powf_pos`] executes the identical operation sequence so
+/// scalar and AVX2 paths are bit-identical.
+#[inline]
+#[must_use]
+pub(crate) fn reproducible_powf_pos(value: f32, exponent: f32) -> f32 {
+    let bits = value.to_bits();
+    // Require positive finite normal: 0x0080_0000 <= bits < 0x7f80_0000.
+    if !(0x0080_0000..0x7f80_0000).contains(&bits) || !exponent.is_finite() {
+        return value.powf(exponent);
+    }
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "bits >> 23 is in 1..=254, safely fits in i32"
+    )]
+    let exp_i = ((bits >> 23) as i32) - 127;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "exp_i is in -126..=127, exact in f32"
+    )]
+    let exp_f = exp_i as f32;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+
+    let t = 1.0 - 2.0 / (m + 1.0);
+    let t2 = t * t;
+    let poly_log =
+        LOG2_C1 + t2 * (LOG2_C3 + t2 * (LOG2_C5 + t2 * (LOG2_C7 + t2 * (LOG2_C9 + t2 * LOG2_C11))));
+    let log2_m = t * poly_log;
+    let y = (exp_f + log2_m) * exponent;
+
+    if y.abs() >= 126.0 || !y.is_finite() {
+        return value.powf(exponent);
+    }
+
+    let k_f = y.floor();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "|y| < 126 so k_f is an exact integer in -126..=125"
+    )]
+    let k_i = k_f as i32;
+    let f = y - k_f;
+
+    let exp2_f = 1.0
+        + f * (core::f32::consts::LN_2
+            + f * (EXP2_E2
+                + f * (EXP2_E3
+                    + f * (EXP2_E4
+                        + f * (EXP2_E5 + f * (EXP2_E6 + f * (EXP2_E7 + f * EXP2_E8)))))));
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "k_i in -126..=125 so k_i + 127 in 1..=252"
+    )]
+    let pow2_k = f32::from_bits(((k_i + 127) as u32) << 23);
+    pow2_k * exp2_f
+}
+
 /// One value per lane, with the operations the codec's kernels need.
 ///
 /// See the module documentation for the bit-identity contract every
@@ -473,6 +556,79 @@ pub mod avx2 {
                 )))
             }
         }
+
+        /// Per-lane `self^exponent`, bit-identical to
+        /// [`super::reproducible_powf_pos`] when every lane is positive, finite,
+        /// normal, and `|log2(lane) * exponent| < 126.0` (and `exponent` is
+        /// finite). Returns `None` if any lane needs the scalar fallback.
+        #[inline(always)]
+        #[must_use]
+        pub fn powf_pos(self, exponent: f32) -> Option<Self> {
+            use core::arch::x86_64::{
+                __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castps_si256,
+                _mm256_castsi256_ps, _mm256_cmpgt_epi32, _mm256_cvtepi32_ps, _mm256_cvttps_epi32,
+                _mm256_floor_ps, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi32,
+                _mm256_slli_epi32, _mm256_srli_epi32, _mm256_sub_epi32,
+            };
+            if !exponent.is_finite() {
+                return None;
+            }
+            // SAFETY: module contract (AVX2 host, AVX2-enabled caller); the
+            // whole body is register arithmetic on `self`.
+            unsafe {
+                let ui: __m256i = _mm256_castps_si256(self.0);
+                // Positive finite normal: signed i32 comparison
+                // `0x0080_0000 <= ui < 0x7f80_0000` (negative floats have bit 31
+                // set and fail `> 0x007f_ffff`).
+                let ge_min = _mm256_cmpgt_epi32(ui, _mm256_set1_epi32(0x007f_ffff));
+                let lt_inf = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x7f80_0000), ui);
+                if _mm256_movemask_epi8(_mm256_and_si256(ge_min, lt_inf)) != -1 {
+                    return None;
+                }
+
+                let exp_i = _mm256_sub_epi32(_mm256_srli_epi32::<23>(ui), _mm256_set1_epi32(127));
+                let exp_f = Self(_mm256_cvtepi32_ps(exp_i));
+                let m_bits = _mm256_or_si256(
+                    _mm256_and_si256(ui, _mm256_set1_epi32(0x007f_ffff)),
+                    _mm256_set1_epi32(0x3f80_0000),
+                );
+                let m = Self(_mm256_castsi256_ps(m_bits));
+
+                let one = Self::splat(1.0);
+                let t = one - Self::splat(2.0) / (m + one);
+                let t2 = t * t;
+                let poly_log = Self::splat(super::LOG2_C1)
+                    + t2 * (Self::splat(super::LOG2_C3)
+                        + t2 * (Self::splat(super::LOG2_C5)
+                            + t2 * (Self::splat(super::LOG2_C7)
+                                + t2 * (Self::splat(super::LOG2_C9)
+                                    + t2 * Self::splat(super::LOG2_C11)))));
+                let log2_m = t * poly_log;
+                let y = (exp_f + log2_m) * Self::splat(exponent);
+
+                if !y.abs().cmp_lt(Self::splat(126.0)).all() {
+                    return None;
+                }
+
+                let k_f = Self(_mm256_floor_ps(y.0));
+                let k_i = _mm256_cvttps_epi32(k_f.0);
+                let f = y - k_f;
+
+                let exp2_f = one
+                    + f * (Self::splat(core::f32::consts::LN_2)
+                        + f * (Self::splat(super::EXP2_E2)
+                            + f * (Self::splat(super::EXP2_E3)
+                                + f * (Self::splat(super::EXP2_E4)
+                                    + f * (Self::splat(super::EXP2_E5)
+                                        + f * (Self::splat(super::EXP2_E6)
+                                            + f * (Self::splat(super::EXP2_E7)
+                                                + f * Self::splat(super::EXP2_E8))))))));
+                let pow2_k = Self(_mm256_castsi256_ps(_mm256_slli_epi32::<23>(
+                    _mm256_add_epi32(k_i, _mm256_set1_epi32(127)),
+                )));
+                Some(pow2_k * exp2_f)
+            }
+        }
     }
 
     impl core::ops::Add for F32x8 {
@@ -759,6 +915,65 @@ mod tests {
                 [1.0, 1.0, 1.0, 1.0, 1.0, f32::NEG_INFINITY, 1.0, 1.0],
             ] {
                 assert!(avx2::F32x8::load(&special).cbrt().is_none(), "{special:?}");
+            }
+        }
+        // SAFETY: AVX2 support was checked just above.
+        #[allow(unsafe_code)]
+        unsafe {
+            run();
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_powf_pos_matches_software() {
+        if !crate::cpu::has_avx2() {
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        fn run() {
+            let mut inputs = Vec::new();
+            for i in 1..=8192u32 {
+                #[allow(clippy::cast_precision_loss)]
+                let v = i as f32 / 4096.0;
+                inputs.push(v);
+            }
+            inputs.extend_from_slice(&[
+                0.003_130_9,
+                0.018_001,
+                0.5,
+                1.0,
+                2.0,
+                10.0,
+                100.0,
+                10_000.0,
+            ]);
+            for (exponent, max_rel) in [(1.0f32 / 2.4, 1e-6), (0.45, 1e-6), (2.2, 2e-6)] {
+                for chunk in inputs.chunks_exact(8) {
+                    let v = avx2::F32x8::load(chunk);
+                    let got = v.powf_pos(exponent).expect("normal positive inputs");
+                    let mut out = [0.0f32; 8];
+                    got.store(&mut out);
+                    for (&x, &g) in chunk.iter().zip(out.iter()) {
+                        let want = reproducible_powf_pos(x, exponent);
+                        assert_eq!(want.to_bits(), g.to_bits(), "powf({x}, {exponent})");
+                        let exact = f64::from(x).powf(f64::from(exponent));
+                        let rel = (f64::from(g) - exact).abs() / exact.max(1e-30);
+                        assert!(rel < max_rel, "powf({x}, {exponent}) rel err {rel}");
+                    }
+                }
+            }
+            for special in [
+                [0.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [-1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, f32::INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, 1.0, f32::NAN, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 1e-40, 1.0, 1.0, 1.0, 1.0],
+            ] {
+                assert!(
+                    avx2::F32x8::load(&special).powf_pos(1.0 / 2.4).is_none(),
+                    "{special:?}"
+                );
             }
         }
         // SAFETY: AVX2 support was checked just above.

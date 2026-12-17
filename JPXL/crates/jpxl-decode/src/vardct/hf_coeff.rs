@@ -240,17 +240,67 @@ impl QuantCoeffBlock {
         self.data.get(index).copied().unwrap_or(0)
     }
 
-    /// Adds `value` at row-major index `index`, as I.4's multi-pass
-    /// accumulation requires.
-    fn add_at(&mut self, index: usize, value: i32) -> Result<()> {
-        let slot = self.data.get_mut(index).ok_or_else(|| {
-            DecodeError::out_of_range("coefficient order entry", "I.3.1", index as u64)
-        })?;
-        *slot = slot.checked_add(value).ok_or_else(|| {
-            DecodeError::out_of_range("accumulated HF coefficient", "I.4", i64::from(*slot) as u64)
-        })?;
-        Ok(())
+    /// Borrows this block as a zero-copy [`QuantCoeffSlice`].
+    #[must_use]
+    pub fn as_slice_view(&self) -> QuantCoeffSlice<'_> {
+        QuantCoeffSlice {
+            rows: self.rows,
+            cols: self.cols,
+            data: &self.data,
+        }
     }
+}
+
+/// Borrowed landscape view of one varblock's quantized HF coefficients in one
+/// channel, backed by [`HfCoefficients`]'s flat per-group arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantCoeffSlice<'a> {
+    rows: usize,
+    cols: usize,
+    data: &'a [i32],
+}
+
+impl<'a> QuantCoeffSlice<'a> {
+    /// Number of rows (I.3.2's `bheight`).
+    #[must_use]
+    pub const fn rows(self) -> usize {
+        self.rows
+    }
+
+    /// Number of columns (I.3.2's `bwidth`).
+    #[must_use]
+    pub const fn cols(self) -> usize {
+        self.cols
+    }
+
+    /// The coefficients in row-major order.
+    #[must_use]
+    pub const fn as_slice(self) -> &'a [i32] {
+        self.data
+    }
+
+    /// The coefficient at column `x`, row `y`; 0 outside the block.
+    #[must_use]
+    pub fn at(self, x: usize, y: usize) -> i32 {
+        if x >= self.cols || y >= self.rows {
+            return 0;
+        }
+        self.data.get(y * self.cols + x).copied().unwrap_or(0)
+    }
+
+    /// The coefficient at a row-major index; 0 outside the block.
+    #[must_use]
+    pub fn at_index(self, index: usize) -> i32 {
+        self.data.get(index).copied().unwrap_or(0)
+    }
+}
+
+/// Per-varblock metadata into [`HfCoefficients::arena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VarblockCoeffMeta {
+    offset: usize,
+    rows: usize,
+    cols: usize,
 }
 
 /// One varblock as I.4 needs to see it.
@@ -276,21 +326,20 @@ pub struct HfVarblock {
     pub qdc: [i32; 3],
 }
 
-/// The quantized HF coefficients of one group, one entry per varblock.
+/// The quantized HF coefficients of one group, stored in one flat arena.
 ///
-/// A per-varblock buffer rather than a group-wide coefficient plane: 8F's
-/// loop is "for each varblock, dequantize with this transform's matrix and run
-/// its IDCT", and a varblock's coefficients are landscape while its footprint
-/// in the group is not, so a plane would need the same reshaping at every use
-/// instead of once here. Indices match the `varblocks` slice passed to
-/// [`decode_hf_group`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Each varblock occupies `3 * coeff_rows * coeff_cols` contiguous `i32`
+/// elements in `arena` (channels `0 = X`, `1 = Y`, `2 = B` back to back),
+/// eliminating `3 * N` tiny heap allocations per group. Indices match the
+/// `varblocks` slice passed to [`decode_hf_group`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HfCoefficients {
-    blocks: Vec<[QuantCoeffBlock; NUM_CHANNELS]>,
+    meta: Vec<VarblockCoeffMeta>,
+    arena: Vec<i32>,
 }
 
 impl HfCoefficients {
-    /// Allocates zeroed storage for `varblocks`.
+    /// Allocates zeroed flat-arena storage for `varblocks`.
     ///
     /// Multi-pass frames call [`decode_hf_group`] repeatedly against the same
     /// storage; I.4 adds each pass into it.
@@ -299,40 +348,68 @@ impl HfCoefficients {
     ///
     /// A limit error if the storage exceeds what `guard` permits.
     pub fn new(varblocks: &[HfVarblock], guard: &mut AllocGuard) -> Result<Self> {
-        let mut bytes: u64 = 0;
+        let mut storage = Self::default();
+        storage.reset_for(varblocks, guard)?;
+        Ok(storage)
+    }
+
+    /// Reshapes and zeroes this arena for `varblocks`, reusing existing heap
+    /// capacity whenever possible (for single-pass worker streaming).
+    ///
+    /// Charges `guard` for any additional arena bytes required above current
+    /// capacity.
+    ///
+    /// # Errors
+    ///
+    /// A limit error if the required storage exceeds what `guard` permits.
+    pub fn reset_for(&mut self, varblocks: &[HfVarblock], guard: &mut AllocGuard) -> Result<()> {
+        let mut total_cells: usize = 0;
+        let mut total_bytes: u64 = 0;
+        self.meta.clear();
+        self.meta.reserve(varblocks.len());
         for vb in varblocks {
-            let size = vb.transform.coeff_rows() as u64 * vb.transform.coeff_cols() as u64;
-            bytes = bytes
-                .checked_add(size * 4 * NUM_CHANNELS as u64)
+            let rows = vb.transform.coeff_rows();
+            let cols = vb.transform.coeff_cols();
+            let block_cells = rows
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(NUM_CHANNELS))
                 .ok_or_else(|| {
                     DecodeError::out_of_range("group coefficient size", "I.4", u64::MAX)
                 })?;
+            let next_cells = total_cells.checked_add(block_cells).ok_or_else(|| {
+                DecodeError::out_of_range("group coefficient size", "I.4", u64::MAX)
+            })?;
+            total_bytes = total_bytes
+                .checked_add(block_cells as u64 * 4)
+                .ok_or_else(|| {
+                    DecodeError::out_of_range("group coefficient size", "I.4", u64::MAX)
+                })?;
+            self.meta.push(VarblockCoeffMeta {
+                offset: total_cells,
+                rows,
+                cols,
+            });
+            total_cells = next_cells;
         }
-        guard.charge(bytes)?;
-        Ok(Self {
-            blocks: varblocks
-                .iter()
-                .map(|vb| {
-                    [
-                        QuantCoeffBlock::zeros(vb.transform),
-                        QuantCoeffBlock::zeros(vb.transform),
-                        QuantCoeffBlock::zeros(vb.transform),
-                    ]
-                })
-                .collect(),
-        })
+        let existing_bytes = self.arena.capacity() as u64 * 4;
+        if total_bytes > existing_bytes {
+            guard.charge(total_bytes - existing_bytes)?;
+        }
+        self.arena.clear();
+        self.arena.resize(total_cells, 0);
+        Ok(())
     }
 
     /// Number of varblocks.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.blocks.len()
+        self.meta.len()
     }
 
     /// Is the group empty of varblocks?
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.meta.is_empty()
     }
 
     /// The coefficients of varblock `varblock` in channel `channel`
@@ -341,22 +418,47 @@ impl HfCoefficients {
     /// # Errors
     ///
     /// [`DecodeError::FieldOutOfRange`] if either index is out of range.
-    pub fn block(&self, varblock: usize, channel: usize) -> Result<&QuantCoeffBlock> {
-        self.blocks
-            .get(varblock)
-            .and_then(|c| c.get(channel))
-            .ok_or_else(|| {
-                DecodeError::out_of_range("coefficient block index", "I.4", varblock as u64)
-            })
+    pub fn block(&self, varblock: usize, channel: usize) -> Result<QuantCoeffSlice<'_>> {
+        if channel >= NUM_CHANNELS {
+            return Err(DecodeError::out_of_range(
+                "coefficient channel index",
+                "I.4",
+                channel as u64,
+            ));
+        }
+        let meta = self.meta.get(varblock).ok_or_else(|| {
+            DecodeError::out_of_range("coefficient block index", "I.4", varblock as u64)
+        })?;
+        let stride = meta.rows * meta.cols;
+        let start = meta.offset + channel * stride;
+        let end = start + stride;
+        let data = self.arena.get(start..end).ok_or_else(|| {
+            DecodeError::out_of_range("coefficient block slice", "I.4", varblock as u64)
+        })?;
+        Ok(QuantCoeffSlice {
+            rows: meta.rows,
+            cols: meta.cols,
+            data,
+        })
     }
 
-    fn block_mut(&mut self, varblock: usize, channel: usize) -> Result<&mut QuantCoeffBlock> {
-        self.blocks
-            .get_mut(varblock)
-            .and_then(|c| c.get_mut(channel))
-            .ok_or_else(|| {
-                DecodeError::out_of_range("coefficient block index", "I.4", varblock as u64)
-            })
+    fn block_slice_mut(&mut self, varblock: usize, channel: usize) -> Result<&mut [i32]> {
+        if channel >= NUM_CHANNELS {
+            return Err(DecodeError::out_of_range(
+                "coefficient channel index",
+                "I.4",
+                channel as u64,
+            ));
+        }
+        let meta = self.meta.get(varblock).ok_or_else(|| {
+            DecodeError::out_of_range("coefficient block index", "I.4", varblock as u64)
+        })?;
+        let stride = meta.rows * meta.cols;
+        let start = meta.offset + channel * stride;
+        let end = start + stride;
+        self.arena.get_mut(start..end).ok_or_else(|| {
+            DecodeError::out_of_range("coefficient block slice", "I.4", varblock as u64)
+        })
     }
 }
 
@@ -549,6 +651,7 @@ const fn non_zeros_context(block_ctx: usize, nb_block_ctx: usize, predicted: u32
 /// means `non_zeros` exceeded what the remaining positions can hold — a
 /// malformed stream, and the only way either constant table could be indexed
 /// out of range.
+#[inline(always)]
 fn coefficient_context(
     block_ctx: usize,
     nb_block_ctx: usize,
@@ -600,52 +703,76 @@ pub struct HfGroupParams {
     pub lf_idx_is_zero: bool,
 }
 
-/// The per-channel `NonZeros` array of I.4, group-relative.
-struct NonZerosGrid {
-    width: usize,
-    height: usize,
-    values: [Vec<u32>; NUM_CHANNELS],
+/// Reusable per-worker scratch for [`decode_hf_group_subsampled_with_scratch`],
+/// avoiding per-group `NonZerosGrid` allocations.
+#[derive(Debug, Default)]
+pub struct HfDecodeScratch {
+    non_zeros: Vec<u32>,
 }
 
-impl NonZerosGrid {
-    fn new(width: usize, height: usize, guard: &mut AllocGuard) -> Result<Self> {
-        let cells = width
+/// The per-channel `NonZeros` array of I.4, group-relative, backed by one flat
+/// slice inside [`HfDecodeScratch`].
+struct NonZerosGrid<'a> {
+    width: usize,
+    height: usize,
+    stride: usize,
+    values: &'a mut [u32],
+}
+
+impl<'a> NonZerosGrid<'a> {
+    fn from_scratch(
+        scratch: &'a mut HfDecodeScratch,
+        width: usize,
+        height: usize,
+        guard: &mut AllocGuard,
+    ) -> Result<Self> {
+        let stride = width
             .checked_mul(height)
             .ok_or_else(|| DecodeError::out_of_range("group block grid", "I.4", width as u64))?;
-        guard.charge(cells as u64 * 4 * NUM_CHANNELS as u64)?;
+        let total = stride
+            .checked_mul(NUM_CHANNELS)
+            .ok_or_else(|| DecodeError::out_of_range("group block grid", "I.4", width as u64))?;
+        let need_bytes = total as u64 * 4;
+        let have_bytes = scratch.non_zeros.capacity() as u64 * 4;
+        if need_bytes > have_bytes {
+            guard.charge(need_bytes - have_bytes)?;
+        }
+        scratch.non_zeros.clear();
+        scratch.non_zeros.resize(total, 0);
         Ok(Self {
             width,
             height,
-            values: [vec![0; cells], vec![0; cells], vec![0; cells]],
+            stride,
+            values: &mut scratch.non_zeros,
         })
     }
 
+    #[inline(always)]
     fn get(&self, channel: usize, x: usize, y: usize) -> u32 {
-        if x >= self.width || y >= self.height {
+        if channel >= NUM_CHANNELS || x >= self.width || y >= self.height {
             return 0;
         }
         self.values
-            .get(channel)
-            .and_then(|v| v.get(y * self.width + x))
+            .get(channel * self.stride + y * self.width + x)
             .copied()
             .unwrap_or(0)
     }
 
+    #[inline(always)]
     fn set(&mut self, channel: usize, x: usize, y: usize, value: u32) {
-        if x >= self.width || y >= self.height {
+        if channel >= NUM_CHANNELS || x >= self.width || y >= self.height {
             return;
         }
-        let width = self.width;
         if let Some(slot) = self
             .values
-            .get_mut(channel)
-            .and_then(|v| v.get_mut(y * width + x))
+            .get_mut(channel * self.stride + y * self.width + x)
         {
             *slot = value;
         }
     }
 
     /// I.4's `PredictedNonZeros(x, y)`.
+    #[inline(always)]
     fn predicted(&self, channel: usize, x: usize, y: usize) -> u32 {
         match (x, y) {
             (0, 0) => 32,
@@ -728,7 +855,42 @@ pub fn decode_hf_group_subsampled(
     coefficients: &mut HfCoefficients,
     guard: &mut AllocGuard,
 ) -> Result<()> {
-    decode_hf_group_with_prev_reading(
+    let mut scratch = HfDecodeScratch::default();
+    decode_hf_group_subsampled_with_scratch(
+        reader,
+        params,
+        hshift,
+        vshift,
+        varblocks,
+        orders,
+        histograms,
+        model,
+        coefficients,
+        &mut scratch,
+        guard,
+    )
+}
+
+/// [`decode_hf_group_subsampled`] reusing `scratch`'s `NonZerosGrid` buffer
+/// across groups.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors decode_hf_group_subsampled with reusable worker scratch"
+)]
+pub fn decode_hf_group_subsampled_with_scratch(
+    reader: &mut BitReader<'_>,
+    params: &HfGroupParams,
+    hshift: [u32; NUM_CHANNELS],
+    vshift: [u32; NUM_CHANNELS],
+    varblocks: &[HfVarblock],
+    orders: &OrderLookup<'_>,
+    histograms: &mut SymbolDecoder,
+    model: &HfBlockContext,
+    coefficients: &mut HfCoefficients,
+    scratch: &mut HfDecodeScratch,
+    guard: &mut AllocGuard,
+) -> Result<()> {
+    decode_hf_group_with_prev_reading_scratch(
         reader,
         params,
         hshift,
@@ -739,17 +901,14 @@ pub fn decode_hf_group_subsampled(
         model,
         coefficients,
         PREV_USES_CURRENT_PASS_COEFFICIENT,
+        scratch,
         guard,
     )
 }
 
 /// [`decode_hf_group`], with [`PREV_USES_CURRENT_PASS_COEFFICIENT`] as an
 /// explicit parameter rather than baked in.
-///
-/// Exists so the flip point is a real branch a test can drive both ways on one
-/// bitstream, the same way `vardct::lf`'s channel-order flip point is driven.
-/// `true` reads `prev` from the symbol this pass decoded; `false` reads it from
-/// the accumulated multi-pass coefficient at the same order position.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors decode_hf_group's own list plus the one flip-point bool"
@@ -765,6 +924,41 @@ fn decode_hf_group_with_prev_reading(
     model: &HfBlockContext,
     coefficients: &mut HfCoefficients,
     prev_uses_current_pass: bool,
+    guard: &mut AllocGuard,
+) -> Result<()> {
+    let mut scratch = HfDecodeScratch::default();
+    decode_hf_group_with_prev_reading_scratch(
+        reader,
+        params,
+        hshift,
+        vshift,
+        varblocks,
+        orders,
+        histograms,
+        model,
+        coefficients,
+        prev_uses_current_pass,
+        &mut scratch,
+        guard,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors decode_hf_group's own list plus flip-point and scratch"
+)]
+fn decode_hf_group_with_prev_reading_scratch(
+    reader: &mut BitReader<'_>,
+    params: &HfGroupParams,
+    hshift: [u32; NUM_CHANNELS],
+    vshift: [u32; NUM_CHANNELS],
+    varblocks: &[HfVarblock],
+    orders: &OrderLookup<'_>,
+    histograms: &mut SymbolDecoder,
+    model: &HfBlockContext,
+    coefficients: &mut HfCoefficients,
+    prev_uses_current_pass: bool,
+    scratch: &mut HfDecodeScratch,
     guard: &mut AllocGuard,
 ) -> Result<()> {
     if coefficients.len() != varblocks.len() {
@@ -787,7 +981,12 @@ fn decode_hf_group_with_prev_reading(
     // C.3.2: the histograms came from HfGlobal; the ANS state starts here.
     histograms.restart(reader)?;
 
-    let mut grid = NonZerosGrid::new(params.blocks_w as usize, params.blocks_h as usize, guard)?;
+    let mut grid = NonZerosGrid::from_scratch(
+        scratch,
+        params.blocks_w as usize,
+        params.blocks_h as usize,
+        guard,
+    )?;
 
     for (index, vb) in varblocks.iter().enumerate() {
         let (bx, by) = (vb.bx as usize, vb.by as usize);
@@ -865,6 +1064,7 @@ fn decode_hf_group_with_prev_reading(
                 ));
             }
 
+            let block = coefficients.block_slice_mut(index, channel)?;
             let mut remaining = non_zeros;
             let mut previous_was_nonzero = non_zeros <= size_u32 / 16;
             let mut k = num_blocks;
@@ -880,20 +1080,27 @@ fn decode_hf_group_with_prev_reading(
                         DecodeError::out_of_range("pass shift", "F.2", u64::from(params.shift))
                     })?;
                     let cell = order[k] as usize;
-                    coefficients
-                        .block_mut(index, channel)?
-                        .add_at(cell, shifted)?;
+                    let slot = block.get_mut(cell).ok_or_else(|| {
+                        DecodeError::out_of_range("coefficient order entry", "I.3.1", cell as u64)
+                    })?;
+                    *slot = slot.checked_add(shifted).ok_or_else(|| {
+                        DecodeError::out_of_range(
+                            "accumulated HF coefficient",
+                            "I.4",
+                            i64::from(*slot) as u64,
+                        )
+                    })?;
                     remaining -= 1;
                     if remaining == 0 {
                         break;
                     }
                 }
-                // Read *after* the add above, so the accumulator arm sees this
-                // pass's contribution plus every earlier pass's.
-                let accumulated = coefficients
-                    .block(index, channel)?
-                    .at_index(order[k] as usize);
-                previous_was_nonzero = next_prev(prev_uses_current_pass, ucoeff, accumulated);
+                previous_was_nonzero = if prev_uses_current_pass {
+                    ucoeff != 0
+                } else {
+                    let accumulated = block.get(order[k] as usize).copied().unwrap_or(0);
+                    next_prev(false, ucoeff, accumulated)
+                };
                 k += 1;
             }
 
@@ -1146,7 +1353,8 @@ mod tests {
     fn predicted_non_zeros_follows_the_clause() {
         let limits = Limits::default();
         let mut guard = AllocGuard::new(&limits);
-        let mut grid = NonZerosGrid::new(4, 4, &mut guard).expect("grid");
+        let mut scratch = HfDecodeScratch::default();
+        let mut grid = NonZerosGrid::from_scratch(&mut scratch, 4, 4, &mut guard).expect("grid");
         assert_eq!(grid.predicted(1, 0, 0), 32, "the corner is seeded at 32");
         grid.set(1, 0, 0, 10);
         grid.set(1, 1, 0, 20);
@@ -1366,11 +1574,7 @@ mod tests {
         }];
         let mut coefficients = HfCoefficients::new(&varblocks, &mut guard).expect("storage");
         // Seed the accumulator as an earlier pass would have.
-        coefficients
-            .block_mut(0, 1)
-            .expect("block")
-            .add_at(8, 5)
-            .expect("seed");
+        coefficients.block_slice_mut(0, 1).expect("block")[8] += 5;
 
         let params = HfGroupParams {
             shift: 3,
@@ -1559,11 +1763,7 @@ mod tests {
         }];
         let mut coefficients = HfCoefficients::new(&varblocks, &mut guard).expect("storage");
         // An earlier pass wrote cell 1 — the very cell `k = 1` revisits.
-        coefficients
-            .block_mut(0, 1)
-            .expect("block")
-            .add_at(1, 9)
-            .expect("seed");
+        coefficients.block_slice_mut(0, 1).expect("block")[1] += 9;
 
         let params = HfGroupParams {
             shift: 0,

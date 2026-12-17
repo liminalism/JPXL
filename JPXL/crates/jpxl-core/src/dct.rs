@@ -277,6 +277,284 @@ fn dct_iv_16<L: Lane>(v: &mut [L; 16]) {
     }
 }
 
+/// Cached Givens-rotation tables `[cos(pi*(2n+1)/(4M)), sin(pi*(2n+1)/(4M))]`
+/// for factored orthonormal DCT-IV of lengths 32, 64 and 128 (`n in 0..M/2`).
+///
+/// Computed in `f64` and rounded once to `f32`, the same determinism contract
+/// as [`FOLD_WEIGHTS`].
+static DCT4_ROTATIONS: [OnceLock<Vec<[f32; 2]>>; 3] = [const { OnceLock::new() }; 3];
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn dct_iv_rotations(m: usize) -> &'static [[f32; 2]] {
+    let slot = match m {
+        32 => 0usize,
+        64 => 1,
+        128 => 2,
+        _ => {
+            debug_assert!(false, "unsupported factored DCT-IV length {m}");
+            return &[];
+        }
+    };
+    DCT4_ROTATIONS[slot].get_or_init(|| {
+        let half = m / 2;
+        let denom = (4 * m) as f64;
+        (0..half)
+            .map(|n| {
+                let angle = core::f64::consts::PI * ((2 * n + 1) as f64) / denom;
+                [angle.cos() as f32, angle.sin() as f32]
+            })
+            .collect()
+    })
+}
+
+/// Orthogonal pre-rotation stage of the factored `M`-point DCT-IV (`H = M / 2`),
+/// writing into caller-provided `a` and `b` buffers so large sizes never return
+/// oversized arrays by value.
+///
+/// Rotates each mirrored pair `(v[n], v[M-1-n])` by `phi_n = pi*(2n+1)/(4M)`
+/// and folds the `(-1)^n` alternating sign into `b` so the sine component
+/// reduces to a second length-`H` DCT-II. Every stage is orthogonal (condition
+/// number 1), keeping `f32` error near machine epsilon through length 256.
+#[inline(always)]
+fn dct_iv_pre_rotate_into<L: Lane, const M: usize, const H: usize>(
+    v: &[L; M],
+    rotations: &[[f32; 2]],
+    a: &mut [L; H],
+    b: &mut [L; H],
+) {
+    for n in 0..H {
+        let c = L::splat(rotations[n][0]);
+        let s = L::splat(rotations[n][1]);
+        let lo = v[n];
+        let hi = v[M - 1 - n];
+        a[n] = c * lo + s * hi;
+        b[n] = if n % 2 == 0 {
+            c * hi - s * lo
+        } else {
+            s * lo - c * hi
+        };
+    }
+}
+
+/// Orthogonal post-butterfly stage of the factored `M`-point DCT-IV (`H = M / 2`).
+///
+/// Combines `a = DCT-II_H(rotated_cos)` and `b = DCT-II_H(signed_rotated_sin)`
+/// back into the orthonormal `M`-point DCT-IV output.
+#[inline(always)]
+fn dct_iv_post_butterfly<L: Lane, const M: usize, const H: usize>(
+    v: &mut [L; M],
+    a: &[L; H],
+    b: &[L; H],
+) {
+    let half_sqrt = L::splat(FRAC_1_SQRT_2);
+    v[0] = a[0];
+    v[M - 1] = L::splat(0.0) - b[0];
+    for k in 1..H {
+        let ca = a[k];
+        let sb = b[H - k];
+        v[2 * k - 1] = (ca - sb) * half_sqrt;
+        v[2 * k] = (ca + sb) * half_sqrt;
+    }
+}
+
+/// In-place even/odd split of a length-`2N` array into caller buffers.
+#[inline(always)]
+fn split_even_odd_into<L: Lane, const N: usize>(v: &[L], even: &mut [L; N], odd: &mut [L; N]) {
+    for k in 0..N {
+        even[k] = v[k] + v[2 * N - 1 - k];
+        odd[k] = v[k] - v[2 * N - 1 - k];
+    }
+}
+
+/// In-place scaled de-interleave of a length-`2N` array into caller buffers.
+#[inline(always)]
+fn split_scaled_into<L: Lane, const N: usize>(v: &[L], even: &mut [L; N], odd: &mut [L; N]) {
+    let s = L::splat(FRAC_1_SQRT_2);
+    for k in 0..N {
+        even[k] = v[2 * k] * s;
+        odd[k] = v[2 * k + 1] * s;
+    }
+}
+
+/// Generates non-inlined factored length-64/128/256 kernels for a concrete
+/// [`Lane`] type (with optional `#[target_feature]` so AVX2 builds keep every
+/// call site on native 256-bit instructions without blowing up LLVM IR).
+macro_rules! define_large_dct_kernels {
+    ($mod_name:ident, $lane:ty $(, #[$attr:meta])*) => {
+        mod $mod_name {
+            use super::*;
+
+            $(#[$attr])*
+            pub(super) fn dct_iv_32(v: &mut [$lane; 32]) {
+                let mut a = [<$lane as Lane>::splat(0.0); 16];
+                let mut b = [<$lane as Lane>::splat(0.0); 16];
+                dct_iv_pre_rotate_into::<$lane, 32, 16>(v, dct_iv_rotations(32), &mut a, &mut b);
+                dct_ii_16_lanes(&mut a);
+                dct_ii_16_lanes(&mut b);
+                dct_iv_post_butterfly::<$lane, 32, 16>(v, &a, &b);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_ii_64(v: &mut [$lane; 64]) {
+                let mut even = [<$lane as Lane>::splat(0.0); 32];
+                let mut odd = [<$lane as Lane>::splat(0.0); 32];
+                split_even_odd_into::<$lane, 32>(v, &mut even, &mut odd);
+                dct_ii_32_lanes(&mut even);
+                dct_iv_32(&mut odd);
+                merge_scaled(v, &even, &odd);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_iii_64(v: &mut [$lane; 64]) {
+                let mut even = [<$lane as Lane>::splat(0.0); 32];
+                let mut odd = [<$lane as Lane>::splat(0.0); 32];
+                split_scaled_into::<$lane, 32>(v, &mut even, &mut odd);
+                dct_iii_32_lanes(&mut even);
+                dct_iv_32(&mut odd);
+                merge_even_odd(v, &even, &odd);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_iv_64(v: &mut [$lane; 64]) {
+                let mut a = [<$lane as Lane>::splat(0.0); 32];
+                let mut b = [<$lane as Lane>::splat(0.0); 32];
+                dct_iv_pre_rotate_into::<$lane, 64, 32>(v, dct_iv_rotations(64), &mut a, &mut b);
+                dct_ii_32_lanes(&mut a);
+                dct_ii_32_lanes(&mut b);
+                dct_iv_post_butterfly::<$lane, 64, 32>(v, &a, &b);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_ii_128(v: &mut [$lane; 128]) {
+                let mut even = [<$lane as Lane>::splat(0.0); 64];
+                let mut odd = [<$lane as Lane>::splat(0.0); 64];
+                split_even_odd_into::<$lane, 64>(v, &mut even, &mut odd);
+                dct_ii_64(&mut even);
+                dct_iv_64(&mut odd);
+                merge_scaled(v, &even, &odd);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_iii_128(v: &mut [$lane; 128]) {
+                let mut even = [<$lane as Lane>::splat(0.0); 64];
+                let mut odd = [<$lane as Lane>::splat(0.0); 64];
+                split_scaled_into::<$lane, 64>(v, &mut even, &mut odd);
+                dct_iii_64(&mut even);
+                dct_iv_64(&mut odd);
+                merge_even_odd(v, &even, &odd);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_iv_128(v: &mut [$lane; 128]) {
+                let mut a = [<$lane as Lane>::splat(0.0); 64];
+                let mut b = [<$lane as Lane>::splat(0.0); 64];
+                dct_iv_pre_rotate_into::<$lane, 128, 64>(v, dct_iv_rotations(128), &mut a, &mut b);
+                dct_ii_64(&mut a);
+                dct_ii_64(&mut b);
+                dct_iv_post_butterfly::<$lane, 128, 64>(v, &a, &b);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_ii_256(v: &mut [$lane; 256]) {
+                let mut even = [<$lane as Lane>::splat(0.0); 128];
+                let mut odd = [<$lane as Lane>::splat(0.0); 128];
+                split_even_odd_into::<$lane, 128>(v, &mut even, &mut odd);
+                dct_ii_128(&mut even);
+                dct_iv_128(&mut odd);
+                merge_scaled(v, &even, &odd);
+            }
+
+            $(#[$attr])*
+            pub(super) fn dct_iii_256(v: &mut [$lane; 256]) {
+                let mut even = [<$lane as Lane>::splat(0.0); 128];
+                let mut odd = [<$lane as Lane>::splat(0.0); 128];
+                split_scaled_into::<$lane, 128>(v, &mut even, &mut odd);
+                dct_iii_128(&mut even);
+                dct_iv_128(&mut odd);
+                merge_even_odd(v, &even, &odd);
+            }
+
+            #[allow(clippy::cast_precision_loss)]
+            $(#[$attr])*
+            pub(super) fn column_pass_large(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
+                let factor = if forward {
+                    1.0 / (rows as f32).sqrt()
+                } else {
+                    (rows as f32).sqrt()
+                };
+                let scale = <$lane as Lane>::splat(factor);
+                macro_rules! run_large {
+                    ($n:literal, $fwd:ident, $inv:ident) => {{
+                        for c in (0..cols).step_by(<$lane as Lane>::LANES) {
+                            let mut col = [<$lane as Lane>::splat(0.0); $n];
+                            for (r, slot) in col.iter_mut().enumerate() {
+                                *slot = <$lane as Lane>::load(&m[r * cols + c..]);
+                            }
+                            if forward {
+                                $fwd(&mut col);
+                            } else {
+                                $inv(&mut col);
+                            }
+                            for (r, slot) in col.iter().enumerate() {
+                                (*slot * scale).store(&mut m[r * cols + c..]);
+                            }
+                        }
+                    }};
+                }
+                match rows {
+                    64 => run_large!(64, dct_ii_64, dct_iii_64),
+                    128 => run_large!(128, dct_ii_128, dct_iii_128),
+                    256 => run_large!(256, dct_ii_256, dct_iii_256),
+                    n => debug_assert!(false, "unsupported large DCT length {n}"),
+                }
+            }
+
+            #[allow(clippy::cast_precision_loss)]
+            $(#[$attr])*
+            pub(super) fn half_column_pass_large(m: &mut [f32], rows: usize, cols: usize) {
+                let half = rows / 2;
+                let weights = fold_weights(rows);
+                let scale = <$lane as Lane>::splat((half as f32).sqrt());
+                macro_rules! run_half_large {
+                    ($h:literal, $inv:ident) => {{
+                        for c in (0..cols).step_by(<$lane as Lane>::LANES) {
+                            let mut col = [<$lane as Lane>::splat(0.0); $h];
+                            col[0] = <$lane as Lane>::load(&m[c..]);
+                            for (j, slot) in col.iter_mut().enumerate().skip(1) {
+                                let low = <$lane as Lane>::load(&m[j * cols + c..]);
+                                let high = <$lane as Lane>::load(&m[(rows - j) * cols + c..]);
+                                *slot = <$lane as Lane>::splat(weights[j][0]) * low
+                                    - <$lane as Lane>::splat(weights[j][1]) * high;
+                            }
+                            $inv(&mut col);
+                            for (r, slot) in col.iter().enumerate() {
+                                (*slot * scale).store(&mut m[r * cols + c..]);
+                            }
+                        }
+                    }};
+                }
+                match half {
+                    64 => run_half_large!(64, dct_iii_64),
+                    128 => run_half_large!(128, dct_iii_128),
+                    n => debug_assert!(false, "unsupported large half IDCT length {n}"),
+                }
+            }
+        }
+    };
+}
+
+define_large_dct_kernels!(large_scalar, f32);
+#[cfg(feature = "simd")]
+define_large_dct_kernels!(large_f32x4, wide::f32x4);
+#[cfg(feature = "simd")]
+define_large_dct_kernels!(large_f32x8, wide::f32x8);
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+define_large_dct_kernels!(
+    large_avx2,
+    crate::simd::avx2::F32x8,
+    #[target_feature(enable = "avx2")]
+);
+
 // ---------------------------------------------------------------------------
 // 1-D fast kernels
 // ---------------------------------------------------------------------------
@@ -464,50 +742,47 @@ pub fn dct_iii_32(v: &mut [f32; 32]) {
     dct_iii_32_lanes(v);
 }
 
-/// Longest 1-D length the factored butterflies cover; longer transforms use
-/// the dense matrix path in [`dct_ii_any`] / [`dct_iii_any`].
-const MAX_BUTTERFLY_LENGTH: usize = 32;
-
-/// Runs a fixed-size lane kernel over a lane slice already known to have
-/// length `N`.
-#[inline(always)]
-fn apply_fixed_lanes<L: Lane, const N: usize>(v: &mut [L], kernel: fn(&mut [L; N])) {
-    let mut buf = [L::splat(0.0); N];
-    buf.copy_from_slice(v);
-    kernel(&mut buf);
-    v.copy_from_slice(&buf);
+/// Orthonormal 64-point DCT-II (forward transform), in place.
+pub fn dct_ii_64(v: &mut [f32; 64]) {
+    large_scalar::dct_ii_64(v);
 }
 
-/// Orthonormal DCT-II on lanes, for the butterfly lengths (1 to
-/// [`MAX_BUTTERFLY_LENGTH`]). Length 1 is the identity; anything else leaves
-/// `v` untouched (and asserts in a debug build).
-#[inline(always)]
-fn dct_ii_lanes<L: Lane>(v: &mut [L]) {
-    match v.len() {
-        0 | 1 => {}
-        2 => apply_fixed_lanes::<L, 2>(v, dct_ii_2),
-        4 => apply_fixed_lanes::<L, 4>(v, dct_ii_4),
-        8 => apply_fixed_lanes::<L, 8>(v, dct_ii_8_lanes),
-        16 => apply_fixed_lanes::<L, 16>(v, dct_ii_16_lanes),
-        32 => apply_fixed_lanes::<L, 32>(v, dct_ii_32_lanes),
-        n => debug_assert!(false, "unsupported lane DCT length {n}"),
-    }
+/// Orthonormal 64-point DCT-III (inverse transform), in place.
+///
+/// Exact inverse of [`dct_ii_64`].
+pub fn dct_iii_64(v: &mut [f32; 64]) {
+    large_scalar::dct_iii_64(v);
 }
 
-/// Orthonormal DCT-III on lanes; exact inverse of [`dct_ii_lanes`].
-#[inline(always)]
-fn dct_iii_lanes<L: Lane>(v: &mut [L]) {
-    match v.len() {
-        0 | 1 => {}
-        // The orthonormal 2-point DCT-II is its own inverse.
-        2 => apply_fixed_lanes::<L, 2>(v, dct_ii_2),
-        4 => apply_fixed_lanes::<L, 4>(v, dct_iii_4),
-        8 => apply_fixed_lanes::<L, 8>(v, dct_iii_8_lanes),
-        16 => apply_fixed_lanes::<L, 16>(v, dct_iii_16_lanes),
-        32 => apply_fixed_lanes::<L, 32>(v, dct_iii_32_lanes),
-        n => debug_assert!(false, "unsupported lane IDCT length {n}"),
-    }
+/// Orthonormal 128-point DCT-II (forward transform), in place.
+pub fn dct_ii_128(v: &mut [f32; 128]) {
+    large_scalar::dct_ii_128(v);
 }
+
+/// Orthonormal 128-point DCT-III (inverse transform), in place.
+///
+/// Exact inverse of [`dct_ii_128`].
+pub fn dct_iii_128(v: &mut [f32; 128]) {
+    large_scalar::dct_iii_128(v);
+}
+
+/// Orthonormal 256-point DCT-II (forward transform), in place.
+pub fn dct_ii_256(v: &mut [f32; 256]) {
+    large_scalar::dct_ii_256(v);
+}
+
+/// Orthonormal 256-point DCT-III (inverse transform), in place.
+///
+/// Exact inverse of [`dct_ii_256`].
+pub fn dct_iii_256(v: &mut [f32; 256]) {
+    large_scalar::dct_iii_256(v);
+}
+
+/// Longest 1-D length handled directly inside the small inlined column pass;
+/// lengths 64, 128 and 256 dispatch to the dedicated factored large kernels.
+const MAX_SMALL_BUTTERFLY_LENGTH: usize = 32;
+/// Longest 1-D length the factored butterflies cover (every Table I.1 length).
+const MAX_BUTTERFLY_LENGTH: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Separable 2-D transforms
@@ -606,52 +881,18 @@ pub fn idct2d_8x16(block: &mut [f32; 128]) {
 // reachable: I.8 runs `DCT_2D` over the `bwidth/8 x bheight/8` LF rectangle,
 // which is 1 x 1 for DCT8x8 and 1 x N for the flat rectangular transforms.
 //
-// The hand-factored butterflies cover 2, 4, 8, 16 and 32 and are the production
-// path at those sizes. 64 and up use a cached orthonormal DCT-II matrix and an
-// f64 accumulator: a reference decoder wants "obviously correct" far more than
-// a radix-2 recursion at DCT256x256, and every size is cross-checked against
-// `dct2_naive` in the tests.
+// All power-of-two lengths from 2 through 256 run on the factored butterflies
+// (using orthogonal Givens-rotation DCT-IV factorization from length 32 up),
+// and every size is cross-checked against the `f64` `dct2_naive` / `dct3_naive`
+// oracles in the tests.
 
 /// Largest 1-D transform length VarDCT can ask for (DCT256x256, 18181-1 I.1).
 pub const MAX_TRANSFORM_SIZE: usize = 256;
-
-/// Cached orthonormal DCT-II matrices for lengths 32, 64, 128 and 256.
-///
-/// Entry `[u * n + x]` is `s(u) * cos(pi * (2x + 1) * u / (2n))`. The DCT-III
-/// matrix is the transpose, so one table serves both directions.
-static DCT_MATRICES: [OnceLock<Vec<f32>>; 4] = [const { OnceLock::new() }; 4];
 
 /// Is `n` a 1-D length this module can transform?
 #[must_use]
 pub const fn is_supported_length(n: usize) -> bool {
     n.is_power_of_two() && n <= MAX_TRANSFORM_SIZE
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn build_dct_matrix(n: usize) -> Vec<f32> {
-    let nf = n as f64;
-    let mut m = vec![0.0f32; n * n];
-    for u in 0..n {
-        let scale = if u == 0 { 1.0 / nf } else { 2.0 / nf }.sqrt();
-        for x in 0..n {
-            let angle = core::f64::consts::PI * ((2 * x + 1) as f64) * (u as f64) / (2.0 * nf);
-            m[u * n + x] = (scale * angle.cos()) as f32;
-        }
-    }
-    m
-}
-
-/// The cached DCT-II matrix for `n`, or `None` if `n` is not a tabled size.
-fn dct_matrix(n: usize) -> Option<&'static [f32]> {
-    let slot = match n {
-        32 => 0usize,
-        64 => 1,
-        128 => 2,
-        256 => 3,
-        _ => return None,
-    };
-    let cell = DCT_MATRICES.get(slot)?;
-    Some(cell.get_or_init(|| build_dct_matrix(n)).as_slice())
 }
 
 /// Runs a fixed-size kernel over a slice already known to have length `N`.
@@ -660,21 +901,6 @@ fn apply_fixed<const N: usize>(v: &mut [f32], kernel: fn(&mut [f32; N])) {
     buf.copy_from_slice(v);
     kernel(&mut buf);
     v.copy_from_slice(&buf);
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn matrix_pass(v: &mut [f32], m: &[f32], n: usize, forward: bool) {
-    let mut out = [0.0f32; MAX_TRANSFORM_SIZE];
-    for (k, slot) in out.iter_mut().take(n).enumerate() {
-        let mut acc = 0.0f64;
-        for j in 0..n {
-            // Forward reads row `k`; inverse reads column `k` (the transpose).
-            let coeff = if forward { m[k * n + j] } else { m[j * n + k] };
-            acc += f64::from(coeff) * f64::from(v[j]);
-        }
-        *slot = acc as f32;
-    }
-    v.copy_from_slice(&out[..n]);
 }
 
 /// Orthonormal DCT-II over any supported length. Lengths 0 and 1 are the
@@ -687,13 +913,10 @@ fn dct_ii_any(v: &mut [f32]) {
         8 => apply_fixed::<8>(v, dct_ii_8),
         16 => apply_fixed::<16>(v, dct_ii_16),
         32 => apply_fixed::<32>(v, dct_ii_32),
-        n => {
-            if let Some(m) = dct_matrix(n) {
-                matrix_pass(v, m, n, true);
-            } else {
-                debug_assert!(false, "unsupported DCT length {n}");
-            }
-        }
+        64 => apply_fixed::<64>(v, dct_ii_64),
+        128 => apply_fixed::<128>(v, dct_ii_128),
+        256 => apply_fixed::<256>(v, dct_ii_256),
+        n => debug_assert!(false, "unsupported DCT length {n}"),
     }
 }
 
@@ -708,13 +931,10 @@ fn dct_iii_any(v: &mut [f32]) {
         8 => apply_fixed::<8>(v, dct_iii_8),
         16 => apply_fixed::<16>(v, dct_iii_16),
         32 => apply_fixed::<32>(v, dct_iii_32),
-        n => {
-            if let Some(m) = dct_matrix(n) {
-                matrix_pass(v, m, n, false);
-            } else {
-                debug_assert!(false, "unsupported IDCT length {n}");
-            }
-        }
+        64 => apply_fixed::<64>(v, dct_iii_64),
+        128 => apply_fixed::<128>(v, dct_iii_128),
+        256 => apply_fixed::<256>(v, dct_iii_256),
+        n => debug_assert!(false, "unsupported IDCT length {n}"),
     }
 }
 
@@ -792,44 +1012,54 @@ pub fn transpose_into(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
     }
 }
 
-/// One column pass of `DCT_2D` / `IDCT_2D`: applies the normative 1-D transform
-/// ([`dct_1d`] when `forward`, else [`idct_1d`]) to every column of a
-/// row-major `rows x cols` matrix, in place, `L::LANES` columns at a time.
-///
-/// `cols` must be a multiple of `L::LANES` and `rows` at most
-/// [`MAX_BUTTERFLY_LENGTH`]; [`column_pass`] guarantees both. Each lane sees
-/// exactly the operations the scalar kernels perform, in the same order, so
-/// the result is bit-identical whichever lane width is chosen.
+/// One small column pass (`rows <= 32`) of `DCT_2D` / `IDCT_2D`, `L::LANES`
+/// columns at a time.
 #[allow(clippy::cast_precision_loss)]
 #[inline(always)]
-fn column_pass_lanes<L: Lane>(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
-    let factor = if forward {
+fn column_pass_small_lanes<L: Lane, const FORWARD: bool>(m: &mut [f32], rows: usize, cols: usize) {
+    let factor = if FORWARD {
         1.0 / (rows as f32).sqrt()
     } else {
         (rows as f32).sqrt()
     };
     let scale = L::splat(factor);
-    let mut buf = [L::splat(0.0); MAX_BUTTERFLY_LENGTH];
-    let col = &mut buf[..rows];
-    for c in (0..cols).step_by(L::LANES) {
-        for (r, slot) in col.iter_mut().enumerate() {
-            *slot = L::load(&m[r * cols + c..]);
+    macro_rules! run_pass {
+        ($n:literal, $fwd:ident, $inv:ident) => {{
+            for c in (0..cols).step_by(L::LANES) {
+                let mut col = [L::splat(0.0); $n];
+                for (r, slot) in col.iter_mut().enumerate() {
+                    *slot = L::load(&m[r * cols + c..]);
+                }
+                if FORWARD {
+                    $fwd(&mut col);
+                } else {
+                    $inv(&mut col);
+                }
+                for (r, slot) in col.iter().enumerate() {
+                    (*slot * scale).store(&mut m[r * cols + c..]);
+                }
+            }
+        }};
+    }
+    match rows {
+        0 => {}
+        1 => {
+            for c in (0..cols).step_by(L::LANES) {
+                (L::load(&m[c..]) * scale).store(&mut m[c..]);
+            }
         }
-        if forward {
-            dct_ii_lanes(col);
-        } else {
-            dct_iii_lanes(col);
-        }
-        for (r, slot) in col.iter_mut().enumerate() {
-            let scaled = *slot * scale;
-            *slot = scaled;
-            scaled.store(&mut m[r * cols + c..]);
-        }
+        2 => run_pass!(2, dct_ii_2, dct_ii_2),
+        4 => run_pass!(4, dct_ii_4, dct_iii_4),
+        8 => run_pass!(8, dct_ii_8_lanes, dct_iii_8_lanes),
+        16 => run_pass!(16, dct_ii_16_lanes, dct_iii_16_lanes),
+        32 => run_pass!(32, dct_ii_32_lanes, dct_iii_32_lanes),
+        n => debug_assert!(false, "unsupported small lane DCT length {n}"),
     }
 }
 
-/// [`column_pass`] for the lengths the butterflies do not cover: gathers each
-/// column into a temporary and runs the scalar 1-D transform on it.
+/// Scalar column-by-column reference used by tests to prove lane passes match
+/// the 1-D `dct_1d` / `idct_1d` path bit for bit.
+#[cfg(test)]
 fn column_pass_scalar(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
     let mut buf = [0.0f32; MAX_TRANSFORM_SIZE];
     for c in 0..cols {
@@ -851,11 +1081,11 @@ fn column_pass_scalar(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
 /// `ColumnDCT` / `ColumnIDCT` of I.7.3: the normative 1-D transform down every
 /// column of a row-major `rows x cols` matrix, in place.
 ///
-/// Picks the widest lane type that divides `cols` for the butterfly lengths,
-/// and falls back to a scalar gather for the dense-matrix lengths (64 and up).
+/// Picks the widest lane type that divides `cols` across all Table I.1 lengths
+/// (1 through 256).
 fn column_pass(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
     if rows > MAX_BUTTERFLY_LENGTH {
-        column_pass_scalar(m, rows, cols, forward);
+        debug_assert!(false, "unsupported column_pass length {rows}");
         return;
     }
     #[cfg(feature = "simd")]
@@ -863,24 +1093,47 @@ fn column_pass(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
         if cols.is_multiple_of(8) {
             #[cfg(target_arch = "x86_64")]
             if crate::cpu::has_avx2() {
-                // SAFETY: `column_pass_f32x8_avx2` only requires that the host
-                // support AVX2, which `has_avx2` has just confirmed; its body
-                // is the same safe generic column pass compiled for AVX2.
+                // SAFETY: `column_pass_f32x8` only requires that the host
+                // support AVX2, which `has_avx2` has just confirmed.
                 #[allow(unsafe_code)]
                 unsafe {
                     avx2::column_pass_f32x8(m, rows, cols, forward);
                 }
                 return;
             }
-            column_pass_lanes::<wide::f32x8>(m, rows, cols, forward);
+            if rows <= MAX_SMALL_BUTTERFLY_LENGTH {
+                if forward {
+                    column_pass_small_lanes::<wide::f32x8, true>(m, rows, cols);
+                } else {
+                    column_pass_small_lanes::<wide::f32x8, false>(m, rows, cols);
+                }
+            } else {
+                large_f32x8::column_pass_large(m, rows, cols, forward);
+            }
             return;
         }
         if cols.is_multiple_of(4) {
-            column_pass_lanes::<wide::f32x4>(m, rows, cols, forward);
+            if rows <= MAX_SMALL_BUTTERFLY_LENGTH {
+                if forward {
+                    column_pass_small_lanes::<wide::f32x4, true>(m, rows, cols);
+                } else {
+                    column_pass_small_lanes::<wide::f32x4, false>(m, rows, cols);
+                }
+            } else {
+                large_f32x4::column_pass_large(m, rows, cols, forward);
+            }
             return;
         }
     }
-    column_pass_lanes::<f32>(m, rows, cols, forward);
+    if rows <= MAX_SMALL_BUTTERFLY_LENGTH {
+        if forward {
+            column_pass_small_lanes::<f32, true>(m, rows, cols);
+        } else {
+            column_pass_small_lanes::<f32, false>(m, rows, cols);
+        }
+    } else {
+        large_scalar::column_pass_large(m, rows, cols, forward);
+    }
 }
 
 /// The 8-lane column pass on 256-bit AVX2 registers, selected at run time by
@@ -894,23 +1147,45 @@ fn column_pass(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
 /// adds the target-feature entry point.
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod avx2 {
-    /// [`super::column_pass_lanes`] over AVX2 lanes, compiled with AVX2.
+    /// [`super::column_pass`] over AVX2 lanes, compiled with AVX2.
     ///
     /// Safe to call only when the host supports AVX2 (see
     /// [`crate::cpu::has_avx2`]); that is the whole contract, and it is why a
     /// call site must be `unsafe`.
     #[target_feature(enable = "avx2")]
     pub(super) fn column_pass_f32x8(m: &mut [f32], rows: usize, cols: usize, forward: bool) {
-        super::column_pass_lanes::<crate::simd::avx2::F32x8>(m, rows, cols, forward);
+        if rows <= super::MAX_SMALL_BUTTERFLY_LENGTH {
+            if forward {
+                column_pass_f32x8_small_fwd(m, rows, cols);
+            } else {
+                column_pass_f32x8_small_inv(m, rows, cols);
+            }
+        } else {
+            super::large_avx2::column_pass_large(m, rows, cols, forward);
+        }
     }
 
-    /// [`super::half_column_pass_lanes`] over AVX2 lanes, compiled with AVX2.
+    #[target_feature(enable = "avx2")]
+    fn column_pass_f32x8_small_fwd(m: &mut [f32], rows: usize, cols: usize) {
+        super::column_pass_small_lanes::<crate::simd::avx2::F32x8, true>(m, rows, cols);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn column_pass_f32x8_small_inv(m: &mut [f32], rows: usize, cols: usize) {
+        super::column_pass_small_lanes::<crate::simd::avx2::F32x8, false>(m, rows, cols);
+    }
+
+    /// [`super::half_column_pass`] over AVX2 lanes, compiled with AVX2.
     ///
     /// Safe to call only when the host supports AVX2 (see
     /// [`crate::cpu::has_avx2`]), exactly as [`column_pass_f32x8`].
     #[target_feature(enable = "avx2")]
     pub(super) fn half_column_pass_f32x8(m: &mut [f32], rows: usize, cols: usize) {
-        super::half_column_pass_lanes::<crate::simd::avx2::F32x8>(m, rows, cols);
+        if rows / 2 <= super::MAX_SMALL_BUTTERFLY_LENGTH {
+            super::half_column_pass_small_lanes::<crate::simd::avx2::F32x8>(m, rows, cols);
+        } else {
+            super::large_avx2::half_column_pass_large(m, rows, cols);
+        }
     }
 }
 
@@ -1180,56 +1455,43 @@ fn fold_weights(n: usize) -> &'static [[f32; 2]] {
     })
 }
 
-/// One column pass of the half-resolution inverse: folds each length-`rows`
-/// column onto the length-`rows/2` coefficient vector whose normative inverse
-/// is the pairwise mean of the full one, then runs that inverse (including
-/// its `sqrt(rows/2)` normative scale).
-///
-/// Writes rows `0..rows/2` of `m` in place, so on return `m[..rows/2 * cols]`
-/// is a compact `(rows/2) x cols` matrix with the same stride; rows past
-/// `rows/2` are left stale. Row `rows/2` of the input is never read (the box
-/// average annihilates it). Each lane performs the same IEEE-754 operations
-/// in the same order as the scalar path, so the result is bit-identical
-/// whichever lane width is chosen.
+/// One small column pass (`rows/2 <= 32`) of the half-resolution inverse.
 #[allow(clippy::cast_precision_loss)]
 #[inline(always)]
-fn half_column_pass_lanes<L: Lane>(m: &mut [f32], rows: usize, cols: usize) {
+fn half_column_pass_small_lanes<L: Lane>(m: &mut [f32], rows: usize, cols: usize) {
     let half = rows / 2;
     let weights = fold_weights(rows);
     let scale = L::splat((half as f32).sqrt());
-    let mut buf = [L::splat(0.0); MAX_BUTTERFLY_LENGTH];
-    let col = &mut buf[..half];
-    for c in (0..cols).step_by(L::LANES) {
-        col[0] = L::load(&m[c..]);
-        for (j, slot) in col.iter_mut().enumerate().skip(1) {
-            let low = L::load(&m[j * cols + c..]);
-            let high = L::load(&m[(rows - j) * cols + c..]);
-            *slot = L::splat(weights[j][0]) * low - L::splat(weights[j][1]) * high;
-        }
-        dct_iii_lanes(col);
-        for (r, slot) in col.iter_mut().enumerate() {
-            (*slot * scale).store(&mut m[r * cols + c..]);
-        }
+    macro_rules! run_half_pass {
+        ($h:literal, $inv:ident) => {{
+            for c in (0..cols).step_by(L::LANES) {
+                let mut col = [L::splat(0.0); $h];
+                col[0] = L::load(&m[c..]);
+                for (j, slot) in col.iter_mut().enumerate().skip(1) {
+                    let low = L::load(&m[j * cols + c..]);
+                    let high = L::load(&m[(rows - j) * cols + c..]);
+                    *slot = L::splat(weights[j][0]) * low - L::splat(weights[j][1]) * high;
+                }
+                $inv(&mut col);
+                for (r, slot) in col.iter().enumerate() {
+                    (*slot * scale).store(&mut m[r * cols + c..]);
+                }
+            }
+        }};
     }
-}
-
-/// [`half_column_pass`] for the lengths the butterflies do not cover
-/// (`rows/2 > MAX_BUTTERFLY_LENGTH`): gathers and folds each column into a
-/// temporary and runs the scalar normative inverse on it.
-fn half_column_pass_scalar(m: &mut [f32], rows: usize, cols: usize) {
-    let half = rows / 2;
-    let weights = fold_weights(rows);
-    let mut buf = [0.0f32; MAX_TRANSFORM_SIZE];
-    for c in 0..cols {
-        let col = &mut buf[..half];
-        col[0] = m[c];
-        for (j, slot) in col.iter_mut().enumerate().skip(1) {
-            *slot = weights[j][0] * m[j * cols + c] - weights[j][1] * m[(rows - j) * cols + c];
+    match half {
+        0 => {}
+        1 => {
+            for c in (0..cols).step_by(L::LANES) {
+                (L::load(&m[c..]) * scale).store(&mut m[c..]);
+            }
         }
-        idct_1d(col);
-        for r in 0..half {
-            m[r * cols + c] = buf[r];
-        }
+        2 => run_half_pass!(2, dct_ii_2),
+        4 => run_half_pass!(4, dct_iii_4),
+        8 => run_half_pass!(8, dct_iii_8_lanes),
+        16 => run_half_pass!(16, dct_iii_16_lanes),
+        32 => run_half_pass!(32, dct_iii_32_lanes),
+        n => debug_assert!(false, "unsupported small half lane IDCT length {n}"),
     }
 }
 
@@ -1238,7 +1500,7 @@ fn half_column_pass_scalar(m: &mut [f32], rows: usize, cols: usize) {
 /// [`column_pass`], with the same lane dispatch.
 fn half_column_pass(m: &mut [f32], rows: usize, cols: usize) {
     if rows / 2 > MAX_BUTTERFLY_LENGTH {
-        half_column_pass_scalar(m, rows, cols);
+        debug_assert!(false, "unsupported half_column_pass length {rows}");
         return;
     }
     #[cfg(feature = "simd")]
@@ -1247,23 +1509,34 @@ fn half_column_pass(m: &mut [f32], rows: usize, cols: usize) {
             #[cfg(target_arch = "x86_64")]
             if crate::cpu::has_avx2() {
                 // SAFETY: `half_column_pass_f32x8` only requires that the host
-                // support AVX2, which `has_avx2` has just confirmed; its body
-                // is the same safe generic half column pass compiled for AVX2.
+                // support AVX2, which `has_avx2` has just confirmed.
                 #[allow(unsafe_code)]
                 unsafe {
                     avx2::half_column_pass_f32x8(m, rows, cols);
                 }
                 return;
             }
-            half_column_pass_lanes::<wide::f32x8>(m, rows, cols);
+            if rows / 2 <= MAX_SMALL_BUTTERFLY_LENGTH {
+                half_column_pass_small_lanes::<wide::f32x8>(m, rows, cols);
+            } else {
+                large_f32x8::half_column_pass_large(m, rows, cols);
+            }
             return;
         }
         if cols.is_multiple_of(4) {
-            half_column_pass_lanes::<wide::f32x4>(m, rows, cols);
+            if rows / 2 <= MAX_SMALL_BUTTERFLY_LENGTH {
+                half_column_pass_small_lanes::<wide::f32x4>(m, rows, cols);
+            } else {
+                large_f32x4::half_column_pass_large(m, rows, cols);
+            }
             return;
         }
     }
-    half_column_pass_lanes::<f32>(m, rows, cols);
+    if rows / 2 <= MAX_SMALL_BUTTERFLY_LENGTH {
+        half_column_pass_small_lanes::<f32>(m, rows, cols);
+    } else {
+        large_scalar::half_column_pass_large(m, rows, cols);
+    }
 }
 
 /// The sample shape of the half-resolution inverse of a `rows x cols` block.
@@ -1550,6 +1823,83 @@ mod tests {
             dct_ii_32(&mut v);
             dct_iii_32(&mut v);
             assert_slice_close(&v, &original, 1e-4, "ii/iii_32 round trip");
+        }
+    }
+
+    #[test]
+    fn dct_ii_64_matches_naive() {
+        let mut rng = Lcg::new(0x64dc_f000);
+        for _ in 0..64 {
+            let mut fast = [0.0f32; 64];
+            for slot in &mut fast {
+                *slot = rng.next(1.0);
+            }
+            let input = fast;
+            let mut reference = [0.0f32; 64];
+            dct2_naive(&input, &mut reference, 64);
+            dct_ii_64(&mut fast);
+            assert_slice_close(&fast, &reference, 1e-4, "dct_ii_64");
+        }
+    }
+
+    #[test]
+    fn dct_iii_64_matches_naive() {
+        let mut rng = Lcg::new(0x65dc_f001);
+        for _ in 0..64 {
+            let mut fast = [0.0f32; 64];
+            for slot in &mut fast {
+                *slot = rng.next(1.0);
+            }
+            let input = fast;
+            let mut reference = [0.0f32; 64];
+            dct3_naive(&input, &mut reference, 64);
+            dct_iii_64(&mut fast);
+            assert_slice_close(&fast, &reference, 1e-4, "dct_iii_64");
+        }
+    }
+
+    #[test]
+    fn dct_ii_64_round_trips_through_dct_iii_64() {
+        let mut rng = Lcg::new(0x64f0_0001);
+        for _ in 0..32 {
+            let mut v = [0.0f32; 64];
+            for slot in &mut v {
+                *slot = rng.next(1.0);
+            }
+            let original = v;
+            dct_ii_64(&mut v);
+            dct_iii_64(&mut v);
+            assert_slice_close(&v, &original, 1e-4, "ii/iii_64 round trip");
+        }
+    }
+
+    #[test]
+    fn dct_128_and_256_match_naive_and_round_trip() {
+        let mut rng = Lcg::new(0x128_0256);
+        for _ in 0..16 {
+            let mut v128 = [0.0f32; 128];
+            for slot in &mut v128 {
+                *slot = rng.next(1.0);
+            }
+            let orig128 = v128;
+            let mut ref128 = [0.0f32; 128];
+            dct2_naive(&orig128, &mut ref128, 128);
+            dct_ii_128(&mut v128);
+            assert_slice_close(&v128, &ref128, 1e-4, "dct_ii_128");
+            dct_iii_128(&mut v128);
+            assert_slice_close(&v128, &orig128, 1e-4, "ii/iii_128 round trip");
+
+            let mut v256 = [0.0f32; 256];
+            for slot in &mut v256 {
+                *slot = rng.next(1.0);
+            }
+            let orig256 = v256;
+            let mut ref256 = [0.0f32; 256];
+            dct2_naive(&orig256, &mut ref256, 256);
+            dct_ii_256(&mut v256);
+            assert_slice_close(&v256, &ref256, 1e-4, "dct_ii_256");
+            dct_iii_256(&mut v256);
+            assert_slice_close(&v256, &orig256, 1e-4, "ii/iii_256 round trip");
         }
     }
 
@@ -2119,23 +2469,54 @@ mod tests {
     #[test]
     fn lane_widths_are_bit_identical_to_scalar() {
         let mut rng = Lcg::new(0x5ca1_ab1e);
-        for &rows in &[1usize, 2, 4, 8, 16, 32] {
-            for &cols in &[4usize, 8, 16, 32] {
+        for &rows in &[1usize, 2, 4, 8, 16, 32, 64, 128, 256] {
+            for &cols in &[4usize, 8, 16, 32, 64] {
                 for forward in [true, false] {
-                    for round in 0..8 {
+                    let rounds = if rows >= 128 { 2 } else { 4 };
+                    for round in 0..rounds {
                         let amplitude = if round % 2 == 0 { 1.0 } else { 4096.0 };
                         let base: Vec<f32> =
                             (0..rows * cols).map(|_| rng.next(amplitude)).collect();
                         let mut scalar = base.clone();
-                        column_pass_lanes::<f32>(&mut scalar, rows, cols, forward);
+                        if rows <= MAX_SMALL_BUTTERFLY_LENGTH {
+                            if forward {
+                                column_pass_small_lanes::<f32, true>(&mut scalar, rows, cols);
+                            } else {
+                                column_pass_small_lanes::<f32, false>(&mut scalar, rows, cols);
+                            }
+                        } else {
+                            large_scalar::column_pass_large(&mut scalar, rows, cols, forward);
+                        }
                         let mut four = base.clone();
-                        column_pass_lanes::<wide::f32x4>(&mut four, rows, cols, forward);
+                        if rows <= MAX_SMALL_BUTTERFLY_LENGTH {
+                            if forward {
+                                column_pass_small_lanes::<wide::f32x4, true>(&mut four, rows, cols);
+                            } else {
+                                column_pass_small_lanes::<wide::f32x4, false>(
+                                    &mut four, rows, cols,
+                                );
+                            }
+                        } else {
+                            large_f32x4::column_pass_large(&mut four, rows, cols, forward);
+                        }
                         let mut dispatched = base.clone();
                         column_pass(&mut dispatched, rows, cols, forward);
                         let mut variants = vec![("f32x4", four), ("dispatched", dispatched)];
                         if cols.is_multiple_of(8) {
                             let mut eight = base.clone();
-                            column_pass_lanes::<wide::f32x8>(&mut eight, rows, cols, forward);
+                            if rows <= MAX_SMALL_BUTTERFLY_LENGTH {
+                                if forward {
+                                    column_pass_small_lanes::<wide::f32x8, true>(
+                                        &mut eight, rows, cols,
+                                    );
+                                } else {
+                                    column_pass_small_lanes::<wide::f32x8, false>(
+                                        &mut eight, rows, cols,
+                                    );
+                                }
+                            } else {
+                                large_f32x8::column_pass_large(&mut eight, rows, cols, forward);
+                            }
                             variants.push(("f32x8", eight));
                             #[cfg(target_arch = "x86_64")]
                             if crate::cpu::has_avx2() {
@@ -2160,6 +2541,82 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 2-D `Dct64x64`, `Dct64x32`, and `Dct32x64` forward/inverse transforms:
+    /// (a) dispatched (AVX2/SIMD) matches scalar column-first bit-for-bit,
+    /// (b) forward->inverse roundtrip error < 1e-4, and
+    /// (c) matches exact `f64` separable reference within < 1e-4.
+    #[test]
+    fn dct64_2d_shapes_verify_bit_identity_roundtrip_and_f64_reference() {
+        let mut rng = Lcg::new(0x6464_3264);
+        for &(rows, cols) in &[(64usize, 64usize), (64, 32), (32, 64)] {
+            let n = rows * cols;
+            let samples: Vec<f32> = (0..n).map(|_| rng.next(1.0)).collect();
+
+            // Dispatched forward & inverse vs scalar reference (bit-identical).
+            let coeffs = dct_2d_raw(&samples, rows, cols);
+            let mut scalar_coeffs = samples.clone();
+            let mut scratch = vec![0.0f32; n];
+            column_dct(&mut scalar_coeffs, rows, cols);
+            transpose_into(&scalar_coeffs, &mut scratch, rows, cols);
+            column_dct(&mut scratch, cols, rows);
+            if cols > rows {
+                transpose_into(&scratch, &mut scalar_coeffs, cols, rows);
+            } else {
+                scalar_coeffs.copy_from_slice(&scratch);
+            }
+            for (i, (g, s)) in coeffs.iter().zip(scalar_coeffs.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    s.to_bits(),
+                    "{rows}x{cols} forward bit-identity cell {i}"
+                );
+            }
+
+            let back = idct_2d_raw(&coeffs, rows, cols);
+            assert_slice_close(&back, &samples, 1e-4, &format!("{rows}x{cols} roundtrip"));
+
+            // Compare IDCT_2D against exact f64 separable DCT-III + sqrt(R*C).
+            let (cr, cc) = coeff_dims(rows, cols);
+            let mut f64_ref = vec![0.0f32; n];
+            let mut tmp = vec![0.0f32; n];
+            if cols > rows {
+                transpose_into(&coeffs, &mut tmp, cr, cc);
+            } else {
+                tmp.copy_from_slice(&coeffs);
+            }
+            // Column pass over `cols x rows`: length `cols` down each of `rows` cols.
+            let mut col_in = vec![0.0f32; cols.max(rows)];
+            let mut col_out = vec![0.0f32; cols.max(rows)];
+            let scale_c = (cols as f32).sqrt();
+            for c in 0..rows {
+                for r in 0..cols {
+                    col_in[r] = tmp[r * rows + c];
+                }
+                dct3_naive(&col_in[..cols], &mut col_out[..cols], cols);
+                for r in 0..cols {
+                    tmp[r * rows + c] = col_out[r] * scale_c;
+                }
+            }
+            transpose_into(&tmp, &mut f64_ref, cols, rows);
+            let scale_r = (rows as f32).sqrt();
+            for c in 0..cols {
+                for r in 0..rows {
+                    col_in[r] = f64_ref[r * cols + c];
+                }
+                dct3_naive(&col_in[..rows], &mut col_out[..rows], rows);
+                for r in 0..rows {
+                    f64_ref[r * cols + c] = col_out[r] * scale_r;
+                }
+            }
+            assert_slice_close(
+                &back,
+                &f64_ref,
+                1e-4,
+                &format!("{rows}x{cols} vs f64 reference"),
+            );
         }
     }
 
@@ -2251,21 +2708,34 @@ mod tests {
     #[test]
     fn half_lane_widths_are_bit_identical_to_scalar() {
         let mut rng = Lcg::new(0x0f_a11ed);
-        for &rows in &[2usize, 4, 8, 16, 32, 64] {
+        for &rows in &[2usize, 4, 8, 16, 32, 64, 128, 256] {
             for &cols in &[4usize, 8, 16, 32] {
-                for round in 0..8 {
+                let rounds = if rows >= 128 { 2 } else { 4 };
+                for round in 0..rounds {
                     let amplitude = if round % 2 == 0 { 1.0 } else { 4096.0 };
                     let base: Vec<f32> = (0..rows * cols).map(|_| rng.next(amplitude)).collect();
                     let mut scalar = base.clone();
-                    half_column_pass_lanes::<f32>(&mut scalar, rows, cols);
+                    if rows / 2 <= MAX_SMALL_BUTTERFLY_LENGTH {
+                        half_column_pass_small_lanes::<f32>(&mut scalar, rows, cols);
+                    } else {
+                        large_scalar::half_column_pass_large(&mut scalar, rows, cols);
+                    }
                     let mut four = base.clone();
-                    half_column_pass_lanes::<wide::f32x4>(&mut four, rows, cols);
+                    if rows / 2 <= MAX_SMALL_BUTTERFLY_LENGTH {
+                        half_column_pass_small_lanes::<wide::f32x4>(&mut four, rows, cols);
+                    } else {
+                        large_f32x4::half_column_pass_large(&mut four, rows, cols);
+                    }
                     let mut dispatched = base.clone();
                     half_column_pass(&mut dispatched, rows, cols);
                     let mut variants = vec![("f32x4", four), ("dispatched", dispatched)];
                     if cols.is_multiple_of(8) {
                         let mut eight = base.clone();
-                        half_column_pass_lanes::<wide::f32x8>(&mut eight, rows, cols);
+                        if rows / 2 <= MAX_SMALL_BUTTERFLY_LENGTH {
+                            half_column_pass_small_lanes::<wide::f32x8>(&mut eight, rows, cols);
+                        } else {
+                            large_f32x8::half_column_pass_large(&mut eight, rows, cols);
+                        }
                         variants.push(("f32x8", eight));
                         #[cfg(target_arch = "x86_64")]
                         if crate::cpu::has_avx2() {

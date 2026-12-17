@@ -108,7 +108,9 @@ pub use decode::{
 };
 pub use error::{DecodeError, Result};
 pub use headers::animation::AnimationHeader;
+pub use headers::colour::{ColourEncoding, ToneMapping};
 pub use headers::{ImageHeaders, ImageMetadata, Orientation, SizeHeader, decode_image_headers};
 pub use icc::{IccError, extract_icc_profile};
 pub use jpeg_reconstruct::reconstruct_jpeg;
+pub use jpxl_core::tone_map::{DisplayToneMapOptions, ToneMapMethod, ToneMapParams};
 pub use signature::{CODESTREAM_SIGNATURE, SIGNATURE_BYTES, starts_with_signature};

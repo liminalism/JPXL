@@ -1010,11 +1010,11 @@ impl EncodeRequest {
         let mut request = Self::defaults();
         request.target = Some(target);
         request.quant_lf = QuantLf::new(4).unwrap_or(QuantLf::MIN);
-        request.budget.aq_mode = crate::field::AqMode::EdgeMasked;
+        request.budget.aq_mode = crate::field::AqMode::Off;
         request.budget.rate.lf_fill_probes = 0;
         request.adaptive_lf_smoothing = true;
-        request.restoration.epf_iters = 2;
-        request.epf_sharpness = EpfSharpnessMode::EdgeAndBorderAdaptive;
+        request.restoration.epf_iters = 1;
+        request.epf_sharpness = EpfSharpnessMode::Uniform7;
         request.cover_frequency_weight = CoverFrequencyWeight::QuantDonor;
         // Phase 7.2 + Wave 3: trailing truncation at lambda×4 paired with a
         // 1.12x zero-threshold scale (`~0.52 * step` true R-D deadzone,
@@ -1232,15 +1232,12 @@ mod tests {
         let request = EncodeRequest::for_target(target);
         assert_eq!(request.target, Some(target));
         assert_eq!(request.quant_lf.get(), 4);
-        assert_eq!(request.budget.aq_mode, crate::field::AqMode::EdgeMasked);
+        assert_eq!(request.budget.aq_mode, crate::field::AqMode::Off);
         assert!((request.dead_zone_scale - 1.12).abs() < 1e-6);
         assert_eq!(request.budget.rate.lf_fill_probes, 0);
         assert!(request.adaptive_lf_smoothing);
-        assert_eq!(request.restoration.epf_iters, 2);
-        assert_eq!(
-            request.epf_sharpness,
-            EpfSharpnessMode::EdgeAndBorderAdaptive
-        );
+        assert_eq!(request.restoration.epf_iters, 1);
+        assert_eq!(request.epf_sharpness, EpfSharpnessMode::Uniform7);
         assert_eq!(request.rate_preset, RateSearchPreset::Balanced);
         assert_eq!(request.chroma_hf_policy, ChromaHfPolicy::PresetChroma);
     }

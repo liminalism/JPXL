@@ -35,7 +35,7 @@ use std::sync::OnceLock;
 use jpxl_core::color::OpsinInverse;
 use jpxl_core::limits::AllocGuard;
 use jpxl_core::varblock::{
-    CoeffMatrix, NUM_DEQUANT_MATRICES, SampleBlock, TransformType, llf_from_lf,
+    CoeffMatrix, NUM_DEQUANT_MATRICES, SampleBlock, TransformType, llf_from_lf_into,
 };
 
 use crate::decode::{ReferenceFrame, unsupported};
@@ -43,10 +43,10 @@ use crate::error::{DecodeError, Result};
 use crate::frame::gaborish::{GaborKernel, PlaneDims};
 use crate::frame::patches::{PatchBlendMode, PatchDictionary, blend as patch_blend};
 use crate::frame::restoration::RestorationFilter;
-use crate::frame::{SigmaField, epf, gaborish_into, vardct_sigma};
+use crate::frame::{SigmaField, epf_in_place, gaborish_into, vardct_sigma};
 use crate::vardct::cfl;
 use crate::vardct::dequant_matrix::{DequantMatrices, DequantMatrix};
-use crate::vardct::hf_coeff::QuantCoeffBlock;
+use crate::vardct::hf_coeff::{QuantCoeffBlock, QuantCoeffSlice};
 use crate::vardct::lf::DequantPlane;
 
 /// Number of colour channels a `kVarDCT` frame always has (X, Y, B).
@@ -376,25 +376,74 @@ impl HfDequantParams<'_> {
     }
 }
 
-/// I.5.3: dequantizes one varblock's coefficients in one channel.
-///
-/// The LLF cells (`k < num_blocks` in natural order, i.e. the top-left
-/// `bheight/8 x bwidth/8` sub-rectangle) are dequantized along with the rest
-/// and then overwritten by I.8; 8C never writes them, so what they hold here
-/// is `bias_adjust(0) == 0` scaled by the matrix, which is exactly zero.
+/// Reusable per-worker scratch for zero-allocation varblock rendering
+/// (I.5.3, I.6, I.8, I.9).
+#[derive(Debug)]
+pub struct VarblockRenderScratch {
+    coeffs: [CoeffMatrix; NUM_CHANNELS],
+    samples: [SampleBlock; NUM_CHANNELS],
+    idct_scratch: Vec<f32>,
+    lf_rect: Vec<f32>,
+    llf_out: Vec<f32>,
+    llf_scratch: Vec<f32>,
+}
+
+impl Default for VarblockRenderScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VarblockRenderScratch {
+    /// Creates an empty scratch set whose backing buffers grow once on first
+    /// use and are reused across every varblock the worker renders.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            coeffs: [
+                CoeffMatrix::zeros(0, 0),
+                CoeffMatrix::zeros(0, 0),
+                CoeffMatrix::zeros(0, 0),
+            ],
+            samples: [
+                SampleBlock::zeros(0, 0),
+                SampleBlock::zeros(0, 0),
+                SampleBlock::zeros(0, 0),
+            ],
+            idct_scratch: Vec::new(),
+            lf_rect: Vec::new(),
+            llf_out: Vec::new(),
+            llf_scratch: Vec::new(),
+        }
+    }
+
+    /// The rendered sample blocks from the last [`render_varblock_into`] call.
+    #[must_use]
+    pub const fn samples(&self) -> &[SampleBlock; NUM_CHANNELS] {
+        &self.samples
+    }
+
+    /// One channel's rendered sample block from the last
+    /// [`render_varblock_channel_into`] or [`render_varblock_into`] call.
+    #[must_use]
+    pub fn sample(&self, channel: usize) -> Option<&SampleBlock> {
+        self.samples.get(channel)
+    }
+}
+
+/// Allocation-free I.5.3 dequantization into a reusable [`CoeffMatrix`].
 ///
 /// # Errors
 ///
-/// [`DecodeError::Unsupported`] if the transform's dequantization matrix is a
-/// RAW one that was never supplied; [`DecodeError::FieldOutOfRange`] if the
-/// quantized block's shape does not match its transform.
-pub fn dequantize_hf_block(
+/// As [`dequantize_hf_block`].
+pub fn dequantize_hf_block_into(
     transform: TransformType,
     channel: usize,
-    quant: &QuantCoeffBlock,
+    quant: QuantCoeffSlice<'_>,
     hf_mul: u32,
     params: &HfDequantParams<'_>,
-) -> Result<CoeffMatrix> {
+    out: &mut CoeffMatrix,
+) -> Result<()> {
     let (rows, cols) = (transform.coeff_rows(), transform.coeff_cols());
     if quant.rows() != rows || quant.cols() != cols {
         return Err(DecodeError::out_of_range(
@@ -416,13 +465,51 @@ pub fn dequantize_hf_block(
     // entry varies per coefficient.
     let scale = params.hf_multiplier(hf_mul) * params.qm_multiplier(channel);
 
-    let mut out = CoeffMatrix::zeros(rows, cols);
-    for y in 0..rows {
-        for x in 0..cols {
-            let adjusted = params.bias_adjust(quant.at(x, y), channel);
-            out.set(x, y, adjusted * scale * matrix.at(x, y));
+    out.reset(rows, cols);
+    let q_slice = quant.as_slice();
+    let m_slice = matrix.as_slice();
+    let o_slice = out.as_mut_slice();
+    for ((&q, &m), dst) in q_slice.iter().zip(m_slice.iter()).zip(o_slice.iter_mut()) {
+        if q == 0 {
+            // `out.reset` already wrote `+0.0`, which matches
+            // `bias_adjust(0) * scale * m == 0.0` for every non-negative
+            // finite scale and dequantization weight.
+            continue;
         }
+        let adjusted = params.bias_adjust(q, channel);
+        *dst = adjusted * scale * m;
     }
+    Ok(())
+}
+
+/// I.5.3: dequantizes one varblock's coefficients in one channel.
+///
+/// The LLF cells (`k < num_blocks` in natural order, i.e. the top-left
+/// `bheight/8 x bwidth/8` sub-rectangle) are dequantized along with the rest
+/// and then overwritten by I.8; 8C never writes them, so what they hold here
+/// is `bias_adjust(0) == 0` scaled by the matrix, which is exactly zero.
+///
+/// # Errors
+///
+/// [`DecodeError::Unsupported`] if the transform's dequantization matrix is a
+/// RAW one that was never supplied; [`DecodeError::FieldOutOfRange`] if the
+/// quantized block's shape does not match its transform.
+pub fn dequantize_hf_block(
+    transform: TransformType,
+    channel: usize,
+    quant: &QuantCoeffBlock,
+    hf_mul: u32,
+    params: &HfDequantParams<'_>,
+) -> Result<CoeffMatrix> {
+    let mut out = CoeffMatrix::zeros(0, 0);
+    dequantize_hf_block_into(
+        transform,
+        channel,
+        quant.as_slice_view(),
+        hf_mul,
+        params,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -433,14 +520,56 @@ pub fn dequantize_hf_block(
 /// deliberate: I.8 overwrites those cells immediately afterwards from the LF
 /// image, which has already had its own (frame-wide) CfL applied by I.5.2.
 pub fn apply_hf_cfl(coeffs: &mut [CoeffMatrix; NUM_CHANNELS], k_x: f32, k_b: f32) {
-    let (rows, cols) = (coeffs[1].rows(), coeffs[1].cols());
-    for y in 0..rows {
-        for x in 0..cols {
-            let d_y = coeffs[1].at(x, y);
-            let (v_x, _, v_b) = cfl::apply(coeffs[0].at(x, y), d_y, coeffs[2].at(x, y), k_x, k_b);
-            coeffs[0].set(x, y, v_x);
-            coeffs[2].set(x, y, v_b);
+    let [c0, c1, c2] = coeffs;
+    for ((x_slot, &d_y), b_slot) in c0
+        .as_mut_slice()
+        .iter_mut()
+        .zip(c1.as_slice().iter())
+        .zip(c2.as_mut_slice().iter_mut())
+    {
+        let (v_x, _, v_b) = cfl::apply(*x_slot, d_y, *b_slot, k_x, k_b);
+        *x_slot = v_x;
+        *b_slot = v_b;
+    }
+}
+
+/// Allocation-free I.8 LLF write into `coeff`, using caller-supplied scratch
+/// buffers and a direct 1x1 fast path for 8x8-footprint transforms.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors write_llf plus three reusable scratch vectors"
+)]
+pub fn write_llf_into(
+    coeff: &mut CoeffMatrix,
+    transform: TransformType,
+    lf: &DequantPlane,
+    bx: u32,
+    by: u32,
+    lf_rect: &mut Vec<f32>,
+    llf_out: &mut Vec<f32>,
+    llf_scratch: &mut Vec<f32>,
+) {
+    let (block_rows, block_cols) = transform.block_dims();
+    if !transform.llf_is_transformed() || (block_rows == 1 && block_cols == 1) {
+        coeff.set(0, 0, lf.get(bx, by));
+        return;
+    }
+    let n = block_rows * block_cols;
+    lf_rect.clear();
+    lf_rect.reserve(n);
+    for dy in 0..block_rows {
+        let row_y = by.saturating_add(narrow(dy));
+        for dx in 0..block_cols {
+            lf_rect.push(lf.get(bx.saturating_add(narrow(dx)), row_y));
         }
+    }
+    llf_out.resize(n, 0.0);
+    llf_scratch.resize(n, 0.0);
+    if let (Some(lo), Some(ls)) = (llf_out.get_mut(..n), llf_scratch.get_mut(..n)) {
+        llf_from_lf_into(lf_rect.as_slice(), block_cols, block_rows, lo, ls);
+        let cy = block_rows.min(block_cols);
+        let cx = block_rows.max(block_cols);
+        coeff.write_llf_slice(lo, cy, cx);
     }
 }
 
@@ -456,17 +585,19 @@ pub fn write_llf(
     bx: u32,
     by: u32,
 ) {
-    let (block_rows, block_cols) = transform.block_dims();
-    let mut rect = SampleBlock::zeros(block_rows, block_cols);
-    for dy in 0..block_rows {
-        for dx in 0..block_cols {
-            // Table I.1's largest varblock is 32x32 blocks, so `narrow` never
-            // saturates; it exists so no `as` cast appears on a coordinate.
-            let value = lf.get(bx.saturating_add(narrow(dx)), by.saturating_add(narrow(dy)));
-            rect.set(dx, dy, value);
-        }
-    }
-    coeff.write_llf(&llf_from_lf(transform, &rect));
+    let mut lf_rect = Vec::new();
+    let mut llf_out = Vec::new();
+    let mut llf_scratch = Vec::new();
+    write_llf_into(
+        coeff,
+        transform,
+        lf,
+        bx,
+        by,
+        &mut lf_rect,
+        &mut llf_out,
+        &mut llf_scratch,
+    );
 }
 
 /// A small block-grid count as `u32`, saturating rather than wrapping.
@@ -476,6 +607,74 @@ pub fn write_llf(
 /// coordinate path.
 fn narrow(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// Allocation-free sibling of [`render_varblock`]: runs I.5.3, I.6 (HF), I.8
+/// and I.9 into `scratch.samples` reusing all intermediate buffers.
+///
+/// # Errors
+///
+/// As [`dequantize_hf_block`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors render_varblock plus the reusable per-worker scratch"
+)]
+pub fn render_varblock_into(
+    transform: TransformType,
+    quant: [QuantCoeffSlice<'_>; NUM_CHANNELS],
+    hf_mul: u32,
+    params: &HfDequantParams<'_>,
+    cfl_factors: (f32, f32),
+    lf: [&DequantPlane; NUM_CHANNELS],
+    bx: u32,
+    by: u32,
+    scratch: &mut VarblockRenderScratch,
+) -> Result<()> {
+    dequantize_hf_block_into(
+        transform,
+        0,
+        quant[0],
+        hf_mul,
+        params,
+        &mut scratch.coeffs[0],
+    )?;
+    dequantize_hf_block_into(
+        transform,
+        1,
+        quant[1],
+        hf_mul,
+        params,
+        &mut scratch.coeffs[1],
+    )?;
+    dequantize_hf_block_into(
+        transform,
+        2,
+        quant[2],
+        hf_mul,
+        params,
+        &mut scratch.coeffs[2],
+    )?;
+
+    let (k_x, k_b) = cfl_factors;
+    apply_hf_cfl(&mut scratch.coeffs, k_x, k_b);
+
+    for (coeff, plane) in scratch.coeffs.iter_mut().zip(lf) {
+        write_llf_into(
+            coeff,
+            transform,
+            plane,
+            bx,
+            by,
+            &mut scratch.lf_rect,
+            &mut scratch.llf_out,
+            &mut scratch.llf_scratch,
+        );
+    }
+
+    for (coeff, out) in scratch.coeffs.iter().zip(scratch.samples.iter_mut()) {
+        transform.samples_from_coefficients_into(coeff, out, &mut scratch.idct_scratch);
+    }
+    Ok(())
 }
 
 /// One varblock, from quantized coefficients to samples in all three channels.
@@ -505,24 +704,67 @@ pub fn render_varblock(
     bx: u32,
     by: u32,
 ) -> Result<[SampleBlock; NUM_CHANNELS]> {
-    let mut coeffs = [
-        dequantize_hf_block(transform, 0, quant[0], hf_mul, params)?,
-        dequantize_hf_block(transform, 1, quant[1], hf_mul, params)?,
-        dequantize_hf_block(transform, 2, quant[2], hf_mul, params)?,
-    ];
+    let mut scratch = VarblockRenderScratch::new();
+    render_varblock_into(
+        transform,
+        [
+            quant[0].as_slice_view(),
+            quant[1].as_slice_view(),
+            quant[2].as_slice_view(),
+        ],
+        hf_mul,
+        params,
+        cfl_factors,
+        lf,
+        bx,
+        by,
+        &mut scratch,
+    )?;
+    Ok(scratch.samples)
+}
 
-    let (k_x, k_b) = cfl_factors;
-    apply_hf_cfl(&mut coeffs, k_x, k_b);
-
-    for (coeff, plane) in coeffs.iter_mut().zip(lf) {
-        write_llf(coeff, transform, plane, bx, by);
+/// Allocation-free sibling of [`render_varblock_channel`], writing into
+/// `scratch.samples[channel]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors render_varblock_channel plus reusable per-worker scratch"
+)]
+pub fn render_varblock_channel_into(
+    transform: TransformType,
+    channel: usize,
+    quant: QuantCoeffSlice<'_>,
+    hf_mul: u32,
+    params: &HfDequantParams<'_>,
+    lf: &DequantPlane,
+    lf_bx: u32,
+    lf_by: u32,
+    scratch: &mut VarblockRenderScratch,
+) -> Result<()> {
+    let Some(coeff) = scratch.coeffs.get_mut(channel) else {
+        return Err(DecodeError::out_of_range(
+            "channel",
+            "I.5.3",
+            channel as u64,
+        ));
+    };
+    dequantize_hf_block_into(transform, channel, quant, hf_mul, params, coeff)?;
+    write_llf_into(
+        coeff,
+        transform,
+        lf,
+        lf_bx,
+        lf_by,
+        &mut scratch.lf_rect,
+        &mut scratch.llf_out,
+        &mut scratch.llf_scratch,
+    );
+    if let (Some(coeff), Some(out)) = (
+        scratch.coeffs.get(channel),
+        scratch.samples.get_mut(channel),
+    ) {
+        transform.samples_from_coefficients_into(coeff, out, &mut scratch.idct_scratch);
     }
-
-    Ok([
-        transform.samples_from_coefficients(&coeffs[0]),
-        transform.samples_from_coefficients(&coeffs[1]),
-        transform.samples_from_coefficients(&coeffs[2]),
-    ])
+    Ok(())
 }
 
 /// Renders one channel of a varblock without chroma-from-luma (for subsampled
@@ -542,9 +784,23 @@ pub fn render_varblock_channel(
     lf_bx: u32,
     lf_by: u32,
 ) -> Result<SampleBlock> {
-    let mut coeff = dequantize_hf_block(transform, channel, quant, hf_mul, params)?;
-    write_llf(&mut coeff, transform, lf, lf_bx, lf_by);
-    Ok(transform.samples_from_coefficients(&coeff))
+    let mut scratch = VarblockRenderScratch::new();
+    render_varblock_channel_into(
+        transform,
+        channel,
+        quant.as_slice_view(),
+        hf_mul,
+        params,
+        lf,
+        lf_bx,
+        lf_by,
+        &mut scratch,
+    )?;
+    Ok(scratch
+        .samples
+        .into_iter()
+        .nth(channel)
+        .unwrap_or_else(|| SampleBlock::zeros(0, 0)))
 }
 
 // ---------------------------------------------------------------------------
@@ -658,26 +914,32 @@ pub fn apply_restoration(
     filter: &RestorationFilter,
     sigma: &SigmaPlanes,
 ) -> Result<()> {
+    if !filter.gab && filter.epf.iters == 0 {
+        return Ok(());
+    }
     let dims = planes.dims();
+    // Reuse a single ping-pong scratch buffer across Gaborish and all EPF
+    // steps instead of cloning the full frame on EPF entry and re-allocating
+    // per step.
+    let mut scratch = [
+        vec![0.0f32; dims.len()],
+        vec![0.0f32; dims.len()],
+        vec![0.0f32; dims.len()],
+    ];
 
     if filter.gab {
-        let mut out = [
-            vec![0.0f32; dims.len()],
-            vec![0.0f32; dims.len()],
-            vec![0.0f32; dims.len()],
-        ];
-        for (c, (dst, src)) in out.iter_mut().zip(&planes.planes).enumerate() {
+        for (c, (dst, src)) in scratch.iter_mut().zip(&planes.planes).enumerate() {
             let w1 = filter.gab_weights.weight1.get(c).copied().unwrap_or(0.0);
             let w2 = filter.gab_weights.weight2.get(c).copied().unwrap_or(0.0);
             let kernel = GaborKernel::new(w1, w2)?;
             gaborish_into(src, dst, dims, &kernel)?;
         }
-        planes.planes = out;
+        std::mem::swap(&mut planes.planes, &mut scratch);
     }
 
     if filter.epf.iters > 0 {
         let field = sigma.field()?;
-        planes.planes = epf(planes.as_slices(), dims, &filter.epf, &field)?;
+        epf_in_place(&mut planes.planes, &mut scratch, dims, &filter.epf, &field)?;
     }
 
     Ok(())
@@ -981,6 +1243,84 @@ where
                 {
                     *v = f(*v);
                 }
+            });
+        }
+    });
+}
+
+/// Applies a slice-level in-place transform `f` to every band of all three
+/// planes (used for AVX2-accelerated `linear_to_srgb_slice` /
+/// `linear_to_rec709_slice`).
+pub(crate) fn map_plane_slices<F>(planes: &mut ColourPlanes, f: F)
+where
+    F: Fn(&mut [f32]) + Send + Sync + Copy,
+{
+    let workers = crate::parallel::worker_count(
+        planes.planes.iter().map(Vec::len).sum(),
+        crate::parallel::MIN_MAP_SAMPLES_PER_WORKER,
+    );
+    let first_len = planes.planes.first().map_or(0, Vec::len);
+    if !planes.planes.iter().all(|p| p.len() == first_len) {
+        for plane in &mut planes.planes {
+            f(plane);
+        }
+        return;
+    }
+    let sample_bands = crate::parallel::bands(first_len, workers);
+    let band_len = sample_bands.first().map_or(0, |band| band.len());
+    if sample_bands.len() <= 1 || band_len == 0 {
+        for plane in &mut planes.planes {
+            f(plane);
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        let [chunks0, chunks1, chunks2] = planes.planes.each_mut().map(|p| p.chunks_mut(band_len));
+        debug_assert_eq!(
+            chunks0.len(),
+            sample_bands.len(),
+            "bands tile the planes exactly (see parallel::bands_match_chunks_mut)"
+        );
+        for ((band0, band1), band2) in chunks0.zip(chunks1).zip(chunks2) {
+            scope.spawn(move || {
+                f(band0);
+                f(band1);
+                f(band2);
+            });
+        }
+    });
+}
+
+/// Applies a 3x3 chromaticity conversion matrix to the three colour planes in
+/// place, banded across worker threads.
+pub(crate) fn apply_3x3_matrix_colour_planes(planes: &mut ColourPlanes, matrix: &[[f32; 3]; 3]) {
+    let workers = crate::parallel::worker_count(
+        planes.planes.iter().map(Vec::len).sum(),
+        crate::parallel::MIN_MAP_SAMPLES_PER_WORKER,
+    );
+    let first_len = planes.planes.first().map_or(0, Vec::len);
+    if !planes.planes.iter().all(|p| p.len() == first_len) {
+        let [r, g, b] = &mut planes.planes;
+        jpxl_core::color::apply_3x3_matrix_planes(matrix, r, g, b);
+        return;
+    }
+    let sample_bands = crate::parallel::bands(first_len, workers);
+    let band_len = sample_bands.first().map_or(0, |band| band.len());
+    if sample_bands.len() <= 1 || band_len == 0 {
+        let [r, g, b] = &mut planes.planes;
+        jpxl_core::color::apply_3x3_matrix_planes(matrix, r, g, b);
+        return;
+    }
+    std::thread::scope(|scope| {
+        let [chunks0, chunks1, chunks2] = planes.planes.each_mut().map(|p| p.chunks_mut(band_len));
+        debug_assert_eq!(
+            chunks0.len(),
+            sample_bands.len(),
+            "bands tile the planes exactly (see parallel::bands_match_chunks_mut)"
+        );
+        for ((band0, band1), band2) in chunks0.zip(chunks1).zip(chunks2) {
+            scope.spawn(move || {
+                jpxl_core::color::apply_3x3_matrix_planes(matrix, band0, band1, band2);
             });
         }
     });

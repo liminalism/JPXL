@@ -386,3 +386,118 @@ fn corrupting_the_output_errors_and_never_panics() {
         }
     }
 }
+
+/// Verifies bit-exact modular lossless roundtrip across Efforts 1, 2, 5, 7, 9
+/// on RGB8, RGB16, RGBA8, RGBA16, and Grey8/16 multi-group (>=256x256)
+/// fixtures, plus Contract A thread-determinism at Effort 1 and optional `djxl`
+/// interoperability.
+#[test]
+fn multi_group_efforts_1_2_5_7_9_roundtrip_rgb_rgba_grey_8_and_16_bit() {
+    use jpxl_encode::{Effort, EncodeResources};
+
+    // Non-multiple-of-256 multi-group geometry (>= 256x256) exercising edge
+    // clipping, multi-group TOC, shared global tables, and both fast (e1) and
+    // full (e2..=e9) LZ77 / MA-tree paths.
+    let (w, h) = (264u32, 260u32);
+    let mix_pattern = |x: u32, y: u32, c: usize, max: u32| -> u32 {
+        // Mix smooth gradient regions with periodic strips so LZ77 finds copies
+        // on some groups while plain ANS wins on others.
+        let v = if y < 130 {
+            x.wrapping_mul(3)
+                .wrapping_add(y.wrapping_mul(5))
+                .wrapping_add((c as u32).wrapping_mul(41))
+        } else {
+            let p = (x % 16)
+                .wrapping_mul(17)
+                .wrapping_add((y % 8).wrapping_mul(29))
+                .wrapping_add((c as u32).wrapping_mul(13));
+            p.wrapping_mul(if max > 255 { 257 } else { 1 })
+        };
+        v % (max + 1)
+    };
+
+    let fixtures = [
+        ("grey8", build(w, h, 1, 8, mix_pattern)),
+        ("grey16", build(w, h, 1, 16, mix_pattern)),
+        ("rgb8", build(w, h, 3, 8, mix_pattern)),
+        ("rgb16", build(w, h, 3, 16, mix_pattern)),
+        ("rgba8", build(w, h, 4, 8, mix_pattern)),
+        ("rgba16", build(w, h, 4, 16, mix_pattern)),
+    ];
+
+    let djxl = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/oracle-bin/djxl.exe");
+    let tmp_dir = std::env::temp_dir().join("jpxl_modular_effort_roundtrip");
+    if djxl.exists() {
+        let _ = std::fs::create_dir_all(&tmp_dir);
+    }
+
+    for (name, image) in &fixtures {
+        for level in [1u8, 2, 5, 7, 9] {
+            let effort = Effort::new(level).expect("valid effort");
+            let opts = EncodeOptions {
+                effort,
+                resources: EncodeResources::serial(),
+                ..EncodeOptions::default()
+            };
+            let bytes = encode(image, &opts)
+                .unwrap_or_else(|e| panic!("{name} e{level}: encode failed: {e}"));
+            let decoded = jpxl_decode::decode(&bytes, &Limits::default())
+                .unwrap_or_else(|e| panic!("{name} e{level}: decode failed: {e}"));
+            assert_eq!(
+                (decoded.width, decoded.height),
+                (w, h),
+                "{name} e{level}: dimensions"
+            );
+            assert_eq!(
+                decoded.planes.len(),
+                image.num_channels(),
+                "{name} e{level}: channel count"
+            );
+            for (ch, src) in image.planes().iter().enumerate() {
+                let got = &decoded.planes.get(ch).expect("decoded plane").samples;
+                assert_eq!(
+                    got.as_slice(),
+                    src.as_slice(),
+                    "{name} e{level} ch{ch}: exact sample mismatch"
+                );
+            }
+
+            if level == 1 {
+                let par_opts = EncodeOptions {
+                    effort,
+                    resources: EncodeResources::groups(4),
+                    ..EncodeOptions::default()
+                };
+                let par_bytes = encode(image, &par_opts)
+                    .unwrap_or_else(|e| panic!("{name} e1 parallel: encode failed: {e}"));
+                assert_eq!(
+                    bytes, par_bytes,
+                    "{name} e1: Contract A serial vs 4-thread must be byte-identical"
+                );
+            }
+
+            if djxl.exists()
+                && (level == 1 || level == 7)
+                && matches!(*name, "grey8" | "rgb8" | "rgba8")
+            {
+                let jxl_path = tmp_dir.join(format!("{name}_e{level}.jxl"));
+                let out_path = tmp_dir.join(format!("{name}_e{level}.png"));
+                std::fs::write(&jxl_path, &bytes).expect("write jxl");
+                let status = std::process::Command::new(&djxl)
+                    .arg(&jxl_path)
+                    .arg(&out_path)
+                    .status()
+                    .expect("spawn djxl");
+                assert!(
+                    status.success(),
+                    "{name} e{level}: djxl rejected our codestream"
+                );
+            }
+        }
+    }
+
+    if djxl.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

@@ -70,6 +70,12 @@ pub enum Segment {
     Sof(FrameHeader),
     /// `SOS` — a scan header and its entropy segment padding.
     Sos(ScanSegment),
+    /// Extra `0xFF` fill bytes preceding a marker (10918-1 B.1.1.2).
+    ///
+    /// Carries the count of extra `0xFF` bytes beyond the single mandatory
+    /// `0xFF` marker prefix, so `serialize(parse(x)) == x` and Part 2 `jbrd`
+    /// intermarker preservation stay byte-exact.
+    Fill(usize),
     /// Any other length-bearing marker segment, preserved verbatim.
     Other(OtherSegment),
 }

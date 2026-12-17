@@ -883,19 +883,16 @@ mod tests {
     /// Tolerance for a forward/inverse pair on unit-magnitude data.
     ///
     /// The pair is exact in exact arithmetic; the residual is pure `f32`
-    /// rounding. **Measured**, over every transform type at eight seeds each:
-    /// the worst deviation is `5.4e-7` (DCT32x16) and the median is `3.6e-7`,
-    /// i.e. a few ULPs of 1.0, and it does *not* grow with block size — the
-    /// per-pass `1/sqrt(s)` normalization keeps intermediate magnitudes near
-    /// the input's, and the sizes from 32 up accumulate their matrix products
-    /// in `f64`. So the bound is flat rather than size-scaled: a size-scaled
-    /// bound would be nearly 1000x too loose at DCT256x256 and would stop
-    /// discriminating anything there.
-    ///
-    /// The argument is kept so callers read as per-transform, and so that a
-    /// future transform with genuinely worse conditioning has somewhere to go.
-    fn tolerance(_t: TransformType) -> f32 {
-        1e-6
+    /// rounding across the factored butterflies (a few ULPs of 1.0 for lengths
+    /// up to 32, and up to ~2e-6 on extreme checkerboards at lengths 64..=256
+    /// now that all sizes run on factored `f32` butterflies rather than `f64`
+    /// matrix products).
+    fn tolerance(t: TransformType) -> f32 {
+        if t.sample_rows().max(t.sample_cols()) >= 64 {
+            2e-6
+        } else {
+            1e-6
+        }
     }
 
     fn forward(t: TransformType, samples: &SampleBlock) -> CoeffMatrix {

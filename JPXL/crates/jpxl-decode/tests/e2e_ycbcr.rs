@@ -168,3 +168,130 @@ fn corpus_cafe() {
 fn corpus_cafe_5() {
     corpus_rung("cafe_5", (1280, 1600));
 }
+
+/// 3-component Adobe RGB JPEG (`!xyb_encoded && !do_ycbcr` VarDCT, 18181-1 L.1):
+/// verifies pixel decode directly produces `[R, G, B]` matching `djxl` on a
+/// real `cjxl --lossless_jpeg=1` Adobe RGB JPEG container.
+#[test]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    reason = "test builds a tiny 8x8 Adobe RGB JPEG and checks its decoded pixels"
+)]
+fn adobe_rgb_vardct_pixel_decode_matches_djxl() {
+    use jpxl_conformance::{OracleKind, OutputFormat, oracle};
+
+    let Some(djxl) = oracle::find(OracleKind::Djxl) else {
+        eprintln!("skipping adobe_rgb_vardct_pixel_decode_matches_djxl: no djxl oracle");
+        return;
+    };
+    let cjxl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle-bin/cjxl.exe");
+    let cjxl_unix = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle-bin/cjxl");
+    let cjxl_bin = if cjxl.exists() {
+        cjxl
+    } else if cjxl_unix.exists() {
+        cjxl_unix
+    } else {
+        eprintln!("skipping adobe_rgb_vardct_pixel_decode_matches_djxl: no cjxl oracle");
+        return;
+    };
+
+    // Build a minimal 8x8 3-component Adobe RGB JPEG (APP14 transform = 0,
+    // component IDs 'R','G','B', Q = 8 everywhere, DC = [72, 0, -64] => RGB = [200, 128, 64]).
+    let mut jpg = Vec::new();
+    jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    jpg.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E]); // APP14 Adobe transform=0 (RGB)
+    jpg.extend_from_slice(b"Adobe");
+    jpg.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]); // DQT id=0, all 8
+    jpg.extend_from_slice(&[8u8; 64]);
+    jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03]); // SOF0 8x8
+    jpg.extend_from_slice(&[b'R', 0x11, 0, b'G', 0x11, 0, b'B', 0x11, 0]);
+    // DHT: DC0 (12 symbols of length 4 -> cats 0..11) + AC0 (1 symbol 0x00 of length 1 -> EOB)
+    let mut dht = Vec::new();
+    dht.push(0x00);
+    dht.extend_from_slice(&[0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    dht.extend(0u8..12);
+    dht.push(0x10);
+    dht.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    dht.push(0x00);
+    jpg.extend_from_slice(&[0xFF, 0xC4]);
+    jpg.extend_from_slice(&((dht.len() + 2) as u16).to_be_bytes());
+    jpg.extend_from_slice(&dht);
+    // SOS
+    jpg.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, b'R', 0, b'G', 0, b'B', 0, 0, 63, 0,
+    ]);
+    let mut bit_buf = 0u32;
+    let mut bit_cnt = 0u32;
+    let put_bits = |out: &mut Vec<u8>, buf: &mut u32, cnt: &mut u32, val: u32, nbits: u32| {
+        for i in (0..nbits).rev() {
+            *buf = (*buf << 1) | ((val >> i) & 1);
+            *cnt += 1;
+            if *cnt == 8 {
+                let b = *buf as u8;
+                out.push(b);
+                if b == 0xFF {
+                    out.push(0x00);
+                }
+                *buf = 0;
+                *cnt = 0;
+            }
+        }
+    };
+    for dc in [72i32, 0, -64] {
+        if dc == 0 {
+            put_bits(&mut jpg, &mut bit_buf, &mut bit_cnt, 0, 4);
+        } else {
+            let mag = dc.unsigned_abs();
+            let cat = 32 - mag.leading_zeros();
+            put_bits(&mut jpg, &mut bit_buf, &mut bit_cnt, cat, 4);
+            let bits = if dc > 0 {
+                dc as u32
+            } else {
+                ((1i32 << cat) - 1 + dc) as u32
+            };
+            put_bits(&mut jpg, &mut bit_buf, &mut bit_cnt, bits, cat);
+        }
+        put_bits(&mut jpg, &mut bit_buf, &mut bit_cnt, 0, 1); // EOB
+    }
+    if bit_cnt > 0 {
+        let rem = 8 - bit_cnt;
+        put_bits(&mut jpg, &mut bit_buf, &mut bit_cnt, (1u32 << rem) - 1, rem);
+    }
+    jpg.extend_from_slice(&[0xFF, 0xD9]);
+
+    let tmp = std::env::temp_dir().join("jpxl_e2e_adobe_rgb_vardct");
+    let _ = std::fs::create_dir_all(&tmp);
+    let jp = tmp.join("in.jpg");
+    let jxl = tmp.join("out.jxl");
+    let npy = tmp.join("out.npy");
+    std::fs::write(&jp, &jpg).expect("write jpg");
+
+    let status = std::process::Command::new(&cjxl_bin)
+        .arg("--lossless_jpeg=1")
+        .arg(&jp)
+        .arg(&jxl)
+        .status()
+        .expect("run cjxl");
+    assert!(status.success(), "cjxl --lossless_jpeg=1 failed");
+
+    let jxl_bytes = std::fs::read(&jxl).expect("read jxl");
+    let decoded = decode(&jxl_bytes, &Limits::default()).expect("decode Adobe RGB VarDCT");
+    assert_eq!(
+        (decoded.width, decoded.height, decoded.num_colour_channels),
+        (8, 8, 3)
+    );
+    assert_eq!(decoded.planes[0].get(0, 0), 200);
+    assert_eq!(decoded.planes[1].get(0, 0), 128);
+    assert_eq!(decoded.planes[2].get(0, 0), 64);
+
+    if djxl.supports(OutputFormat::Npy) {
+        djxl.decode(&jxl, &npy, OutputFormat::Npy)
+            .expect("djxl decode to npy");
+        let reference = read_npy(&npy);
+        let report = grade("adobe_rgb_vardct", &as_float_image(&decoded), &reference);
+        assert_conforms("adobe_rgb_vardct", &report, 1e-4, 1e-4);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
