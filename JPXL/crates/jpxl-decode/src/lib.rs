@@ -90,8 +90,12 @@ pub mod vardct;
 #[cfg(test)]
 mod testsupport;
 
-pub use decode::{DecodedImage, Plane, decode, decode_lf, lf_serves};
+pub use decode::{
+    DecodedFrame, DecodedImage, DecodedSequence, FrameDecoder, FrameDuration, Plane, decode,
+    decode_first_frame, decode_frames, decode_lf, decode_preview, lf_serves,
+};
 pub use error::{DecodeError, Result};
+pub use headers::animation::AnimationHeader;
 pub use headers::{ImageHeaders, ImageMetadata, Orientation, SizeHeader, decode_image_headers};
 pub use icc::{IccError, extract_icc_profile};
 pub use signature::{CODESTREAM_SIGNATURE, SIGNATURE_BYTES, starts_with_signature};

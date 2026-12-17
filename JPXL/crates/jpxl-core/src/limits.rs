@@ -20,12 +20,18 @@ use crate::error::{JpxlError, Result};
 /// Upper bounds a decode is allowed to consume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Maximum total pixels (width x height, summed over frames where relevant).
+    /// Maximum total pixels (width x height) for a single frame/image.
     pub max_pixels: u64,
-    /// Maximum number of frames in an image.
+    /// Maximum number of encoded frames in a codestream.
     pub max_frames: u32,
     /// Maximum cumulative bytes that may be charged to an [`AllocGuard`].
     pub max_alloc_bytes: u64,
+    /// Maximum number of presented frames in an animation or multi-page image.
+    pub max_presented_frames: u32,
+    /// Maximum total presented full-canvas pixels summed across presentations.
+    pub max_presented_pixels: u64,
+    /// Maximum cumulative bytes retained by collecting APIs (`decode_frames`).
+    pub max_collected_frame_bytes: u64,
 }
 
 impl Limits {
@@ -36,12 +42,18 @@ impl Limits {
     /// * `max_frames` = 65536: generous for animation, bounded for per-frame
     ///   bookkeeping.
     /// * `max_alloc_bytes` = 4 GiB.
+    /// * `max_presented_frames` = 4096.
+    /// * `max_presented_pixels` = 268,435,456 (256 Mi pixels).
+    /// * `max_collected_frame_bytes` = 1 GiB.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             max_pixels: 1 << 30,
             max_frames: 1 << 16,
             max_alloc_bytes: 4 << 30,
+            max_presented_frames: 4_096,
+            max_presented_pixels: 268_435_456,
+            max_collected_frame_bytes: 1 << 30,
         }
     }
 
@@ -54,7 +66,31 @@ impl Limits {
             max_pixels: u64::MAX,
             max_frames: u32::MAX,
             max_alloc_bytes: u64::MAX,
+            max_presented_frames: u32::MAX,
+            max_presented_pixels: u64::MAX,
+            max_collected_frame_bytes: u64::MAX,
         }
+    }
+
+    /// Override [`Self::max_presented_frames`].
+    #[must_use]
+    pub const fn with_max_presented_frames(mut self, max: u32) -> Self {
+        self.max_presented_frames = max;
+        self
+    }
+
+    /// Override [`Self::max_presented_pixels`].
+    #[must_use]
+    pub const fn with_max_presented_pixels(mut self, max: u64) -> Self {
+        self.max_presented_pixels = max;
+        self
+    }
+
+    /// Override [`Self::max_collected_frame_bytes`].
+    #[must_use]
+    pub const fn with_max_collected_frame_bytes(mut self, max: u64) -> Self {
+        self.max_collected_frame_bytes = max;
+        self
     }
 }
 

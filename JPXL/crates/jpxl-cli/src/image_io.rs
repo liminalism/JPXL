@@ -64,6 +64,23 @@ impl RasterFormat {
         Self::parse(extension)
     }
 
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::WebP => "webp",
+            Self::Tiff => "tiff",
+            Self::Bmp => "bmp",
+            Self::Gif => "gif",
+            Self::Ico => "ico",
+            Self::Tga => "tga",
+            Self::Qoi => "qoi",
+            Self::Pgm => "pgm",
+            Self::Ppm => "ppm",
+            Self::Pnm => "pnm",
+        }
+    }
+
     const fn image_format(self) -> ImageFormat {
         match self {
             Self::Png => ImageFormat::Png,

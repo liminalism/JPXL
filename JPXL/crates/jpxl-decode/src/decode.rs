@@ -387,17 +387,561 @@ impl NoiseFrameSeed {
     }
 }
 
-/// Decodes a JPEG XL file or naked codestream.
+/// Presentation duration of a decoded frame (18181-1 F.2, Table F.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDuration {
+    /// Duration in animation ticks (`0` for a non-animated still or a final
+    /// zero-duration frame).
+    Ticks(u32),
+    /// The `0xFFFF_FFFF` (`DURATION_NEXT_PAGE`) sentinel meaning "present until
+    /// the viewer advances to the next page".
+    NextPage,
+}
+
+impl FrameDuration {
+    /// Converts a raw F.2 `duration` field into a typed [`FrameDuration`].
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        if raw == crate::frame::header::DURATION_NEXT_PAGE {
+            Self::NextPage
+        } else {
+            Self::Ticks(raw)
+        }
+    }
+
+    /// Converts a tick duration into [`std::time::Duration`] against an
+    /// [`AnimationHeader`](crate::headers::animation::AnimationHeader) using
+    /// checked `u128` rational arithmetic (`ticks * tps_denominator / tps_numerator`).
+    ///
+    /// Returns `None` for [`Self::NextPage`] or if `tps_numerator == 0` or the
+    /// result overflows `u64` seconds.
+    #[must_use]
+    pub fn as_std_duration(
+        self,
+        animation: &crate::headers::animation::AnimationHeader,
+    ) -> Option<std::time::Duration> {
+        let Self::Ticks(ticks) = self else {
+            return None;
+        };
+        if animation.tps_numerator == 0 {
+            return None;
+        }
+        let num = u128::from(ticks).checked_mul(u128::from(animation.tps_denominator))?;
+        let den = u128::from(animation.tps_numerator);
+        let secs = u64::try_from(num / den).ok()?;
+        let rem = num % den;
+        let nanos_u128 = rem.checked_mul(1_000_000_000)? / den;
+        let nanos = u32::try_from(nanos_u128).ok()?;
+        Some(std::time::Duration::new(secs, nanos))
+    }
+}
+
+/// One presented frame yielded by [`FrameDecoder`] or [`decode_frames`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedFrame {
+    /// Fully composited, oriented image with ICC profile attached.
+    pub image: DecodedImage,
+    /// Presentation duration from the frame header.
+    pub duration: FrameDuration,
+    /// Packed SMPTE timecode when `animation.have_timecodes` is set.
+    pub timecode: Option<u32>,
+    /// Raw frame name bytes (UTF-8 per 18181-1 F.2).
+    pub name: Vec<u8>,
+}
+
+/// All presented frames of a codestream, returned by [`decode_frames`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedSequence {
+    /// Animation timing header, if `metadata.have_animation` was set.
+    pub animation: Option<crate::headers::animation::AnimationHeader>,
+    /// Presented frames in display order.
+    pub frames: Vec<DecodedFrame>,
+}
+
+/// Streaming decoder yielding presented frames one at a time without retaining
+/// earlier outputs.
+pub struct FrameDecoder<'a> {
+    codestream: std::borrow::Cow<'a, [u8]>,
+    headers: ImageHeaders,
+    icc_profile: Option<Vec<u8>>,
+    limits: Limits,
+    guard: AllocGuard,
+    cursor: usize,
+    done: bool,
+    total_frames: u32,
+    regular_frames: u32,
+    presented_frames: u32,
+    presented_pixels: u64,
+    vis_frame_idx: u64,
+    invis_frame_idx: u64,
+    canvas: Option<Canvas>,
+    references: ReferenceSlots,
+    canvases: CanvasSlots,
+    lf_frames: LfFrameSlots,
+}
+
+impl<'a> FrameDecoder<'a> {
+    /// Opens a naked codestream or Part 2 container for streaming frame decode.
+    ///
+    /// Parses image headers and ICC profile, and transparently skips any
+    /// embedded preview frame (validating its header, TOC, and bounds without
+    /// decoding preview pixels) so the main sequence starts with fresh state.
+    pub fn new(data: &'a [u8], limits: &Limits) -> Result<Self> {
+        let mut guard = AllocGuard::new(limits);
+        let codestream: std::borrow::Cow<'a, [u8]> = if container::is_container(data) {
+            std::borrow::Cow::Owned(container::extract_codestream(data, &mut guard)?)
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
+
+        let mut reader = BitReader::new(codestream.as_ref());
+        let headers = decode_image_headers_metered(&mut reader, limits, &mut guard)?;
+
+        let icc_profile = if headers.metadata.colour_encoding.want_icc {
+            Some(crate::icc::read_icc_profile(&mut reader, &mut guard)?)
+        } else {
+            None
+        };
+
+        reader.zero_pad_to_byte()?;
+        let mut cursor = usize::try_from(reader.total_bits_read() / 8).map_err(|_| {
+            unsupported("a codestream larger than the address space", "18181-1 A.1")
+        })?;
+
+        skip_preview_frame(
+            codestream.as_ref(),
+            &mut cursor,
+            &headers,
+            limits,
+            &mut guard,
+        )?;
+
+        Ok(Self {
+            codestream,
+            headers,
+            icc_profile,
+            limits: *limits,
+            guard,
+            cursor,
+            done: false,
+            total_frames: 0,
+            regular_frames: 0,
+            presented_frames: 0,
+            presented_pixels: 0,
+            vis_frame_idx: 0,
+            invis_frame_idx: 0,
+            canvas: None,
+            references: [None, None, None, None],
+            canvases: [None, None, None, None],
+            lf_frames: [None, None, None, None],
+        })
+    }
+
+    /// Animation metadata, if the codestream carries an `AnimationHeader`.
+    #[must_use]
+    pub const fn animation(&self) -> Option<&crate::headers::animation::AnimationHeader> {
+        self.headers.metadata.animation.as_ref()
+    }
+
+    /// Parsed image headers.
+    #[must_use]
+    pub const fn headers(&self) -> &ImageHeaders {
+        &self.headers
+    }
+
+    /// Whether the final frame (`is_last == true`) has been consumed.
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.done
+    }
+
+    /// Decodes and returns the next presented frame, or `Ok(None)` once the
+    /// codestream has ended.
+    ///
+    /// Invisible frames (`kLFFrame`, `kReferenceOnly`, and zero-duration
+    /// non-final normal compositing layers) are processed internally without
+    /// being yielded.
+    pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>> {
+        if self.done {
+            return Ok(None);
+        }
+        let codestream = self.codestream.as_ref();
+        let limits = &self.limits;
+        loop {
+            self.total_frames = self.total_frames.saturating_add(1);
+            if u64::from(self.total_frames) > u64::from(limits.max_frames) {
+                return Err(DecodeError::Core(jpxl_core::JpxlError::LimitExceeded(
+                    format!("codestream has more than {} frames", limits.max_frames),
+                )));
+            }
+            let rest = codestream
+                .get(self.cursor..)
+                .ok_or_else(|| unsupported("a truncated frame", "18181-1 F.1"))?;
+            let mut frame_reader = BitReader::new(rest);
+
+            let header = read_frame_header(
+                &mut frame_reader,
+                &self.headers.metadata,
+                self.headers.width(),
+                self.headers.height(),
+                limits,
+                &mut self.guard,
+            )?;
+            let geometry = FrameGeometry::from_header(
+                &header,
+                self.headers.width(),
+                self.headers.height(),
+                limits,
+                &mut self.guard,
+            )?;
+            let toc = read_toc(
+                &mut frame_reader,
+                geometry.num_sections(),
+                limits,
+                &mut self.guard,
+            )?;
+            let section_base = self
+                .cursor
+                .checked_add(
+                    usize::try_from(frame_reader.total_bits_read() / 8)
+                        .map_err(|_| unsupported("an oversized TOC", "18181-1 F.3.3"))?,
+                )
+                .ok_or_else(|| unsupported("an oversized TOC", "18181-1 F.3.3"))?;
+            let total = usize::try_from(toc.total_size())
+                .map_err(|_| unsupported("an oversized frame", "18181-1 F.3.3"))?;
+            let next_cursor = section_base
+                .checked_add(total)
+                .filter(|&end| end <= codestream.len())
+                .ok_or_else(|| {
+                    unsupported("a frame that overruns the codestream", "18181-1 F.3.3")
+                })?;
+
+            let frame_is_visible = header.is_visible();
+            if frame_is_visible {
+                self.vis_frame_idx += 1;
+                self.invis_frame_idx = 0;
+            } else {
+                self.invis_frame_idx += 1;
+            }
+            let frame_seed = NoiseFrameSeed {
+                vis_frame_idx: self.vis_frame_idx,
+                invis_frame_idx: self.invis_frame_idx,
+            };
+
+            if frame_is_visible {
+                let next_presented = self.presented_frames.saturating_add(1);
+                if next_presented > limits.max_presented_frames {
+                    return Err(DecodeError::Core(jpxl_core::JpxlError::LimitExceeded(
+                        format!(
+                            "codestream exceeds max_presented_frames ({})",
+                            limits.max_presented_frames
+                        ),
+                    )));
+                }
+                let canvas_pixels = u64::from(self.headers.width())
+                    .saturating_mul(u64::from(self.headers.height()));
+                let next_pixels = self.presented_pixels.saturating_add(canvas_pixels);
+                if next_pixels > limits.max_presented_pixels {
+                    return Err(DecodeError::Core(jpxl_core::JpxlError::LimitExceeded(
+                        format!(
+                            "codestream exceeds max_presented_pixels ({})",
+                            limits.max_presented_pixels
+                        ),
+                    )));
+                }
+                self.presented_frames = next_presented;
+                self.presented_pixels = next_pixels;
+            }
+
+            let mut yielded_image: Option<DecodedImage> = None;
+
+            if header.is_normal_frame() {
+                let capture_pre_ct = header.can_reference() && header.save_before_ct;
+                let (image, pre_ct_ref) = decode_frame_with_ref(
+                    codestream,
+                    section_base,
+                    &toc,
+                    &geometry,
+                    &header,
+                    &self.headers,
+                    &self.references,
+                    &self.lf_frames,
+                    frame_seed,
+                    capture_pre_ct,
+                    limits,
+                    &mut self.guard,
+                )?;
+                self.regular_frames = self.regular_frames.saturating_add(1);
+
+                let trivial =
+                    self.regular_frames == 1 && is_identity_blend(&header, &self.headers.metadata);
+                if trivial {
+                    let keep_canvas =
+                        (header.can_reference() && !header.save_before_ct) || !header.is_last;
+                    if keep_canvas {
+                        self.canvas = Some(canvas_from_image(&image, &self.headers.metadata));
+                    } else {
+                        self.canvas = None;
+                    }
+                    if frame_is_visible {
+                        yielded_image = Some(image);
+                    }
+                } else {
+                    let frame_canvas = canvas_from_image(&image, &self.headers.metadata);
+                    drop(image);
+                    let composed = composite_frame(
+                        &frame_canvas,
+                        &header,
+                        &self.headers.metadata,
+                        &self.canvases,
+                        self.canvas.as_ref(),
+                        self.headers.width(),
+                        self.headers.height(),
+                        &mut self.guard,
+                    )?;
+                    self.canvas = Some(composed);
+                }
+
+                if header.can_reference() {
+                    let slot = usize::try_from(header.save_as_reference).unwrap_or(usize::MAX);
+                    if header.save_before_ct {
+                        *self.references.get_mut(slot).ok_or_else(|| {
+                            unsupported("a reference slot past three", "18181-1 F.2")
+                        })? = pre_ct_ref;
+                    } else {
+                        *self.canvases.get_mut(slot).ok_or_else(|| {
+                            unsupported("a reference slot past three", "18181-1 F.2")
+                        })? = self.canvas.clone();
+                    }
+                }
+
+                if frame_is_visible && yielded_image.is_none() {
+                    let img = if header.is_last {
+                        let canvas = self.canvas.take().ok_or_else(|| {
+                            unsupported("a codestream with no regular frame", "18181-1 A.1")
+                        })?;
+                        image_from_canvas(canvas, &self.headers.metadata)
+                    } else {
+                        let canvas = self.canvas.as_ref().ok_or_else(|| {
+                            unsupported("a codestream with no regular frame", "18181-1 A.1")
+                        })?;
+                        image_from_canvas_ref(canvas, &self.headers.metadata, &mut self.guard)?
+                    };
+                    yielded_image = Some(img);
+                }
+            } else if header.frame_type == FrameType::LfFrame {
+                let frame = decode_lf_frame(
+                    codestream,
+                    section_base,
+                    &toc,
+                    &geometry,
+                    &header,
+                    &self.headers,
+                    limits,
+                    &mut self.guard,
+                )?;
+                let slot = usize::try_from(header.lf_level)
+                    .ok()
+                    .and_then(|level| level.checked_sub(1))
+                    .unwrap_or(usize::MAX);
+                *self
+                    .lf_frames
+                    .get_mut(slot)
+                    .ok_or_else(|| unsupported("an LF frame level past four", "18181-1 F.2"))? =
+                    Some(frame);
+            } else if header.frame_type == FrameType::ReferenceOnly {
+                let frame = decode_reference_frame(
+                    codestream,
+                    section_base,
+                    &toc,
+                    &geometry,
+                    &header,
+                    &self.headers,
+                    limits,
+                    &mut self.guard,
+                )?;
+                let slot = usize::try_from(header.save_as_reference).unwrap_or(usize::MAX);
+                *self
+                    .references
+                    .get_mut(slot)
+                    .ok_or_else(|| unsupported("a reference slot past three", "18181-1 F.2"))? =
+                    Some(frame);
+            }
+
+            self.cursor = next_cursor;
+            if header.is_last {
+                self.done = true;
+            }
+
+            if let Some(mut image) = yielded_image {
+                image =
+                    apply_orientation(image, self.headers.metadata.orientation, &mut self.guard)?;
+                image.icc_profile = self.icc_profile.clone();
+                let timecode = self
+                    .headers
+                    .metadata
+                    .animation
+                    .is_some_and(|a| a.have_timecodes)
+                    .then_some(header.timecode);
+                return Ok(Some(DecodedFrame {
+                    image,
+                    duration: FrameDuration::from_raw(header.duration),
+                    timecode,
+                    name: header.name,
+                }));
+            }
+
+            if self.done {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Validates and skips an embedded preview frame (18181-1 A.1) without
+/// decoding its pixels.
+fn skip_preview_frame(
+    codestream: &[u8],
+    cursor: &mut usize,
+    headers: &ImageHeaders,
+    limits: &Limits,
+    guard: &mut AllocGuard,
+) -> Result<()> {
+    let Some(preview) = headers.metadata.preview else {
+        return Ok(());
+    };
+    let rest = codestream
+        .get(*cursor..)
+        .ok_or_else(|| unsupported("a truncated preview frame", "18181-1 A.1"))?;
+    let mut frame_reader = BitReader::new(rest);
+    let header = read_frame_header(
+        &mut frame_reader,
+        &headers.metadata,
+        preview.width(),
+        preview.height(),
+        limits,
+        guard,
+    )?;
+    validate_preview_frame_header(&header)?;
+    let geometry =
+        FrameGeometry::from_header(&header, preview.width(), preview.height(), limits, guard)?;
+    let toc = read_toc(&mut frame_reader, geometry.num_sections(), limits, guard)?;
+    let section_base = cursor
+        .checked_add(
+            usize::try_from(frame_reader.total_bits_read() / 8)
+                .map_err(|_| unsupported("an oversized preview TOC", "18181-1 A.1"))?,
+        )
+        .ok_or_else(|| unsupported("an oversized preview TOC", "18181-1 A.1"))?;
+    let total = usize::try_from(toc.total_size())
+        .map_err(|_| unsupported("an oversized preview frame", "18181-1 A.1"))?;
+    let next_cursor = section_base
+        .checked_add(total)
+        .filter(|&end| end <= codestream.len())
+        .ok_or_else(|| {
+            unsupported(
+                "a preview frame that overruns the codestream",
+                "18181-1 A.1",
+            )
+        })?;
+    *cursor = next_cursor;
+    Ok(())
+}
+
+/// Validates 18181-1 A.1's preview-frame restrictions: self-contained
+/// `kRegularFrame` with `lf_level == 0` and `save_as_reference == 0`.
+fn validate_preview_frame_header(header: &FrameHeader) -> Result<()> {
+    if header.frame_type != FrameType::RegularFrame {
+        return Err(DecodeError::out_of_range(
+            "preview frame_type",
+            "A.1",
+            u64::from(header.frame_type.value()),
+        ));
+    }
+    if header.lf_level != 0 {
+        return Err(DecodeError::out_of_range(
+            "preview lf_level",
+            "A.1",
+            u64::from(header.lf_level),
+        ));
+    }
+    if header.save_as_reference != 0 {
+        return Err(DecodeError::out_of_range(
+            "preview save_as_reference",
+            "A.1",
+            u64::from(header.save_as_reference),
+        ));
+    }
+    Ok(())
+}
+
+/// Estimates retained memory footprint of one collected [`DecodedFrame`].
+fn frame_retained_bytes(frame: &DecodedFrame) -> u64 {
+    let int_bytes: u64 = frame
+        .image
+        .planes
+        .iter()
+        .map(|p| (p.samples.len() as u64).saturating_mul(4))
+        .fold(0u64, u64::saturating_add);
+    let float_bytes: u64 = frame.image.float_planes.as_ref().map_or(0, |planes| {
+        planes
+            .iter()
+            .map(|p| (p.samples.len() as u64).saturating_mul(4))
+            .fold(0u64, u64::saturating_add)
+    });
+    let icc_bytes = frame
+        .image
+        .icc_profile
+        .as_ref()
+        .map_or(0, |b| b.len() as u64);
+    int_bytes
+        .saturating_add(float_bytes)
+        .saturating_add(icc_bytes)
+        .saturating_add(frame.name.len() as u64)
+}
+
+/// Decodes a single still JPEG XL image (strict: rejects animations or
+/// multi-page codestreams with [`DecodeError::MultipleFrames`]).
 ///
 /// Accepts either a naked codestream (starting `FF 0A`) or a Part 2 container,
-/// from which the `jxlc`/`jxlp` codestream is extracted first.
+/// transparently skips any embedded preview frame, and composites all
+/// zero-duration still layers into the final image.
 ///
 /// # Errors
 ///
-/// [`DecodeError::InvalidSignature`] if the bytes are not JPEG XL,
-/// [`DecodeError::Unsupported`] for a construct outside modular mode, and any
+/// [`DecodeError::MultipleFrames`] if the codestream contains more than one
+/// presented frame (use [`decode_frames`] or [`decode_first_frame`] instead),
+/// [`DecodeError::InvalidSignature`] if the bytes are not JPEG XL, and any
 /// header, frame, modular or entropy error otherwise.
 pub fn decode(data: &[u8], limits: &Limits) -> Result<DecodedImage> {
+    let mut decoder = FrameDecoder::new(data, limits)?;
+    let Some(first) = decoder.next_frame()? else {
+        return Err(unsupported(
+            "a codestream with no regular frame",
+            "18181-1 A.1",
+        ));
+    };
+    if !decoder.is_finished() {
+        return Err(DecodeError::MultipleFrames);
+    }
+    Ok(first.image)
+}
+
+/// Decodes only the first presented frame of a still image, animation, or
+/// multi-page JPEG XL codestream.
+pub fn decode_first_frame(data: &[u8], limits: &Limits) -> Result<DecodedImage> {
+    let mut decoder = FrameDecoder::new(data, limits)?;
+    let Some(first) = decoder.next_frame()? else {
+        return Err(unsupported(
+            "a codestream with no regular frame",
+            "18181-1 A.1",
+        ));
+    };
+    Ok(first.image)
+}
+
+/// Decodes the embedded preview frame (18181-1 A.1), if the codestream carries
+/// one (`metadata.have_preview`), returning `Ok(None)` otherwise.
+pub fn decode_preview(data: &[u8], limits: &Limits) -> Result<Option<DecodedImage>> {
     let mut guard = AllocGuard::new(limits);
     let extracted;
     let codestream = if container::is_container(data) {
@@ -409,259 +953,116 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<DecodedImage> {
 
     let mut reader = BitReader::new(codestream);
     let headers = decode_image_headers_metered(&mut reader, limits, &mut guard)?;
-
-    // A.1: the ICC profile sits between the headers and the first frame, in the
-    // same bit stream and with no alignment in between. It must be consumed
-    // even by a decoder that ignores colour management, or every frame offset
-    // after it is wrong.
     let icc_profile = if headers.metadata.colour_encoding.want_icc {
         Some(crate::icc::read_icc_profile(&mut reader, &mut guard)?)
     } else {
         None
     };
 
-    if headers.metadata.preview.is_some() {
-        return Err(unsupported("preview frames", "18181-1 A.1"));
-    }
+    let Some(preview) = headers.metadata.preview else {
+        return Ok(None);
+    };
 
-    // F.1: each frame is byte-aligned by ZeroPadToByte() before it is read.
     reader.zero_pad_to_byte()?;
-    let mut cursor = usize::try_from(reader.total_bits_read() / 8)
+    let cursor = usize::try_from(reader.total_bits_read() / 8)
         .map_err(|_| unsupported("a codestream larger than the address space", "18181-1 A.1"))?;
+    let rest = codestream
+        .get(cursor..)
+        .ok_or_else(|| unsupported("a truncated preview frame", "18181-1 A.1"))?;
+    let mut frame_reader = BitReader::new(rest);
+    let header = read_frame_header(
+        &mut frame_reader,
+        &headers.metadata,
+        preview.width(),
+        preview.height(),
+        limits,
+        &mut guard,
+    )?;
+    validate_preview_frame_header(&header)?;
+    let geometry = FrameGeometry::from_header(
+        &header,
+        preview.width(),
+        preview.height(),
+        limits,
+        &mut guard,
+    )?;
+    let toc = read_toc(
+        &mut frame_reader,
+        geometry.num_sections(),
+        limits,
+        &mut guard,
+    )?;
+    let section_base = cursor
+        .checked_add(
+            usize::try_from(frame_reader.total_bits_read() / 8)
+                .map_err(|_| unsupported("an oversized preview TOC", "18181-1 A.1"))?,
+        )
+        .ok_or_else(|| unsupported("an oversized preview TOC", "18181-1 A.1"))?;
+    let total = usize::try_from(toc.total_size())
+        .map_err(|_| unsupported("an oversized preview frame", "18181-1 A.1"))?;
+    let _end = section_base
+        .checked_add(total)
+        .filter(|&e| e <= codestream.len())
+        .ok_or_else(|| {
+            unsupported(
+                "a preview frame that overruns the codestream",
+                "18181-1 A.1",
+            )
+        })?;
 
-    // A codestream with one regular frame returns that frame's own planes,
-    // integers included and bit-exact for a lossless modular decode. As soon
-    // as a second regular frame appears, F.2's compositing takes over and the
-    // result is the canvas — floats, because `kBlend` divides.
-    let mut decoded: Option<DecodedImage> = None;
-    let mut canvas: Option<Canvas> = None;
-    let mut regular_frames = 0u32;
-    let mut references: ReferenceSlots = [None, None, None, None];
-    let mut canvases: CanvasSlots = [None, None, None, None];
-    let mut lf_frames: LfFrameSlots = [None, None, None, None];
-    let mut frames = 0u32;
-    // K.5.2's `vis_frame_idx`/`invis_frame_idx` noise seed: a "visible" frame
-    // is a normal frame (kRegularFrame/kSkipProgressive) with duration > 0 or
-    // is_last; an "invisible" one is everything else (kLFFrame,
-    // kReferenceOnly, or a zero-duration non-final normal frame).
-    // `vis_frame_idx` counts visible frames decoded so far, `invis_frame_idx`
-    // counts invisible ones since the last visible frame — both *including*
-    // the current frame if it matches that arm.
-    let mut vis_frame_idx: u64 = 0;
-    let mut invis_frame_idx: u64 = 0;
-    loop {
-        frames += 1;
-        if u64::from(frames) > u64::from(limits.max_frames) {
+    let references: ReferenceSlots = [None, None, None, None];
+    let lf_frames: LfFrameSlots = [None, None, None, None];
+    let (mut image, _) = decode_frame_with_ref(
+        codestream,
+        section_base,
+        &toc,
+        &geometry,
+        &header,
+        &headers,
+        &references,
+        &lf_frames,
+        NoiseFrameSeed {
+            vis_frame_idx: 1,
+            invis_frame_idx: 0,
+        },
+        false,
+        limits,
+        &mut guard,
+    )?;
+    image = apply_orientation(image, headers.metadata.orientation, &mut guard)?;
+    image.icc_profile = icc_profile;
+    Ok(Some(image))
+}
+
+/// Decodes all presented frames of a still image, animation, or multi-page
+/// codestream into a [`DecodedSequence`], bounded by
+/// [`Limits::max_collected_frame_bytes`].
+pub fn decode_frames(data: &[u8], limits: &Limits) -> Result<DecodedSequence> {
+    let mut decoder = FrameDecoder::new(data, limits)?;
+    let animation = decoder.animation().copied();
+    let mut frames = Vec::new();
+    let mut collected_bytes = 0u64;
+    while let Some(frame) = decoder.next_frame()? {
+        let bytes = frame_retained_bytes(&frame);
+        let next_total = collected_bytes.saturating_add(bytes);
+        if next_total > limits.max_collected_frame_bytes {
             return Err(DecodeError::Core(jpxl_core::JpxlError::LimitExceeded(
-                format!("codestream has more than {} frames", limits.max_frames),
+                format!(
+                    "collected frames would require {next_total} bytes, exceeding max_collected_frame_bytes ({})",
+                    limits.max_collected_frame_bytes
+                ),
             )));
         }
-        let rest = codestream
-            .get(cursor..)
-            .ok_or_else(|| unsupported("a truncated frame", "18181-1 F.1"))?;
-        let mut frame_reader = BitReader::new(rest);
-
-        let header = read_frame_header(
-            &mut frame_reader,
-            &headers.metadata,
-            headers.width(),
-            headers.height(),
-            limits,
-            &mut guard,
-        )?;
-        let geometry = FrameGeometry::from_header(
-            &header,
-            headers.width(),
-            headers.height(),
-            limits,
-            &mut guard,
-        )?;
-        let toc = read_toc(
-            &mut frame_reader,
-            geometry.num_sections(),
-            limits,
-            &mut guard,
-        )?;
-        let section_base = cursor
-            + usize::try_from(frame_reader.total_bits_read() / 8)
-                .map_err(|_| unsupported("an oversized TOC", "18181-1 F.3.3"))?;
-
-        let frame_is_visible =
-            header.frame_type.is_normal_frame() && (header.duration != 0 || header.is_last);
-        if frame_is_visible {
-            vis_frame_idx += 1;
-            invis_frame_idx = 0;
-        } else {
-            invis_frame_idx += 1;
-        }
-        let frame_seed = NoiseFrameSeed {
-            vis_frame_idx,
-            invis_frame_idx,
-        };
-
-        if header.frame_type == FrameType::RegularFrame {
-            // F.2 makes the composition of several regular frames into one
-            // image conditional: "if duration is zero and !is_last, the
-            // decoder does not present the current frame, but the frame may be
-            // composed together with the next frames ... in particular, in the
-            // case that metadata.have_animation is false, the decoder returns
-            // a single image consisting of the composition of all the
-            // zero-duration frames." A presented frame — an animation, or any
-            // non-final frame with a duration — is a separate output image,
-            // and this decoder returns exactly one. Compositing them anyway
-            // would silently return an image the standard does not describe.
-            if regular_frames > 0 && headers.metadata.animation.is_some() {
-                return Err(unsupported("animation frames", "18181-1 F.2"));
-            }
-            if header.duration != 0 && !header.is_last {
-                return Err(unsupported(
-                    "a presented regular frame with a duration",
-                    "18181-1 F.2",
-                ));
-            }
-            let image = decode_frame(
-                codestream,
-                section_base,
-                &toc,
-                &geometry,
-                &header,
-                &headers,
-                &references,
-                &lf_frames,
-                frame_seed,
-                limits,
-                &mut guard,
-            )?;
-            regular_frames += 1;
-
-            // F.2: the frame is composited onto `Reference[source]` with its
-            // own blending modes. The first frame of a still image is almost
-            // always a full-frame kReplace against an empty canvas, which is
-            // the identity — recognising that is what keeps a one-frame
-            // lossless decode exactly integral.
-            let trivial = regular_frames == 1 && is_identity_blend(&header, &headers.metadata);
-            if trivial {
-                // The canvas copy is only needed if a later frame reads this
-                // one back — either through its own `source`, or as the
-                // running image a cropped frame leaves showing outside its
-                // rectangle (see `CROP_LEAVES_RUNNING_IMAGE_OUTSIDE`).
-                canvas = if header.can_reference() || !header.is_last {
-                    Some(canvas_from_image(&image, &headers.metadata))
-                } else {
-                    None
-                };
-                decoded = Some(image);
-            } else {
-                let frame_canvas = canvas_from_image(&image, &headers.metadata);
-                drop(image);
-                let composed = composite_frame(
-                    &frame_canvas,
-                    &header,
-                    &headers.metadata,
-                    &canvases,
-                    canvas.as_ref(),
-                    headers.width(),
-                    headers.height(),
-                    &mut guard,
-                )?;
-                decoded = None;
-                canvas = Some(composed);
-            }
-
-            // "If can_reference, then the samples of the decoded frame are
-            // recorded as Reference[save_as_reference] ... Blending is
-            // performed before recording the reference frame."
-            if header.can_reference() {
-                if header.save_before_ct {
-                    // The slot would then hold pre-colour-transform samples,
-                    // which is the space K.3 patches read and not the space
-                    // F.2 blends in. Nothing available emits a regular frame
-                    // that way.
-                    return Err(unsupported(
-                        "a regular frame saved before the colour transform",
-                        "18181-1 F.2",
-                    ));
-                }
-                let slot = usize::try_from(header.save_as_reference).unwrap_or(usize::MAX);
-                *canvases
-                    .get_mut(slot)
-                    .ok_or_else(|| unsupported("a reference slot past three", "18181-1 F.2"))? =
-                    canvas.clone();
-            }
-        } else if header.frame_type == FrameType::LfFrame {
-            // F.2: "if lf_level != 0, the samples of the frame (before any
-            // colour transform is applied) are recorded as
-            // LFFrame[lf_level - 1]". The frame itself is never displayed.
-            let frame = decode_lf_frame(
-                codestream,
-                section_base,
-                &toc,
-                &geometry,
-                &header,
-                &headers,
-                limits,
-                &mut guard,
-            )?;
-            let slot = usize::try_from(header.lf_level)
-                .ok()
-                .and_then(|level| level.checked_sub(1))
-                .unwrap_or(usize::MAX);
-            *lf_frames
-                .get_mut(slot)
-                .ok_or_else(|| unsupported("an LF frame level past four", "18181-1 F.2"))? =
-                Some(frame);
-        } else if header.frame_type == FrameType::ReferenceOnly {
-            // F.2: a kReferenceOnly frame is not part of the displayed
-            // sequence; it exists to be read back by K.3 patches or by a later
-            // frame's blending. Decode it and park it in its slot.
-            let frame = decode_reference_frame(
-                codestream,
-                section_base,
-                &toc,
-                &geometry,
-                &header,
-                &headers,
-                limits,
-                &mut guard,
-            )?;
-            let slot = usize::try_from(header.save_as_reference).unwrap_or(usize::MAX);
-            *references
-                .get_mut(slot)
-                .ok_or_else(|| unsupported("a reference slot past three", "18181-1 F.2"))? =
-                Some(frame);
-        } else {
-            return Err(unsupported("kSkipProgressive frames", "18181-1 F.2"));
-        }
-
-        let total = usize::try_from(toc.total_size())
-            .map_err(|_| unsupported("an oversized frame", "18181-1 F.3.3"))?;
-        cursor = section_base
-            .checked_add(total)
-            .ok_or_else(|| unsupported("a frame that overruns the codestream", "18181-1 F.3.3"))?;
-        if header.is_last {
-            break;
-        }
+        collected_bytes = next_total;
+        frames.push(frame);
     }
-
-    if regular_frames == 0 {
+    if frames.is_empty() {
         return Err(unsupported(
             "a codestream with no regular frame",
             "18181-1 A.1",
         ));
     }
-    let mut image = match decoded {
-        Some(image) => image,
-        None => {
-            let canvas = canvas
-                .ok_or_else(|| unsupported("a codestream with no regular frame", "18181-1 A.1"))?;
-            image_from_canvas(canvas, &headers.metadata)
-        }
-    };
-    // D.3.2: the orientation transform is applied after decoding, to the
-    // whole image — colour and extra channels alike.
-    image = apply_orientation(image, headers.metadata.orientation, &mut guard)?;
-    image.icc_profile = icc_profile;
-    Ok(image)
+    Ok(DecodedSequence { animation, frames })
 }
 
 /// Applies Table D.4's orientation transform to a decoded image.
@@ -777,14 +1178,12 @@ pub fn decode_lf(data: &[u8], limits: &Limits) -> Result<DecodedImage> {
         None
     };
 
-    if headers.metadata.preview.is_some() {
-        return Err(unsupported("preview frames", "18181-1 A.1"));
-    }
-
     // F.1: each frame is byte-aligned by ZeroPadToByte() before it is read.
     reader.zero_pad_to_byte()?;
     let mut cursor = usize::try_from(reader.total_bits_read() / 8)
         .map_err(|_| unsupported("a codestream larger than the address space", "18181-1 A.1"))?;
+
+    skip_preview_frame(codestream, &mut cursor, &headers, limits, &mut guard)?;
 
     let mut lf_frames: LfFrameSlots = [None, None, None, None];
     let mut frames = 0u32;
@@ -1126,31 +1525,43 @@ fn image_from_canvas(canvas: Canvas, metadata: &ImageMetadata) -> DecodedImage {
     }
 }
 
-/// **Flip point — what a cropped frame leaves outside its rectangle (F.2).**
+/// Builds a [`DecodedImage`] from a borrowed [`Canvas`] without consuming it,
+/// metering the copy through `guard`.
+fn image_from_canvas_ref(
+    canvas: &Canvas,
+    metadata: &ImageMetadata,
+    guard: &mut AllocGuard,
+) -> Result<DecodedImage> {
+    let (width, height) = (canvas.width, canvas.height);
+    let num_colour = canvas.colour.len();
+    let total_planes = num_colour + canvas.extra.len();
+    let cells = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| DecodeError::out_of_range("canvas area", "F.2", u64::from(width)))?;
+    guard.charge(cells.saturating_mul(8).saturating_mul(total_planes as u64))?;
+    Ok(image_from_canvas(canvas.clone(), metadata))
+}
+
+/// **Decided by conformance (`animation_icos4d`, `animation_icos4d_5`) — what a
+/// cropped frame leaves outside its rectangle (F.2).**
 ///
 /// F.2 says a cropped frame "updates the rectangle of the image" bounded by
 /// `(x0, y0)` and `width x height`, and that a blend's "previous sample" is
 /// the sample "in the source frame, which is the frame that was previously
-/// stored in `Reference[source]`". Those are two different buffers, and the
-/// clause never says what the *image* holds outside the updated rectangle.
+/// stored in `Reference[source]`".
 ///
-/// * `true` (shipped): the running composite — the image so far — is left
-///   untouched outside the rectangle. This is the reading that makes "updates
-///   the rectangle of the image" mean what it says: a crop is a partial
-///   update, not a full-canvas operation whose source happens to be a
-///   reference slot.
-/// * `false`: `Reference[source]` shows through outside the rectangle, i.e.
-///   the frame is composited over the whole canvas with the crop only masking
-///   which samples the *new* frame contributes.
-///
-/// **Unexercised by the corpus.** The two readings coincide whenever the
-/// running composite equals `Reference[source]`, and every cropped case
-/// available arranges exactly that: `spot`, `cmyk_layers` and `sunset_logo`
-/// each store every frame's blended result into slot 1 and give the next
-/// frame `source == 1`. Discriminating would need a stream whose cropped
-/// frame blends against a slot other than the one holding the running image,
-/// which `cjxl` does not emit.
-pub const CROP_LEAVES_RUNNING_IMAGE_OUTSIDE: bool = true;
+/// * `false` (shipped, proved by `animation_icos4d` and `animation_icos4d_5`):
+///   `Reference[source]` shows through outside the rectangle, per channel
+///   group — the frame is composited over the whole canvas from
+///   `Reference[source]` with the crop masking which samples the new frame
+///   contributes. In `animation_icos4d`, frame 0 is not saved to any reference
+///   slot (`can_reference == false`) and frames 1..47 are cropped frames with
+///   `source == 1` (an empty zeroed slot); the conformance reference requires
+///   all samples outside the crop rectangle to come from `Reference[1]`
+///   (zeroes), not from frame 0's running composite.
+/// * `true`: the running composite is left untouched outside the rectangle,
+///   which disagrees with `animation_icos4d` frame 1 by peak 0.979.
+pub const CROP_LEAVES_RUNNING_IMAGE_OUTSIDE: bool = false;
 
 /// F.2's compositing of one frame onto the canvas (Tables F.7 and F.8).
 ///
@@ -1778,13 +2189,15 @@ fn check_supported_extra_channels(header: &FrameHeader, metadata: &ImageMetadata
     Ok(())
 }
 
-/// Decodes one frame's sections into planes, dispatching on its encoding.
+/// Decodes one normal frame's sections into planes, dispatching on its
+/// encoding, and optionally captures its pre-colour-transform
+/// [`ReferenceFrame`] when `capture_pre_ct` (`can_reference && save_before_ct`)
+/// is set.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the frame layer genuinely needs all of this; a bundle struct \
-              would only move the argument list somewhere less visible"
+    reason = "frame-layer inputs for both encodings plus optional pre-CT capture"
 )]
-fn decode_frame(
+fn decode_frame_with_ref(
     codestream: &[u8],
     base: usize,
     toc: &Toc,
@@ -1794,12 +2207,22 @@ fn decode_frame(
     references: &ReferenceSlots,
     lf_frames: &LfFrameSlots,
     frame_seed: NoiseFrameSeed,
+    capture_pre_ct: bool,
     limits: &Limits,
     guard: &mut AllocGuard,
-) -> Result<DecodedImage> {
+) -> Result<(DecodedImage, Option<ReferenceFrame>)> {
     if header.encoding == Encoding::VarDct {
         return decode_vardct_frame(
-            codestream, base, toc, geometry, header, headers, references, lf_frames, frame_seed,
+            codestream,
+            base,
+            toc,
+            geometry,
+            header,
+            headers,
+            references,
+            lf_frames,
+            frame_seed,
+            capture_pre_ct,
             guard,
         );
     }
@@ -1835,6 +2258,16 @@ fn decode_frame(
         && !needs_ec_upsample
         && !has_restoration
     {
+        let pre_ct = if capture_pre_ct {
+            Some(reference_from_modular(
+                &image,
+                &lf_dequant,
+                &headers.metadata,
+                header,
+            )?)
+        } else {
+            None
+        };
         if has_float {
             let mut image = image;
             let num_colour = image.num_colour_channels;
@@ -1864,11 +2297,11 @@ fn decode_frame(
                 })
                 .collect();
             image.float_planes = Some(float_planes);
-            return Ok(image);
+            return Ok((image, pre_ct));
         }
         // The ordinary lossless-modular path: no float stage needed, no
         // rounding introduced. Unchanged from before this wave.
-        return Ok(image);
+        return Ok((image, pre_ct));
     }
     modular_displayed_pipeline(
         image,
@@ -1879,6 +2312,7 @@ fn decode_frame(
         &headers.metadata,
         references,
         geometry,
+        capture_pre_ct,
         guard,
     )
 }
@@ -1915,8 +2349,9 @@ fn modular_displayed_pipeline(
     metadata: &ImageMetadata,
     references: &ReferenceSlots,
     geometry: &FrameGeometry,
+    capture_pre_ct: bool,
     guard: &mut AllocGuard,
-) -> Result<DecodedImage> {
+) -> Result<(DecodedImage, Option<ReferenceFrame>)> {
     use crate::vardct::render;
 
     if image.num_colour_channels != 3
@@ -2022,6 +2457,19 @@ fn modular_displayed_pipeline(
         )?;
     }
 
+    let pre_ct = if capture_pre_ct {
+        Some(ReferenceFrame {
+            origin_x: if header.have_crop { header.x0 } else { 0 },
+            origin_y: if header.have_crop { header.y0 } else { 0 },
+            width: planes.width,
+            height: planes.height,
+            planes: planes.planes.clone(),
+            extra: extra.planes.clone(),
+        })
+    } else {
+        None
+    };
+
     if header.do_ycbcr {
         render::ycbcr_to_rgb(&mut planes);
     } else if metadata.xyb_encoded {
@@ -2029,7 +2477,7 @@ fn modular_displayed_pipeline(
         apply_transfer_function(&mut planes, metadata)?;
     }
 
-    assemble_float(planes, extra, metadata, geometry)
+    Ok((assemble_float(planes, extra, metadata, geometry)?, pre_ct))
 }
 
 /// Why a frame is being decoded, which is what decides how strict the
@@ -3519,8 +3967,9 @@ fn decode_vardct_frame(
     references: &ReferenceSlots,
     lf_frames: &LfFrameSlots,
     frame_seed: NoiseFrameSeed,
+    capture_pre_ct: bool,
     guard: &mut AllocGuard,
-) -> Result<DecodedImage> {
+) -> Result<(DecodedImage, Option<ReferenceFrame>)> {
     use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
     use crate::vardct::hf_coeff::{
         HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group_subsampled, read_hf_passes,
@@ -3997,6 +4446,19 @@ fn decode_vardct_frame(
             guard,
         )?;
     }
+    let pre_ct = if capture_pre_ct {
+        Some(ReferenceFrame {
+            origin_x: if header.have_crop { header.x0 } else { 0 },
+            origin_y: if header.have_crop { header.y0 } else { 0 },
+            width: planes.width,
+            height: planes.height,
+            planes: planes.planes.clone(),
+            extra: extra.planes.clone(),
+        })
+    } else {
+        None
+    };
+
     // L.1: xyb_encoded and do_YCbCr are mutually exclusive (the frame header
     // only reads do_YCbCr when !xyb_encoded), and `check_supported_vardct`
     // requires one of the two. Y'CbCr -> R'G'B' is already the final,
@@ -4008,7 +4470,7 @@ fn decode_vardct_frame(
         apply_transfer_function(&mut planes, metadata)?;
     }
 
-    assemble_float(planes, extra, metadata, geometry)
+    Ok((assemble_float(planes, extra, metadata, geometry)?, pre_ct))
 }
 
 /// H.6 plus G.4.2's last paragraph, over a frame's extra channels.

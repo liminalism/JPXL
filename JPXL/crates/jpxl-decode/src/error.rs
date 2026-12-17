@@ -69,6 +69,15 @@ pub enum DecodeError {
         /// including the part number, since container boxes live in Part 2.
         clause: &'static str,
     },
+    /// Strict single-image [`decode`](crate::decode) encountered an animation
+    /// or multi-page codestream with more than one presented frame.
+    MultipleFrames,
+    /// A requested zero-based presented frame index does not exist in the
+    /// codestream.
+    FrameIndexOutOfRange {
+        /// The requested zero-based presented frame index.
+        requested: u32,
+    },
 }
 
 impl DecodeError {
@@ -118,6 +127,13 @@ impl fmt::Display for DecodeError {
                 // Part 1.
                 write!(f, "{clause}: {feature} is not implemented")
             }
+            Self::MultipleFrames => write!(
+                f,
+                "image contains multiple displayed frames; use decode_frames() or decode_first_frame()"
+            ),
+            Self::FrameIndexOutOfRange { requested } => {
+                write!(f, "requested frame index {requested} is out of range")
+            }
         }
     }
 }
@@ -134,7 +150,9 @@ impl std::error::Error for DecodeError {
             Self::InvalidSignature { .. }
             | Self::FieldOutOfRange { .. }
             | Self::UnknownEnumValue { .. }
-            | Self::Unsupported { .. } => None,
+            | Self::Unsupported { .. }
+            | Self::MultipleFrames
+            | Self::FrameIndexOutOfRange { .. } => None,
         }
     }
 }

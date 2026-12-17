@@ -91,6 +91,12 @@ Decode options:
     -f, --format <name>           Output format; required for stdout (`-`),
                                   otherwise inferred from the output extension
     --background <#RRGGBB>        Flatten alpha when writing JPEG or PNM
+    --frame <N>                   Decode zero-based presented frame N of an
+                                  animation or multi-page file
+    --preview                     Decode the embedded preview frame (fails if
+                                  absent)
+    --all-frames                  Stream all presented frames into an output
+                                  directory as frame-000000.png + animation.json
 
     --quality is a minimum SSIMULACRA2 score (0..100, 100 = lossless), not a
     distance: cjxl's -d targets butteraugli, a different (and inverted) scale.
@@ -359,6 +365,9 @@ fn cmd_info(args: &[String]) -> u8 {
 fn cmd_decode(args: &[String]) -> u8 {
     let mut format = None;
     let mut background = None;
+    let mut frame_index: Option<u32> = None;
+    let mut want_preview = false;
+    let mut all_frames = false;
     let mut positional = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -389,6 +398,15 @@ fn cmd_decode(args: &[String]) -> u8 {
                     }
                 }
             }
+            "--frame" => {
+                let Some(value) = rest.next().and_then(|v| v.parse::<u32>().ok()) else {
+                    fail("`--frame` needs a non-negative integer frame index");
+                    return EXIT_ERROR;
+                };
+                frame_index = Some(value);
+            }
+            "--preview" => want_preview = true,
+            "--all-frames" => all_frames = true,
             other if other.starts_with('-') && other != "-" => {
                 fail(&format!("unknown `decode` option `{other}`"));
                 return EXIT_ERROR;
@@ -396,6 +414,27 @@ fn cmd_decode(args: &[String]) -> u8 {
             _ => positional.push(arg),
         }
     }
+
+    let mode_count =
+        u8::from(frame_index.is_some()) + u8::from(want_preview) + u8::from(all_frames);
+    if mode_count > 1 {
+        fail("`--frame`, `--preview`, and `--all-frames` are mutually exclusive");
+        return EXIT_ERROR;
+    }
+
+    if all_frames {
+        let [input, output_dir] = positional.as_slice() else {
+            fail("`decode --all-frames` takes `<in.jxl> <output_dir>`");
+            return EXIT_ERROR;
+        };
+        return cmd_decode_all_frames(
+            input.as_str(),
+            output_dir.as_str(),
+            format.unwrap_or(image_io::RasterFormat::Png),
+            background,
+        );
+    }
+
     let (input, output) = match positional.as_slice() {
         [input, output] => ((*input).clone(), (*output).clone()),
         [input] => match default_output(input, "png") {
@@ -420,11 +459,67 @@ fn cmd_decode(args: &[String]) -> u8 {
         }
     };
 
-    let image = match jpxl::decode(&bytes) {
-        Ok(image) => image,
-        Err(err) => {
-            fail(&format!("{input}: {err}"));
-            return EXIT_ERROR;
+    let image = if want_preview {
+        match jpxl::decode_preview(&bytes) {
+            Ok(Some(image)) => image,
+            Ok(None) => {
+                fail(&format!("{input}: image has no embedded preview frame"));
+                return EXIT_ERROR;
+            }
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        }
+    } else if let Some(requested) = frame_index {
+        let mut decoder = match jpxl::frames(&bytes) {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        };
+        let mut current = 0u32;
+        let mut found = None;
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(frame)) => {
+                    if current == requested {
+                        found = Some(frame.image);
+                        break;
+                    }
+                    current = current.saturating_add(1);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    fail(&format!("{input}: {err}"));
+                    return EXIT_ERROR;
+                }
+            }
+        }
+        match found {
+            Some(image) => image,
+            None => {
+                fail(&format!(
+                    "{input}: {}",
+                    jpxl::DecodeError::FrameIndexOutOfRange { requested }
+                ));
+                return EXIT_ERROR;
+            }
+        }
+    } else {
+        match jpxl::decode(&bytes) {
+            Ok(image) => image,
+            Err(jpxl::Error::Decode(jpxl::DecodeError::MultipleFrames)) => {
+                fail(&format!(
+                    "{input}: image contains multiple displayed frames; pass `--frame <N>` or `--all-frames <dir>`"
+                ));
+                return EXIT_ERROR;
+            }
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
         }
     };
 
@@ -462,6 +557,132 @@ fn cmd_decode(args: &[String]) -> u8 {
             EXIT_ERROR
         }
     }
+}
+
+fn json_escape_bytes(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cmd_decode_all_frames(
+    input: &str,
+    output_dir: &str,
+    format: image_io::RasterFormat,
+    background: Option<image_io::Background>,
+) -> u8 {
+    let bytes = match read_path(input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            fail(&format!("{input}: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+    let dir = Path::new(output_dir);
+    if dir.exists() {
+        if !dir.is_dir() {
+            fail(&format!(
+                "{output_dir}: output path exists and is not a directory"
+            ));
+            return EXIT_ERROR;
+        }
+        let manifest_path = dir.join("animation.json");
+        let first_frame_path = dir.join(format!("frame-000000.{}", format.extension()));
+        if manifest_path.exists() || first_frame_path.exists() {
+            fail(&format!(
+                "{output_dir}: refusing to overwrite existing frame set; choose an empty directory"
+            ));
+            return EXIT_ERROR;
+        }
+    } else if let Err(err) = std::fs::create_dir_all(dir) {
+        fail(&format!("{output_dir}: {err}"));
+        return EXIT_ERROR;
+    }
+
+    let mut decoder = match jpxl::frames(&bytes) {
+        Ok(decoder) => decoder,
+        Err(err) => {
+            fail(&format!("{input}: {err}"));
+            return EXIT_ERROR;
+        }
+    };
+    let animation = decoder.animation().copied();
+    let ext = format.extension();
+    let mut frame_entries = Vec::new();
+    let mut index = 0u32;
+    while let Some(frame) = match decoder.next_frame() {
+        Ok(frame) => frame,
+        Err(err) => {
+            fail(&format!("{input}: {err}"));
+            return EXIT_ERROR;
+        }
+    } {
+        let filename = format!("frame-{index:06}.{ext}");
+        let out_path = dir.join(&filename);
+        let raster = match image_io::encode_output(&bytes, &frame.image, format, background) {
+            Ok(raster) => raster,
+            Err(error) => {
+                fail(&error);
+                return EXIT_ERROR;
+            }
+        };
+        if let Err(err) = std::fs::write(&out_path, &raster) {
+            fail(&format!("{}: {err}", out_path.display()));
+            return EXIT_ERROR;
+        }
+        let (duration_ticks, is_next_page) = match frame.duration {
+            jpxl::FrameDuration::Ticks(t) => (t.to_string(), false),
+            jpxl::FrameDuration::NextPage => ("null".to_owned(), true),
+        };
+        let timecode = frame
+            .timecode
+            .map_or_else(|| "null".to_owned(), |tc| tc.to_string());
+        frame_entries.push(format!(
+            "    {{\"index\": {index}, \"file\": {}, \"width\": {}, \"height\": {}, \
+             \"duration_ticks\": {duration_ticks}, \"next_page\": {is_next_page}, \
+             \"timecode\": {timecode}, \"name\": {}}}",
+            json_escape_bytes(filename.as_bytes()),
+            frame.image.width,
+            frame.image.height,
+            json_escape_bytes(&frame.name),
+        ));
+        index = index.saturating_add(1);
+    }
+
+    let anim_json = match animation {
+        Some(a) => format!(
+            "{{\"tps_numerator\": {}, \"tps_denominator\": {}, \"num_loops\": {}, \"have_timecodes\": {}}}",
+            a.tps_numerator, a.tps_denominator, a.num_loops, a.have_timecodes
+        ),
+        None => "null".to_owned(),
+    };
+    let manifest = format!(
+        "{{\n  \"animation\": {anim_json},\n  \"frames\": [\n{}\n  ]\n}}\n",
+        frame_entries.join(",\n")
+    );
+    let manifest_path = dir.join("animation.json");
+    if let Err(err) = std::fs::write(&manifest_path, manifest) {
+        fail(&format!("{}: {err}", manifest_path.display()));
+        return EXIT_ERROR;
+    }
+    println!("{output_dir}: wrote {index} frame(s) and animation.json");
+    EXIT_OK
 }
 
 /// `jpxl boxes <file.jxl>`: list the Part 2 box structure.

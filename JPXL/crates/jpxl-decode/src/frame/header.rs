@@ -343,6 +343,14 @@ impl FrameHeader {
         self.frame_type.is_normal_frame()
     }
 
+    /// Whether this frame produces a presented output image (18181-1 F.2, K.5.2):
+    /// a normal frame (`kRegularFrame` or `kSkipProgressive`) with nonzero
+    /// duration or `is_last == true`.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.frame_type.is_normal_frame() && (self.duration != 0 || self.is_last)
+    }
+
     /// F.2's `full_frame`, evaluated against the given image dimensions.
     #[must_use]
     pub fn is_full_frame(&self, image_width: u32, image_height: u32) -> bool {

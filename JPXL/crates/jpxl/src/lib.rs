@@ -44,7 +44,10 @@ use std::fmt;
 
 pub use jpxl_core::limits::Limits;
 pub use jpxl_decode::decode::FloatPlane;
-pub use jpxl_decode::{DecodedImage, Plane};
+pub use jpxl_decode::{
+    AnimationHeader, DecodeError, DecodedFrame, DecodedImage, DecodedSequence, FrameDecoder,
+    FrameDuration, Plane,
+};
 pub use jpxl_encode::ColourSpace;
 pub use jpxl_encode_policy::RateStatus;
 pub use jpxl_encode_policy::request::MetricVersion;
@@ -137,12 +140,37 @@ impl From<jpxl_encode_policy::PolicyError> for Error {
     }
 }
 
-/// Decode a JPEG XL codestream or container with conservative default limits.
+/// Decode a single still JPEG XL codestream or container with conservative
+/// default limits (rejects multi-frame animations with
+/// [`DecodeError::MultipleFrames`]).
 ///
 /// Use [`Decoder`] when an application needs a custom allocation or dimension
 /// budget for untrusted inputs.
 pub fn decode(data: &[u8]) -> Result<DecodedImage> {
     Decoder::new().decode(data)
+}
+
+/// Decode only the first presented frame of a still image, animation, or
+/// multi-page JPEG XL codestream with default limits.
+pub fn decode_first_frame(data: &[u8]) -> Result<DecodedImage> {
+    Decoder::new().decode_first_frame(data)
+}
+
+/// Decode the embedded preview frame (18181-1 A.1), if present, with default
+/// limits.
+pub fn decode_preview(data: &[u8]) -> Result<Option<DecodedImage>> {
+    Decoder::new().decode_preview(data)
+}
+
+/// Decode all presented frames of a still image, animation, or multi-page
+/// codestream with default limits.
+pub fn decode_frames(data: &[u8]) -> Result<DecodedSequence> {
+    Decoder::new().decode_frames(data)
+}
+
+/// Open a streaming [`FrameDecoder`] over `data` with default limits.
+pub fn frames(data: &[u8]) -> Result<FrameDecoder<'_>> {
+    Decoder::new().frames(data)
 }
 
 /// A decoder configured with explicit resource limits.
@@ -165,9 +193,31 @@ impl Decoder {
         self
     }
 
-    /// Decode one still image from a naked codestream or Part 2 container.
+    /// Decode one still image from a naked codestream or Part 2 container
+    /// (rejects multi-frame animations with [`DecodeError::MultipleFrames`]).
     pub fn decode(&self, data: &[u8]) -> Result<DecodedImage> {
         Ok(jpxl_decode::decode(data, &self.limits)?)
+    }
+
+    /// Decode only the first presented frame of a still image, animation, or
+    /// multi-page codestream.
+    pub fn decode_first_frame(&self, data: &[u8]) -> Result<DecodedImage> {
+        Ok(jpxl_decode::decode_first_frame(data, &self.limits)?)
+    }
+
+    /// Decode the embedded preview frame (18181-1 A.1), if present.
+    pub fn decode_preview(&self, data: &[u8]) -> Result<Option<DecodedImage>> {
+        Ok(jpxl_decode::decode_preview(data, &self.limits)?)
+    }
+
+    /// Decode all presented frames into a bounded [`DecodedSequence`].
+    pub fn decode_frames(&self, data: &[u8]) -> Result<DecodedSequence> {
+        Ok(jpxl_decode::decode_frames(data, &self.limits)?)
+    }
+
+    /// Open a streaming [`FrameDecoder`] over `data`.
+    pub fn frames<'a>(&self, data: &'a [u8]) -> Result<FrameDecoder<'a>> {
+        Ok(FrameDecoder::new(data, &self.limits)?)
     }
 }
 
@@ -2322,5 +2372,337 @@ mod tests {
             ),
             (w, h, 1, 16)
         );
+    }
+
+    /// Extracts the raw frame bytes (`FrameHeader` + `TOC` + sections) from a
+    /// single-frame codestream encoded by [`Encoder`].
+    fn split_codestream_frame(cs: &[u8]) -> &[u8] {
+        let mut r = jpxl_bitstream::BitReader::new(cs);
+        let _ = jpxl_decode::decode_image_headers(&mut r, &Limits::default()).expect("headers");
+        r.zero_pad_to_byte().expect("pad");
+        let off = usize::try_from(r.total_bits_read() / 8).expect("offset");
+        cs.get(off..).expect("frame slice")
+    }
+
+    /// Extracts the single-section payload bytes from a small lossless Modular
+    /// codestream encoded by [`Encoder`], so a test can wrap it with a custom
+    /// animation `FrameHeader` and fresh single-entry `TOC`.
+    fn split_codestream_single_section(cs: &[u8]) -> &[u8] {
+        let mut r = jpxl_bitstream::BitReader::new(cs);
+        let headers =
+            jpxl_decode::decode_image_headers(&mut r, &Limits::default()).expect("headers");
+        r.zero_pad_to_byte().expect("pad");
+        let frame_start = usize::try_from(r.total_bits_read() / 8).expect("frame start");
+        let mut fr = jpxl_bitstream::BitReader::new(cs.get(frame_start..).expect("frame"));
+        let mut guard = jpxl_core::limits::AllocGuard::new(&Limits::default());
+        let fh = jpxl_decode::frame::read_frame_header(
+            &mut fr,
+            &headers.metadata,
+            headers.width(),
+            headers.height(),
+            &Limits::default(),
+            &mut guard,
+        )
+        .expect("fh");
+        let geom = jpxl_decode::frame::FrameGeometry::from_header(
+            &fh,
+            headers.width(),
+            headers.height(),
+            &Limits::default(),
+            &mut guard,
+        )
+        .expect("geom");
+        let toc = jpxl_decode::frame::read_toc(
+            &mut fr,
+            geom.num_sections(),
+            &Limits::default(),
+            &mut guard,
+        )
+        .expect("toc");
+        assert_eq!(geom.num_sections(), 1, "expected single-section frame");
+        let sec_start = frame_start + usize::try_from(fr.total_bits_read() / 8).expect("sec start");
+        let sec_len = usize::try_from(toc.total_size()).expect("sec len");
+        cs.get(sec_start..sec_start + sec_len).expect("sec slice")
+    }
+
+    #[test]
+    fn embedded_preview_decodes_and_is_skipped_by_decode_and_decode_lf() {
+        use jpxl_bitstream::BitWriter;
+
+        // Encode an 8x8 preview and a 32x32 main image, both lossy VarDCT
+        // (same ImageMetadata: 8-bit sRGB XYB) so we can splice them behind a
+        // header that enables `have_preview = true`.
+        let prev_rgb = gradient_rgb8(8, 8);
+        let main_rgb = gradient_rgb8(32, 32);
+        let enc = Encoder::new()
+            .with_effort(Effort::Fast)
+            .with_quality(85.0)
+            .expect("quality")
+            .with_threads(1)
+            .expect("threads");
+        let prev_cs = enc.encode_rgb8(8, 8, &prev_rgb).expect("encode preview");
+        let main_cs = enc.encode_rgb8(32, 32, &main_rgb).expect("encode main");
+
+        let expected_prev = decode(&prev_cs).expect("decode preview solo");
+        let expected_main = decode(&main_cs).expect("decode main solo");
+        let expected_lf =
+            jpxl_decode::decode_lf(&main_cs, &Limits::default()).expect("decode lf solo");
+
+        // Build ImageHeaders: 32x32, have_preview=true (8x8), 8-bit sRGB XYB.
+        let mut w = BitWriter::new();
+        w.write_bits(16, 0x0AFF).expect("sig");
+        w.write_bool(true); // div8
+        w.write_bits(5, 3).expect("h_div8=4 -> 32px");
+        w.write_bits(3, 1).expect("ratio 1:1 -> 32x32");
+        w.write_bool(false); // ImageMetadata all_default=false
+        w.write_bool(true); // extra_fields=true
+        w.write_bits(3, 0).expect("orientation=Identity");
+        w.write_bool(false); // have_intrinsic_size
+        w.write_bool(true); // have_preview=true
+        w.write_bool(true); // preview div8=true
+        w.write_bits(2, 2)
+            .expect("preview h_div8 selector 2 (1+u(5))");
+        w.write_bits(5, 0).expect("preview h_div8=1 -> 8px");
+        w.write_bits(3, 1).expect("preview ratio 1:1 -> 8x8");
+        w.write_bool(false); // have_animation=false
+        w.write_bool(false); // float_sample=false
+        w.write_bits(2, 0).expect("bps=8");
+        w.write_bool(true); // modular_16bit_buffers
+        w.write_bits(2, 0).expect("num_extra=0");
+        w.write_bool(true); // xyb_encoded=true
+        w.write_bool(true); // ColourEncoding all_default (sRGB)
+        w.write_bool(true); // tone_mapping all_default
+        w.write_u64(0).expect("extensions=0");
+        w.write_bool(true); // default_m
+        w.zero_pad_to_byte();
+        let mut combined = w.into_bytes();
+        combined.extend_from_slice(split_codestream_frame(&prev_cs));
+        combined.extend_from_slice(split_codestream_frame(&main_cs));
+
+        assert_eq!(
+            decode(&combined).expect("decode skips preview"),
+            expected_main
+        );
+        assert_eq!(
+            decode_preview(&combined).expect("decode_preview"),
+            Some(expected_prev)
+        );
+        assert_eq!(
+            jpxl_decode::decode_lf(&combined, &Limits::default()).expect("decode_lf skips preview"),
+            expected_lf
+        );
+    }
+
+    #[test]
+    fn animation_next_page_timecodes_orientation_final_zero_duration_and_preview() {
+        use jpxl_bitstream::BitWriter;
+
+        // Build three distinct lossless Modular 16x8 frames and an 8x8 preview.
+        let make_solid = |w: u32, h: u32, r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut out = Vec::with_capacity((w * h * 3) as usize);
+            for _ in 0..(w * h) {
+                out.extend_from_slice(&[r, g, b]);
+            }
+            out
+        };
+        let enc = Encoder::new().lossless().with_threads(1).expect("threads");
+        let prev_cs = enc
+            .encode_rgb8(8, 8, &make_solid(8, 8, 10, 20, 30))
+            .expect("preview");
+        let f0_cs = enc
+            .encode_rgb8(16, 8, &make_solid(16, 8, 200, 10, 10))
+            .expect("f0");
+        let f1_cs = enc
+            .encode_rgb8(16, 8, &make_solid(16, 8, 10, 200, 10))
+            .expect("f1");
+        let f2_cs = enc
+            .encode_rgb8(16, 8, &make_solid(16, 8, 10, 10, 200))
+            .expect("f2");
+
+        // Helper writing a Modular non-cropped kReplace FrameHeader with custom
+        // duration, timecode, and is_last, followed by a 1-entry TOC + section.
+        fn write_anim_modular_frame(
+            out: &mut Vec<u8>,
+            duration: u32,
+            timecode: u32,
+            is_last: bool,
+            section: &[u8],
+        ) {
+            let mut w = BitWriter::new();
+            w.write_bool(false); // all_default = false
+            w.write_bits(2, 0).expect("RegularFrame");
+            w.write_bits(1, 1).expect("Modular");
+            w.write_u64(0).expect("flags = 0");
+            w.write_bool(false); // do_YCbCr = false (xyb_encoded = false)
+            w.write_bits(2, 0).expect("upsampling = 1");
+            w.write_bits(2, 1).expect("group_size_shift = 1 (256)");
+            // Passes: num_passes = 1 (selector 0); num_ds is absent when num_passes == 1.
+            w.write_bits(2, 0).expect("num_passes = 1");
+            w.write_bool(false); // have_crop = false
+            // BlendingInfo: mode = kReplace (selector 0), resets_canvas = true -> no source
+            w.write_bits(2, 0).expect("mode = Replace");
+            // duration: U32(0, 1, u(8), u(32))
+            if duration == 0 {
+                w.write_bits(2, 0).expect("dur 0");
+            } else if duration == 1 {
+                w.write_bits(2, 1).expect("dur 1");
+            } else if duration < 256 {
+                w.write_bits(2, 2).expect("dur u8");
+                w.write_bits(8, duration).expect("dur val");
+            } else {
+                w.write_bits(2, 3).expect("dur u32");
+                w.write_bits(32, duration).expect("dur val");
+            }
+            w.write_bits(32, timecode).expect("timecode");
+            w.write_bool(is_last);
+            if !is_last {
+                w.write_bits(2, 0).expect("save_as_reference = 0");
+                if duration == 0 {
+                    // can_reference is true when !is_last && duration == 0; resets_canvas is true
+                    w.write_bool(false); // save_before_ct = false
+                }
+            }
+            w.write_bits(2, 0).expect("name_len = 0");
+            w.write_bool(false); // RestorationFilter: all_default=false
+            w.write_bool(false); // gab = false
+            w.write_bits(2, 0).expect("epf_iters = 0");
+            w.write_u64(0).expect("restoration extensions = 0");
+            w.write_u64(0).expect("frame extensions = 0");
+            // TOC: permuted = false, ZeroPadToByte, single entry, ZeroPadToByte
+            w.write_bool(false);
+            w.zero_pad_to_byte();
+            let len = u32::try_from(section.len()).expect("small section");
+            assert!(len < 1024, "test section expected < 1024 bytes");
+            w.write_bits(2, 0).expect("toc u(10)");
+            w.write_bits(10, len).expect("toc len");
+            w.zero_pad_to_byte();
+            out.extend_from_slice(&w.into_bytes());
+            out.extend_from_slice(section);
+        }
+
+        // ImageHeaders: 16x8, orientation = Rotate90Cw (5 -> 1-based 6, stored as 5),
+        // have_preview = true (8x8), have_animation = true (tps = 100/1, num_loops = 2,
+        // have_timecodes = true), 8-bit sRGB Modular (xyb_encoded = false).
+        let mut w = BitWriter::new();
+        w.write_bits(16, 0x0AFF).expect("sig");
+        w.write_bool(true); // div8
+        w.write_bits(5, 0).expect("h_div8 = 1 -> 8px");
+        w.write_bits(3, 0).expect("ratio = 0 (explicit width)");
+        w.write_bits(5, 1).expect("w_div8 = 2 -> 16px");
+        w.write_bool(false); // ImageMetadata all_default = false
+        w.write_bool(true); // extra_fields = true
+        w.write_bits(3, 5)
+            .expect("orientation = 6 (Rotate90Cw -> stored 5)");
+        w.write_bool(false); // have_intrinsic_size
+        w.write_bool(true); // have_preview = true
+        w.write_bool(true); // preview div8
+        w.write_bits(2, 2).expect("preview h selector 2");
+        w.write_bits(5, 0).expect("preview h = 8");
+        w.write_bits(3, 1).expect("preview ratio 1:1 -> 8x8");
+        w.write_bool(true); // have_animation = true
+        // AnimationHeader: tps_num = 100 (selector 0), tps_den = 1 (selector 0),
+        // num_loops = 2 (selector 1 -> u(3)), have_timecodes = true
+        w.write_bits(2, 0).expect("tps_num = 100");
+        w.write_bits(2, 0).expect("tps_den = 1");
+        w.write_bits(2, 1).expect("num_loops selector u(3)");
+        w.write_bits(3, 2).expect("num_loops = 2");
+        w.write_bool(true); // have_timecodes = true
+        w.write_bool(false); // float_sample = false
+        w.write_bits(2, 0).expect("bps = 8");
+        w.write_bool(true); // modular_16bit_buffers
+        w.write_bits(2, 0).expect("num_extra = 0");
+        w.write_bool(false); // xyb_encoded = false
+        w.write_bool(true); // ColourEncoding all_default
+        w.write_bool(true); // tone_mapping all_default
+        w.write_u64(0).expect("extensions = 0");
+        w.write_bool(true); // default_m = true (always present)
+        w.zero_pad_to_byte();
+        let mut anim = w.into_bytes();
+        // Preview frame (uses its own 8x8 FrameHeader, duration=0, is_last=true)
+        write_anim_modular_frame(
+            &mut anim,
+            0,
+            0,
+            true,
+            split_codestream_single_section(&prev_cs),
+        );
+        // Frame 0: invisible zero-duration layer (duration=0, is_last=false)
+        write_anim_modular_frame(
+            &mut anim,
+            0,
+            0x0000_0001,
+            false,
+            split_codestream_single_section(&f0_cs),
+        );
+        // Frame 1: presented for 50 ticks
+        write_anim_modular_frame(
+            &mut anim,
+            50,
+            0x0102_0304,
+            false,
+            split_codestream_single_section(&f0_cs),
+        );
+        // Frame 2: multi-page sentinel (DURATION_NEXT_PAGE = u32::MAX)
+        write_anim_modular_frame(
+            &mut anim,
+            u32::MAX,
+            0x0506_0708,
+            false,
+            split_codestream_single_section(&f1_cs),
+        );
+        // Frame 3: final zero-duration presentation (duration=0, is_last=true)
+        write_anim_modular_frame(
+            &mut anim,
+            0,
+            0x090A_0B0C,
+            true,
+            split_codestream_single_section(&f2_cs),
+        );
+
+        // Strict decode rejects multi-presentation animation.
+        match decode(&anim) {
+            Err(Error::Decode(DecodeError::MultipleFrames)) => {}
+            other => panic!("expected MultipleFrames, got {other:?}"),
+        }
+
+        // Preview decodes independently and honors orientation.
+        let prev = decode_preview(&anim)
+            .expect("decode_preview")
+            .expect("has preview");
+        assert_eq!((prev.width, prev.height), (8, 8));
+
+        // Collected decode_frames skips the invisible frame 0 and yields 3
+        // presented frames, each rotated 90 degrees (16x8 -> 8x16).
+        let seq = decode_frames(&anim).expect("decode_frames");
+        let ah = seq.animation.expect("animation header");
+        assert_eq!(
+            (ah.tps_numerator, ah.tps_denominator, ah.num_loops),
+            (100, 1, 2)
+        );
+        assert!(ah.have_timecodes);
+        let [f0, f1, f2] = seq.frames.as_slice() else {
+            panic!("expected 3 presented frames, got {}", seq.frames.len());
+        };
+        assert_eq!(f0.duration, FrameDuration::Ticks(50));
+        assert_eq!(f0.timecode, Some(0x0102_0304));
+        assert_eq!(f1.duration, FrameDuration::NextPage);
+        assert_eq!(f1.timecode, Some(0x0506_0708));
+        assert_eq!(f2.duration, FrameDuration::Ticks(0));
+        assert_eq!(f2.timecode, Some(0x090A_0B0C));
+        for frame in &seq.frames {
+            assert_eq!((frame.image.width, frame.image.height), (8, 16));
+        }
+
+        // Streaming FrameDecoder yields byte-identical frames to decode_frames.
+        let mut decoder = frames(&anim).expect("frames");
+        let mut streamed = Vec::new();
+        while let Some(f) = decoder.next_frame().expect("next_frame") {
+            streamed.push(f);
+        }
+        assert!(decoder.is_finished());
+        assert_eq!(streamed, seq.frames);
+
+        // decode_first_frame equals frame 0.
+        assert_eq!(decode_first_frame(&anim).expect("first frame"), f0.image);
     }
 }
