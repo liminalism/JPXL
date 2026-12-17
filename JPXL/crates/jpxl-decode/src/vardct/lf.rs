@@ -111,6 +111,7 @@ pub struct LfQuantPlanes {
 ///
 /// Any other code is unreachable — the field is a `u(2)` everywhere it is
 /// read — so it is treated as "no subsampling" rather than panicking.
+#[cfg(test)]
 const fn jpeg_upsampling_factors(code: u32) -> (u32, u32) {
     match code {
         1 => (2, 2),
@@ -120,13 +121,69 @@ const fn jpeg_upsampling_factors(code: u32) -> (u32, u32) {
     }
 }
 
+/// Per-channel subsampling shifts `(hshift, vshift)` derived from
+/// `frame_header.jpeg_upsampling` (18181-1 F.2).
+///
+/// Code `0` = `{1, 1}`, `1` = `{2, 2}`, `2` = `{2, 1}`, `3` = `{1, 2}`.
+/// Per F.2 each channel's block size is divided (rounding up) by the maximum
+/// factor across all three channels and multiplied by that channel's factor,
+/// so `hshift[c] = max_h_shift - ch_h_shift[c]` and similarly for `vshift`.
+///
+/// For standard 4:2:0 (`jpeg_upsampling == [0, 1, 0]` in `[Cb, Y, Cr]` order),
+/// this returns `([1, 0, 1], [1, 0, 1])`: Y is full resolution, Cb and Cr are
+/// subsampled 2x2.
+#[must_use]
+pub const fn jpeg_upsampling_shifts(jpeg_upsampling: [u32; 3]) -> ([u32; 3], [u32; 3]) {
+    const fn code_shifts(code: u32) -> (u32, u32) {
+        match code {
+            1 => (1, 1),
+            2 => (1, 0),
+            3 => (0, 1),
+            _ => (0, 0),
+        }
+    }
+    let (h0, v0) = code_shifts(jpeg_upsampling[0]);
+    let (h1, v1) = code_shifts(jpeg_upsampling[1]);
+    let (h2, v2) = code_shifts(jpeg_upsampling[2]);
+    let max_h = if h0 >= h1 {
+        if h0 >= h2 { h0 } else { h2 }
+    } else if h1 >= h2 {
+        h1
+    } else {
+        h2
+    };
+    let max_v = if v0 >= v1 {
+        if v0 >= v2 { v0 } else { v2 }
+    } else if v1 >= v2 {
+        v1
+    } else {
+        v2
+    };
+    (
+        [max_h - h0, max_h - h1, max_h - h2],
+        [max_v - v0, max_v - v1, max_v - v2],
+    )
+}
+
 /// Builds the `ChannelSpec` for `LfQuant` channel `c` (`X = 0, Y = 1, B = 2`)
-/// of an LF group `group_width x group_height` samples, per G.2.2.
-fn lf_quant_channel_spec(group_width: u32, group_height: u32, upsampling_code: u32) -> ChannelSpec {
+/// of an LF group `group_width x group_height` samples, per G.2.2 and F.2.
+///
+/// Per F.2, the block grid of each channel is divided (rounding up) by the
+/// maximum subsampling factor across all channels and multiplied by that
+/// channel's factor: `ceil(blocks / (1 << max_shift)) << (max_shift - shift)`.
+fn lf_quant_channel_spec(
+    group_width: u32,
+    group_height: u32,
+    hshift: u32,
+    vshift: u32,
+    max_h: u32,
+    max_v: u32,
+) -> ChannelSpec {
     let rows = group_height.div_ceil(8);
     let cols = group_width.div_ceil(8);
-    let (h_factor, v_factor) = jpeg_upsampling_factors(upsampling_code);
-    ChannelSpec::new(cols.div_ceil(h_factor), rows.div_ceil(v_factor))
+    let w = cols.div_ceil(1 << max_h) << (max_h - hshift);
+    let h = rows.div_ceil(1 << max_v) << (max_v - vshift);
+    ChannelSpec::new(w, h)
 }
 
 /// Reads G.2.2's `extra_precision` field and the `LfQuant` sub-bitstream.
@@ -196,12 +253,25 @@ fn read_lf_quant_ordered(
     // numbering (F.2 defines the field that way), so only the *order the
     // specs are listed in* changes, not which `jpeg_upsampling` entry feeds
     // which position.
-    let (first, second) = if xyb_order { (0, 1) } else { (1, 0) };
-    let upsampling_at = |c: usize| jpeg_upsampling.get(c).copied().unwrap_or(0);
+    let (hshift, vshift) = jpeg_upsampling_shifts(jpeg_upsampling);
+    let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
+    let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
+    let (h_first, v_first, h_second, v_second) = if xyb_order {
+        (hshift[0], vshift[0], hshift[1], vshift[1])
+    } else {
+        (hshift[1], vshift[1], hshift[0], vshift[0])
+    };
     let specs = [
-        lf_quant_channel_spec(group_width, group_height, upsampling_at(first)),
-        lf_quant_channel_spec(group_width, group_height, upsampling_at(second)),
-        lf_quant_channel_spec(group_width, group_height, upsampling_at(2)),
+        lf_quant_channel_spec(group_width, group_height, h_first, v_first, max_h, max_v),
+        lf_quant_channel_spec(group_width, group_height, h_second, v_second, max_h, max_v),
+        lf_quant_channel_spec(
+            group_width,
+            group_height,
+            hshift[2],
+            vshift[2],
+            max_h,
+            max_v,
+        ),
     ];
 
     let image = decode_sub_bitstream_with(reader, &specs, options, tree_source, guard)?;
@@ -589,20 +659,28 @@ mod tests {
     #[test]
     fn channel_spec_is_1_8_downsampled_with_no_subsampling() {
         // A 20x11 LF group: ceil(20/8) = 3 columns, ceil(11/8) = 2 rows.
-        let spec = lf_quant_channel_spec(20, 11, 0);
+        let spec = lf_quant_channel_spec(20, 11, 0, 0, 0, 0);
         assert_eq!((spec.width, spec.height), (3, 2));
     }
 
     #[test]
     fn channel_spec_applies_the_extra_right_shift() {
-        // Same 20x11 group, code 1 (2x2): both axes divide by 2, rounding up.
-        let spec = lf_quant_channel_spec(20, 11, 1);
+        // 4:2:0 ([0, 1, 0] in [Cb, Y, Cr]) gives shifts ([1, 0, 1], [1, 0, 1]).
+        assert_eq!(jpeg_upsampling_shifts([0, 1, 0]), ([1, 0, 1], [1, 0, 1]));
+        // 4:2:2 ([0, 2, 0]) gives horizontal shift on Cb/Cr only.
+        assert_eq!(jpeg_upsampling_shifts([0, 2, 0]), ([1, 0, 1], [0, 0, 0]));
+        // 4:4:0 ([0, 3, 0]) gives vertical shift on Cb/Cr only.
+        assert_eq!(jpeg_upsampling_shifts([0, 3, 0]), ([0, 0, 0], [1, 0, 1]));
+
+        // Same 20x11 group (3x2 blocks): under 4:2:0 (max_h=1, max_v=1),
+        // chroma is 2x1 and luma rounds up to MCU multiples (4x2).
+        let spec = lf_quant_channel_spec(20, 11, 1, 1, 1, 1);
         assert_eq!((spec.width, spec.height), (2, 1));
-        // Code 2 (2x1): only columns shift.
-        let spec = lf_quant_channel_spec(20, 11, 2);
+        let spec_y = lf_quant_channel_spec(20, 11, 0, 0, 1, 1);
+        assert_eq!((spec_y.width, spec_y.height), (4, 2));
+        let spec = lf_quant_channel_spec(20, 11, 1, 0, 1, 0);
         assert_eq!((spec.width, spec.height), (2, 2));
-        // Code 3 (1x2): only rows shift.
-        let spec = lf_quant_channel_spec(20, 11, 3);
+        let spec = lf_quant_channel_spec(20, 11, 0, 1, 0, 1);
         assert_eq!((spec.width, spec.height), (3, 1));
     }
 

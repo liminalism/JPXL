@@ -1715,17 +1715,52 @@ fn check_supported_vardct(header: &FrameHeader, metadata: &ImageMetadata) -> Res
         ));
     }
     check_supported_extra_channels(header, metadata)?;
-    if header.jpeg_upsampling != [0, 0, 0] {
-        // J.2's triangle-filter chroma upsampling — a subsampled channel
-        // gets its own, smaller group/LF-group grid (F.2's block-count
-        // division by the per-channel subsampling factor), which nothing in
-        // this decoder's geometry or coefficient placement is wired for yet.
-        return Err(unsupported(
-            "chroma subsampling in a kVarDCT frame",
-            "18181-1 J.2",
-        ));
-    }
     Ok(())
+}
+
+/// Interprets one Modular-decoded integer sample per 18181-1 D.3.5 `BitDepth`.
+///
+/// For `float_sample == false`, divides by `(1 << bits_per_sample) - 1`.
+/// For `float_sample == true`, interprets the low `bits_per_sample` bits as an
+/// ISO/IEC 60559 floating-point bit pattern with 1 sign bit, `exp_bits`
+/// exponent bits (bias `(1 << (exp_bits - 1)) - 1`), and
+/// `mantissa_bits = bits_per_sample - exp_bits - 1` mantissa bits.
+fn decode_modular_sample(sample: i32, bit_depth: crate::headers::bit_depth::BitDepth) -> f32 {
+    let bits_per_sample = bit_depth.bits_per_sample();
+    if !bit_depth.is_float() {
+        let max = if bits_per_sample >= 32 {
+            f32::from(u16::MAX)
+        } else {
+            ((1u32 << bits_per_sample) - 1) as f32
+        };
+        return sample as f32 / max;
+    }
+    let exp_bits = bit_depth.exp_bits();
+    if bits_per_sample == 32 && exp_bits == 8 {
+        return f32::from_bits(sample as u32);
+    }
+    let raw = sample as u32;
+    let mantissa_bits = bits_per_sample.saturating_sub(exp_bits + 1);
+    let sign = (raw >> (bits_per_sample.saturating_sub(1))) & 1;
+    let exp_mask = (1u32 << exp_bits) - 1;
+    let mant_mask = (1u32 << mantissa_bits) - 1;
+    let exp = (raw >> mantissa_bits) & exp_mask;
+    let mant = raw & mant_mask;
+    let bias = (1u32 << (exp_bits.saturating_sub(1))) - 1;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        let val = (mant as f32) * 2.0f32.powi(1 - bias as i32 - mantissa_bits as i32);
+        return if sign != 0 { -val } else { val };
+    }
+    if exp == exp_mask {
+        let f32_mant = mant << (23u32.saturating_sub(mantissa_bits));
+        return f32::from_bits((sign << 31) | (0xFF << 23) | f32_mant);
+    }
+    let f32_exp = exp.wrapping_add(127).wrapping_sub(bias) & 0xFF;
+    let f32_mant = mant << (23u32.saturating_sub(mantissa_bits));
+    f32::from_bits((sign << 31) | (f32_exp << 23) | f32_mant)
 }
 
 /// Rejects the extra-channel shapes no encoding renders yet.
@@ -1735,17 +1770,10 @@ fn check_supported_vardct(header: &FrameHeader, metadata: &ImageMetadata) -> Res
 /// which [`crate::frame::upsampling`] implements. What is validated here is
 /// only that the cumulative factor is one K.2 can express.
 fn check_supported_extra_channels(header: &FrameHeader, metadata: &ImageMetadata) -> Result<()> {
-    for (index, info) in metadata.ec_info.iter().enumerate() {
+    for (index, _info) in metadata.ec_info.iter().enumerate() {
         // Rejects a factor outside {1, 2, ..., 64} and F.2's
         // `>= upsampling` constraint.
         ec_frame_shift(header, metadata, index)?;
-        if info.bit_depth.is_float() {
-            // G.4.2's last paragraph interprets the integers "according to
-            // metadata.ec_info[i].bit_depth"; the float reading of that is
-            // D.3.5's bit pattern, not a division, and nothing available
-            // exercises it.
-            return Err(unsupported("a float-sample extra channel", "18181-1 G.4.2"));
-        }
     }
     Ok(())
 }
@@ -1792,13 +1820,52 @@ fn decode_frame(
             .ec_info
             .iter()
             .any(|info| info.dim_shift != 0);
+    let has_restoration = header.restoration_filter.gab || header.restoration_filter.epf.iters > 0;
+    let has_float = headers.metadata.bit_depth.is_float()
+        || headers
+            .metadata
+            .ec_info
+            .iter()
+            .any(|info| info.bit_depth.is_float());
     if !header.flags.patches()
         && !header.flags.splines()
         && !headers.metadata.xyb_encoded
         && !header.do_ycbcr
         && header.upsampling == 1
         && !needs_ec_upsample
+        && !has_restoration
     {
+        if has_float {
+            let mut image = image;
+            let num_colour = image.num_colour_channels;
+            let float_planes = image
+                .planes
+                .iter()
+                .enumerate()
+                .map(|(i, plane)| {
+                    let bd = if i < num_colour {
+                        headers.metadata.bit_depth
+                    } else {
+                        headers
+                            .metadata
+                            .ec_info
+                            .get(i - num_colour)
+                            .map_or(headers.metadata.bit_depth, |info| info.bit_depth)
+                    };
+                    FloatPlane {
+                        width: plane.width,
+                        height: plane.height,
+                        samples: plane
+                            .samples
+                            .iter()
+                            .map(|&v| decode_modular_sample(v, bd))
+                            .collect(),
+                    }
+                })
+                .collect();
+            image.float_planes = Some(float_planes);
+            return Ok(image);
+        }
         // The ordinary lossless-modular path: no float stage needed, no
         // rounding introduced. Unchanged from before this wave.
         return Ok(image);
@@ -1852,12 +1919,6 @@ fn modular_displayed_pipeline(
 ) -> Result<DecodedImage> {
     use crate::vardct::render;
 
-    if header.restoration_filter.gab || header.restoration_filter.epf.iters > 0 {
-        return Err(unsupported(
-            "a restoration filter on a displayed kModular frame",
-            "18181-1 J",
-        ));
-    }
     if image.num_colour_channels != 3
         && (metadata.xyb_encoded
             || header.do_ycbcr
@@ -1878,14 +1939,44 @@ fn modular_displayed_pipeline(
             .planes
             .first()
             .ok_or_else(|| unsupported("a missing colour plane", "18181-1 L.1"))?;
-        let max = plane.max_value() as f32;
-        let grey: Vec<f32> = plane.samples.iter().map(|&v| v as f32 / max).collect();
+        let grey: Vec<f32> = plane
+            .samples
+            .iter()
+            .map(|&v| decode_modular_sample(v, metadata.bit_depth))
+            .collect();
         [grey.clone(), grey.clone(), grey]
+    } else if metadata.bit_depth.is_float() {
+        let mut out: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (c, dst) in out.iter_mut().enumerate() {
+            let plane = image
+                .planes
+                .get(c)
+                .ok_or_else(|| unsupported("a missing colour plane", "18181-1 L.1"))?;
+            *dst = plane
+                .samples
+                .iter()
+                .map(|&v| decode_modular_sample(v, metadata.bit_depth))
+                .collect();
+        }
+        out
     } else {
         // L.1 / L.3: non-XYB modular colour samples are interpreted per BitDepth
         // directly (R, G, B or Cb, Y, Cr).
         normalized_rgb_planes(&image, "18181-1 L.1")?
     };
+
+    // Annex J restoration filters (Gaborish + EPF) run at stored frame size
+    // before K.2 upsampling (18181-1 Clause 4, J.3, J.4.1).
+    let filter = &header.restoration_filter;
+    if filter.gab || filter.epf.iters > 0 {
+        let mut sigma = render::SigmaPlanes::zeros(width, height, guard)?;
+        if filter.epf.iters > 0 {
+            let s = filter.epf.sigma_for_modular;
+            sigma.sigma.fill(s);
+            sigma.varblock_sigma.fill(s);
+        }
+        render::apply_restoration(&mut planes, filter, &sigma)?;
+    }
 
     let weights = upsampling_weights(metadata);
     upsample_colour(&mut planes, geometry, &weights, guard)?;
@@ -1902,9 +1993,16 @@ fn modular_displayed_pipeline(
         .take(num_extra)
         .enumerate()
     {
-        let max = plane.max_value() as f32;
+        let bd = metadata
+            .ec_info
+            .get(c)
+            .map_or(metadata.bit_depth, |info| info.bit_depth);
         let src_dims = PlaneDims::new(plane.width as usize, plane.height as usize);
-        let samples: Vec<f32> = plane.samples.iter().map(|&v| v as f32 / max).collect();
+        let samples: Vec<f32> = plane
+            .samples
+            .iter()
+            .map(|&v| decode_modular_sample(v, bd))
+            .collect();
         let factor = ec_total_upsampling(header, metadata, c)?;
         let upsampled =
             crate::frame::upsample_plane(&samples, src_dims, factor, target, &weights, guard)?;
@@ -2889,6 +2987,8 @@ fn decode_hf_groups_threaded<'a>(
     toc: &Toc,
     jobs: &[HfGroupJob],
     groups: &mut [GroupState],
+    hshift: [u32; 3],
+    vshift: [u32; 3],
     orders: &crate::vardct::order::OrderLookup<'_>,
     histograms: &jpxl_entropy::SymbolDecoder,
     model: &crate::vardct::block_ctx::HfBlockContext,
@@ -2921,9 +3021,11 @@ fn decode_hf_groups_threaded<'a>(
                         let state = &mut **state;
                         let mut reader =
                             BitReader::new(section_slice(codestream, base, toc, job.section)?);
-                        crate::vardct::hf_coeff::decode_hf_group(
+                        crate::vardct::hf_coeff::decode_hf_group_subsampled(
                             &mut reader,
                             &job.params,
+                            hshift,
+                            vshift,
                             &state.varblocks,
                             orders,
                             &mut decoder,
@@ -2973,12 +3075,11 @@ struct GroupState {
 /// a varblock is assigned to its group by top-left but its footprint can
 /// straddle group rows, so groups cannot own disjoint output bands.
 struct RenderedVarblock {
-    /// Top-left sample of the varblock in frame coordinates.
-    x0: u32,
-    /// Top edge, in samples from the frame origin.
-    y0: u32,
-    /// Dequantized, IDCT'd samples per channel.
-    blocks: [SampleBlock; crate::vardct::render::NUM_CHANNELS],
+    /// Top-left sample of the varblock per channel in that channel's grid.
+    origin: [(u32, u32); crate::vardct::render::NUM_CHANNELS],
+    /// Dequantized, IDCT'd samples per channel (`None` when a subsampled
+    /// channel skips an unaligned varblock per 18181-1 I.4).
+    blocks: [Option<SampleBlock>; crate::vardct::render::NUM_CHANNELS],
     /// `(block_x, block_y, sigma, varblock_sigma)` per covered 8x8 block, in
     /// frame block coordinates.
     sigma_cells: Vec<(usize, usize, f32, f32)>,
@@ -2995,6 +3096,8 @@ fn render_group_varblocks(
     lf_groups: &[LfGroupState],
     dequant: &crate::vardct::render::HfDequantParams<'_>,
     filter: &crate::frame::restoration::RestorationFilter,
+    hshift: [u32; 3],
+    vshift: [u32; 3],
 ) -> Result<Vec<RenderedVarblock>> {
     use crate::vardct::render;
 
@@ -3009,32 +3112,68 @@ fn render_group_varblocks(
         .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
     let origin_bx = (rect.x0 - lf_rect.x0) / 8;
     let origin_by = (rect.y0 - lf_rect.y0) / 8;
+    let subsampled = hshift != [0; 3] || vshift != [0; 3];
 
     let mut rendered = Vec::with_capacity(state.varblocks.len());
     for (index, vb) in state.varblocks.iter().enumerate() {
         // Back to LF-group-relative coordinates: LfQuant, Sharpness and
         // the CfL tiles are all indexed that way.
         let (bx, by) = (vb.bx + origin_bx, vb.by + origin_by);
-        let blocks = render::render_varblock(
-            vb.transform,
-            [
-                state.coefficients.block(index, 0)?,
-                state.coefficients.block(index, 1)?,
-                state.coefficients.block(index, 2)?,
-            ],
-            vb.hf_mul,
-            dequant,
-            // I.6: the 64x64 rectangle containing the sample; a varblock
-            // never spans two tiles, because every varblock is at most
-            // 32x32 samples and is aligned to its own size.
-            lf_state.cfl.at_pixel(bx * 8, by * 8),
-            [&lf_state.lf.x, &lf_state.lf.y, &lf_state.lf.b],
-            bx,
-            by,
-        )?;
-
-        let x0 = lf_rect.x0 + bx * 8;
-        let y0 = lf_rect.y0 + by * 8;
+        let (origin, blocks) = if !subsampled {
+            let [b0, b1, b2] = render::render_varblock(
+                vb.transform,
+                [
+                    state.coefficients.block(index, 0)?,
+                    state.coefficients.block(index, 1)?,
+                    state.coefficients.block(index, 2)?,
+                ],
+                vb.hf_mul,
+                dequant,
+                // I.6: the 64x64 rectangle containing the sample; a varblock
+                // never spans two tiles, because every varblock is at most
+                // 32x32 samples and is aligned to its own size.
+                lf_state.cfl.at_pixel(bx * 8, by * 8),
+                [&lf_state.lf.x, &lf_state.lf.y, &lf_state.lf.b],
+                bx,
+                by,
+            )?;
+            let x0 = lf_rect.x0 + bx * 8;
+            let y0 = lf_rect.y0 + by * 8;
+            ([(x0, y0); 3], [Some(b0), Some(b1), Some(b2)])
+        } else {
+            let lf_planes = [&lf_state.lf.x, &lf_state.lf.y, &lf_state.lf.b];
+            let mut origin = [(0u32, 0u32); 3];
+            let mut ch_blocks: [Option<SampleBlock>; 3] = [None, None, None];
+            for (c, ((((&hs, &vs), lf_plane), orig_slot), block_slot)) in hshift
+                .iter()
+                .zip(&vshift)
+                .zip(&lf_planes)
+                .zip(&mut origin)
+                .zip(&mut ch_blocks)
+                .enumerate()
+            {
+                if (vb.bx & ((1u32 << hs) - 1)) != 0 || (vb.by & ((1u32 << vs) - 1)) != 0 {
+                    continue;
+                }
+                let lf_bx = bx >> hs;
+                let lf_by = by >> vs;
+                *orig_slot = (
+                    (lf_rect.x0 >> hs) + lf_bx * 8,
+                    (lf_rect.y0 >> vs) + lf_by * 8,
+                );
+                *block_slot = Some(render::render_varblock_channel(
+                    vb.transform,
+                    c,
+                    state.coefficients.block(index, c)?,
+                    vb.hf_mul,
+                    dequant,
+                    lf_plane,
+                    lf_bx,
+                    lf_by,
+                )?);
+            }
+            (origin, ch_blocks)
+        };
 
         // J.4.3's sigma field, over the frame's 8x8-block grid. `mul` is
         // per varblock; `Sharpness` is per 8x8 block. The skip test reads
@@ -3067,8 +3206,7 @@ fn render_group_varblocks(
             }
         }
         rendered.push(RenderedVarblock {
-            x0,
-            y0,
+            origin,
             blocks,
             sigma_cells,
         });
@@ -3273,28 +3411,41 @@ fn decode_lf_stage<'a>(
         )?;
 
         // G.2.4 HfMetadata.
+        // Per F.2, when any YCbCr channel is subsampled, the block grid rounds
+        // up to multiples of the maximum subsampling factor (1 << max_h/v).
+        let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
+        let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
+        let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
+        let padded_w = if max_h > 0 {
+            rect.width.div_ceil(8 << max_h) * (8 << max_h)
+        } else {
+            rect.width
+        };
+        let padded_h = if max_v > 0 {
+            rect.height.div_ceil(8 << max_v) * (8 << max_v)
+        } else {
+            rect.height
+        };
         options.stream_index = stream_index_of::hf_metadata(geometry, lf_index)?;
         let meta = read_hf_metadata(
             reader,
-            rect.width,
-            rect.height,
+            padded_w,
+            padded_h,
             &options,
             tree_source(global_tree.as_ref(), true),
             guard,
         )?;
-        let placements = place_varblocks(
-            &meta.block_info,
-            rect.width.div_ceil(8),
-            rect.height.div_ceil(8),
-        )?;
+        let placements =
+            place_varblocks(&meta.block_info, padded_w.div_ceil(8), padded_h.div_ceil(8))?;
 
         // I.5.2's dequantization and I.6's LF chroma-from-luma, or G.2.2's
         // substitution. I.5.2's *smoothing* pass is deliberately not run here:
         // it is scoped to the frame-wide LF image, not to one LF group, and
         // runs below once every group is in. See `smooth_lf_image`.
+        let subsampled = max_h > 0 || max_v > 0;
         let lf = match (&quant, lf_frame) {
             (Some(quant), _) => {
-                dequantize_lf(quant, &multipliers, &vardct.lf_chan_corr, false, false)?
+                dequantize_lf(quant, &multipliers, &vardct.lf_chan_corr, subsampled, false)?
             }
             (None, Some(frame)) => lf_from_frame(frame, rect),
             (None, None) => {
@@ -3317,9 +3468,11 @@ fn decode_lf_stage<'a>(
     // ---- I.5.2's adaptive smoothing, over the frame-wide LF image --------
     //
     // Skipped under kUseLfFrame (I.5.2 is skipped in its entirety for such a
-    // frame, and the smoothing paragraph is inside it) and under
-    // kSkipAdaptiveLFSmoothing.
-    if smoothing && !use_lf_frame {
+    // frame, and the smoothing paragraph is inside it), under
+    // kSkipAdaptiveLFSmoothing, and whenever any channel is subsampled.
+    let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
+    let subsampled = hshift != [0; 3] || vshift != [0; 3];
+    if smoothing && !use_lf_frame && !subsampled {
         smooth_lf_image(&mut lf_groups, geometry, &multipliers, guard)?;
     }
 
@@ -3370,12 +3523,14 @@ fn decode_vardct_frame(
 ) -> Result<DecodedImage> {
     use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
     use crate::vardct::hf_coeff::{
-        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group, read_hf_passes,
+        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group_subsampled, read_hf_passes,
     };
     use crate::vardct::render;
 
     let metadata = &headers.metadata;
     check_supported_vardct(header, metadata)?;
+    let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
+    let subsampled = hshift != [0; 3] || vshift != [0; 3];
 
     let modular_options = ModularOptions {
         stream_index: 0,
@@ -3507,8 +3662,10 @@ fn decode_vardct_frame(
 
             let origin_bx = (rect.x0 - lf_rect.x0) / 8;
             let origin_by = (rect.y0 - lf_rect.y0) / 8;
-            let blocks_w = rect.width.div_ceil(8);
-            let blocks_h = rect.height.div_ceil(8);
+            let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
+            let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
+            let blocks_w = rect.width.div_ceil(8 << max_h) << max_h;
+            let blocks_h = rect.height.div_ceil(8 << max_v) << max_v;
 
             // I.4 is defined per group; G.2.4's placement is per LF group.
             // Select the varblocks whose top-left block falls in this group
@@ -3534,10 +3691,13 @@ fn decode_vardct_frame(
                         // block, in the clause's [X, Y, B] channel order.
                         // Under kUseLfFrame there is no LfQuant and G.2.2
                         // pins lf_idx to zero, so the value is never read.
-                        qdc: state
-                            .quant
-                            .as_ref()
-                            .map_or([0; 3], |q| [q.x.get(x, y), q.y.get(x, y), q.b.get(x, y)]),
+                        qdc: state.quant.as_ref().map_or([0; 3], |q| {
+                            [
+                                q.x.get(x >> hshift[0], y >> vshift[0]),
+                                q.y.get(x >> hshift[1], y >> vshift[1]),
+                                q.b.get(x >> hshift[2], y >> vshift[2]),
+                            ]
+                        }),
                     }
                 })
                 .collect();
@@ -3583,9 +3743,11 @@ fn decode_vardct_frame(
             }
             let reader = &mut single_reader;
             let (orders, histograms) = passes.split_pass(pass as usize)?;
-            decode_hf_group(
+            decode_hf_group_subsampled(
                 reader,
                 &group_params,
+                hshift,
+                vshift,
                 &state.varblocks,
                 &orders,
                 histograms,
@@ -3614,6 +3776,8 @@ fn decode_vardct_frame(
                 toc,
                 &hf_jobs,
                 &mut groups,
+                hshift,
+                vshift,
                 &orders,
                 histograms,
                 &vardct.hf_block_ctx,
@@ -3671,7 +3835,35 @@ fn decode_vardct_frame(
     };
 
     let (width, height) = (geometry.width(), geometry.height());
-    let mut planes = render::ColourPlanes::zeros(width, height, guard)?;
+    let [hs0, hs1, hs2] = hshift;
+    let [vs0, vs1, vs2] = vshift;
+    let ch_dims: [(u32, u32); 3] = [
+        (shifted_ceil(width, hs0), shifted_ceil(height, vs0)),
+        (shifted_ceil(width, hs1), shifted_ceil(height, vs1)),
+        (shifted_ceil(width, hs2), shifted_ceil(height, vs2)),
+    ];
+    let mut sub_planes: Option<[Vec<f32>; 3]> = if subsampled {
+        let mut p: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (dst, &(cw, ch)) in p.iter_mut().zip(&ch_dims) {
+            let cells = u64::from(cw) * u64::from(ch);
+            let cells_usize = usize::try_from(cells)
+                .map_err(|_| DecodeError::out_of_range("subsampled plane area", "J.2", cells))?;
+            guard.charge(cells * 4)?;
+            *dst = vec![0.0f32; cells_usize];
+        }
+        Some(p)
+    } else {
+        None
+    };
+    let mut planes = if subsampled {
+        render::ColourPlanes {
+            width,
+            height,
+            planes: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    } else {
+        render::ColourPlanes::zeros(width, height, guard)?
+    };
     let mut sigma = render::SigmaPlanes::zeros(width, height, guard)?;
     let filter = &header.restoration_filter;
 
@@ -3692,7 +3884,7 @@ fn decode_vardct_frame(
             for (slot, state) in slots.iter_mut().zip(wave_groups) {
                 scope.spawn(move || {
                     *slot = Some(render_group_varblocks(
-                        state, geometry, lf_states, &dequant, filter,
+                        state, geometry, lf_states, &dequant, filter, hshift, vshift,
                     ));
                 });
             }
@@ -3702,20 +3894,51 @@ fn decode_vardct_frame(
                 Some(result) => result?,
                 // A joined worker always fills its slot; recompute rather
                 // than panic on the impossible.
-                None => render_group_varblocks(state, geometry, &lf_groups, &dequant, filter)?,
+                None => render_group_varblocks(
+                    state, geometry, &lf_groups, &dequant, filter, hshift, vshift,
+                )?,
             };
             for varblock in rendered {
-                for (c, block) in varblock.blocks.iter().enumerate() {
-                    for row in 0..block.rows() {
-                        for col in 0..block.cols() {
-                            // Sample extents come from Table I.1 (at most 256), so
-                            // `small` never saturates here.
-                            planes.set(
-                                c,
-                                varblock.x0 + small(col),
-                                varblock.y0 + small(row),
-                                block.at(col, row),
-                            );
+                if let Some(sub) = sub_planes.as_mut() {
+                    for (((maybe_block, &(cw, ch)), &(ox, oy)), dst) in varblock
+                        .blocks
+                        .iter()
+                        .zip(&ch_dims)
+                        .zip(&varblock.origin)
+                        .zip(sub.iter_mut())
+                    {
+                        let Some(block) = maybe_block else {
+                            continue;
+                        };
+                        for row in 0..block.rows() {
+                            let y = oy + small(row);
+                            if y >= ch {
+                                continue;
+                            }
+                            for col in 0..block.cols() {
+                                let x = ox + small(col);
+                                if x < cw
+                                    && let Some(cell) =
+                                        dst.get_mut(y as usize * cw as usize + x as usize)
+                                {
+                                    *cell = block.at(col, row);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (c, (maybe_block, &(ox, oy))) in
+                        varblock.blocks.iter().zip(&varblock.origin).enumerate()
+                    {
+                        let Some(block) = maybe_block else {
+                            continue;
+                        };
+                        for row in 0..block.rows() {
+                            for col in 0..block.cols() {
+                                // Sample extents come from Table I.1 (at most 256), so
+                                // `small` never saturates here.
+                                planes.set(c, ox + small(col), oy + small(row), block.at(col, row));
+                            }
                         }
                     }
                 }
@@ -3724,6 +3947,25 @@ fn decode_vardct_frame(
                 }
             }
         }
+    }
+
+    // J.2: upsample any chroma-subsampled YCbCr planes to the frame's stored
+    // size BEFORE Annex J restoration filters (18181-1 J.1, J.2).
+    if let Some(sub) = sub_planes {
+        let target = PlaneDims::new(width as usize, height as usize);
+        let mut full: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for ((((dst, src), &(cw, ch)), &hs), &vs) in full
+            .iter_mut()
+            .zip(&sub)
+            .zip(&ch_dims)
+            .zip(&hshift)
+            .zip(&vshift)
+        {
+            let src_dims = PlaneDims::new(cw as usize, ch as usize);
+            *dst =
+                crate::frame::upsampling::upsample_j2_plane(src, src_dims, hs, vs, target, guard)?;
+        }
+        planes.planes = full;
     }
 
     // ---- Annex J, then Annex K, then Annex L -----------------------------
@@ -3814,15 +4056,10 @@ fn extra_channel_planes(
         crate::vardct::render::ExtraPlanes::zeros(out_width, out_height, num_extra, guard)?;
     let target = PlaneDims::new(out_width as usize, out_height as usize);
     for (index, channel) in channels.iter().enumerate() {
-        let bits = metadata
+        let bd = metadata
             .ec_info
             .get(index)
-            .map_or(8, |info| info.bit_depth.bits_per_sample());
-        let max = if bits >= 32 {
-            f32::from(u16::MAX)
-        } else {
-            ((1u32 << bits) - 1) as f32
-        };
+            .map_or(metadata.bit_depth, |info| info.bit_depth);
         // The stored size: the frame grid shifted by this channel's own
         // subsampling.
         let shift = ec_frame_shift(header, metadata, index)?;
@@ -3832,7 +4069,7 @@ fn extra_channel_planes(
         let mut samples = Vec::with_capacity(src_dims.width.saturating_mul(src_dims.height));
         for y in 0..src_height {
             for x in 0..src_width {
-                samples.push(channel.get(x, y) as f32 / max);
+                samples.push(decode_modular_sample(channel.get(x, y), bd));
             }
         }
         // L.4's factor `f`, relative to the image rather than to the frame.

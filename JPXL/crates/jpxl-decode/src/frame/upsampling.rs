@@ -653,6 +653,127 @@ pub fn upsample_plane(
     Ok(plane)
 }
 
+/// 18181-1 J.2 simple (separable triangle-filter) 2x upsampling for
+/// `do_YCbCr` chroma subsampling (`jpeg_upsampling`).
+///
+/// Applies horizontal 2x upsampling when `hshift == 1` and vertical 2x
+/// upsampling when `vshift == 1`, using 5.2 mirroring at edges and cropping
+/// to `target`.
+///
+/// # Errors
+///
+/// [`FrameError::FieldOutOfRange`] for invalid shift or mismatched input
+/// dimensions, or [`FrameError::Core`] on the allocation budget.
+pub fn upsample_j2_plane(
+    src: &[f32],
+    dims: PlaneDims,
+    hshift: u32,
+    vshift: u32,
+    target: PlaneDims,
+    guard: &mut AllocGuard,
+) -> Result<Vec<f32>> {
+    if src.len() != dims.len() {
+        return Err(FrameError::out_of_range(
+            "J.2 source plane length",
+            "J.2",
+            src.len() as u64,
+        ));
+    }
+    if hshift > 1 || vshift > 1 {
+        return Err(FrameError::out_of_range(
+            "J.2 subsampling shift",
+            "J.2",
+            u64::from(hshift.max(vshift)),
+        ));
+    }
+    if hshift == 0 && vshift == 0 {
+        return crop(src, dims, target);
+    }
+
+    let mut cur = src.to_vec();
+    let mut cur_dims = dims;
+
+    if hshift == 1 {
+        let out_w = target.width;
+        let out_h = cur_dims.height;
+        if cur_dims.width.saturating_mul(2) < out_w {
+            return Err(FrameError::out_of_range(
+                "J.2 horizontal source width",
+                "J.2",
+                cur_dims.width as u64,
+            ));
+        }
+        let cells = out_w.checked_mul(out_h).ok_or_else(|| {
+            FrameError::out_of_range("J.2 horizontal plane area", "J.2", out_w as u64)
+        })?;
+        guard
+            .charge((cells as u64).saturating_mul(4))
+            .map_err(FrameError::Core)?;
+        let mut dst = vec![0.0f32; cells];
+        for y in 0..out_h {
+            for x in 0..cur_dims.width {
+                let a = sample_mirrored(&cur, cur_dims, x as i64 - 1, y as i64);
+                let b = sample_mirrored(&cur, cur_dims, x as i64, y as i64);
+                let c = sample_mirrored(&cur, cur_dims, x as i64 + 1, y as i64);
+                let ox = x * 2;
+                if ox < out_w
+                    && let Some(slot) = dst.get_mut(y * out_w + ox)
+                {
+                    *slot = 0.25 * a + 0.75 * b;
+                }
+                if ox + 1 < out_w
+                    && let Some(slot) = dst.get_mut(y * out_w + ox + 1)
+                {
+                    *slot = 0.75 * b + 0.25 * c;
+                }
+            }
+        }
+        cur = dst;
+        cur_dims = PlaneDims::new(out_w, out_h);
+    }
+
+    if vshift == 1 {
+        let out_w = cur_dims.width;
+        let out_h = target.height;
+        if cur_dims.height.saturating_mul(2) < out_h {
+            return Err(FrameError::out_of_range(
+                "J.2 vertical source height",
+                "J.2",
+                cur_dims.height as u64,
+            ));
+        }
+        let cells = out_w.checked_mul(out_h).ok_or_else(|| {
+            FrameError::out_of_range("J.2 vertical plane area", "J.2", out_h as u64)
+        })?;
+        guard
+            .charge((cells as u64).saturating_mul(4))
+            .map_err(FrameError::Core)?;
+        let mut dst = vec![0.0f32; cells];
+        for y in 0..cur_dims.height {
+            for x in 0..out_w {
+                let a = sample_mirrored(&cur, cur_dims, x as i64, y as i64 - 1);
+                let b = sample_mirrored(&cur, cur_dims, x as i64, y as i64);
+                let c = sample_mirrored(&cur, cur_dims, x as i64, y as i64 + 1);
+                let oy = y * 2;
+                if oy < out_h
+                    && let Some(slot) = dst.get_mut(oy * out_w + x)
+                {
+                    *slot = 0.25 * a + 0.75 * b;
+                }
+                if oy + 1 < out_h
+                    && let Some(slot) = dst.get_mut((oy + 1) * out_w + x)
+                {
+                    *slot = 0.75 * b + 0.25 * c;
+                }
+            }
+        }
+        cur = dst;
+        cur_dims = PlaneDims::new(out_w, out_h);
+    }
+
+    crop(&cur, cur_dims, target)
+}
+
 /// Keeps the top-left `target` rectangle of a plane.
 fn crop(src: &[f32], dims: PlaneDims, target: PlaneDims) -> Result<Vec<f32>> {
     if target.width > dims.width || target.height > dims.height {

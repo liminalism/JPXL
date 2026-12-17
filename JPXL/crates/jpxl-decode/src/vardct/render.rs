@@ -525,6 +525,28 @@ pub fn render_varblock(
     ])
 }
 
+/// Renders one channel of a varblock without chroma-from-luma (for subsampled
+/// `do_YCbCr` frames, where I.6 is skipped and each channel reads its own
+/// subsampled LF grid coordinates `(lf_bx, lf_by)`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors render_varblock for a single subsampled channel"
+)]
+pub fn render_varblock_channel(
+    transform: TransformType,
+    channel: usize,
+    quant: &QuantCoeffBlock,
+    hf_mul: u32,
+    params: &HfDequantParams<'_>,
+    lf: &DequantPlane,
+    lf_bx: u32,
+    lf_by: u32,
+) -> Result<SampleBlock> {
+    let mut coeff = dequantize_hf_block(transform, channel, quant, hf_mul, params)?;
+    write_llf(&mut coeff, transform, lf, lf_bx, lf_by);
+    Ok(transform.samples_from_coefficients(&coeff))
+}
+
 // ---------------------------------------------------------------------------
 // J — restoration filters
 // ---------------------------------------------------------------------------

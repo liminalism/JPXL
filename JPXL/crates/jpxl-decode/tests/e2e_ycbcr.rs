@@ -155,3 +155,16 @@ fn corpus_grayscale_jpeg() {
 fn corpus_grayscale_jpeg_5() {
     corpus_rung("grayscale_jpeg_5", (200, 200));
 }
+
+/// `jpeg_upsampling == [0, 1, 0]` (4:2:0 chroma subsampling in `[Cb, Y, Cr]`
+/// order) — exercises F.2 subsampled grids, I.4 unaligned varblock skipping,
+/// J.2 separable triangle upsampling, RAW dequantization matrices, and L.3.
+#[test]
+fn corpus_cafe() {
+    corpus_rung("cafe", (1280, 1600));
+}
+
+#[test]
+fn corpus_cafe_5() {
+    corpus_rung("cafe_5", (1280, 1600));
+}

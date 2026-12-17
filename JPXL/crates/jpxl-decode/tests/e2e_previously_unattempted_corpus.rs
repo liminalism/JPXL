@@ -164,3 +164,17 @@ fn corpus_opsin_inverse() {
 fn corpus_opsin_inverse_5() {
     corpus_rung("opsin_inverse_5", (500, 606));
 }
+
+/// 32-bit binary32 float Modular (`bits_per_sample = 32, exp_bits = 8`) —
+/// exercises 18181-1 D.3.5 float sample interpretation with peak error 0.0.
+#[test]
+fn corpus_lossless_pfm() {
+    corpus_rung("lossless_pfm", (500, 500));
+}
+
+/// 8-bit greyscale `kModular` with Gaborish + 3-iteration EPF
+/// (`sigma_for_modular = 20.0`) — exercises 18181-1 J.3/J.4 on Modular frames.
+#[test]
+fn corpus_grayscale_public_university() {
+    corpus_rung("grayscale_public_university", (2880, 1620));
+}

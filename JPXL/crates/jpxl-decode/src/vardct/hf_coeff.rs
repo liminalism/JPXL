@@ -696,9 +696,43 @@ pub fn decode_hf_group(
     coefficients: &mut HfCoefficients,
     guard: &mut AllocGuard,
 ) -> Result<()> {
+    decode_hf_group_subsampled(
+        reader,
+        params,
+        [0; 3],
+        [0; 3],
+        varblocks,
+        orders,
+        histograms,
+        model,
+        coefficients,
+        guard,
+    )
+}
+
+/// [`decode_hf_group`] with per-channel `jpeg_upsampling` subsampling shifts
+/// (`hshift`, `vshift` in `[X/Cb, Y, B/Cr]` order, per 18181-1 F.2 and I.4).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors decode_hf_group with per-channel subsampling shifts"
+)]
+pub fn decode_hf_group_subsampled(
+    reader: &mut BitReader<'_>,
+    params: &HfGroupParams,
+    hshift: [u32; NUM_CHANNELS],
+    vshift: [u32; NUM_CHANNELS],
+    varblocks: &[HfVarblock],
+    orders: &OrderLookup<'_>,
+    histograms: &mut SymbolDecoder,
+    model: &HfBlockContext,
+    coefficients: &mut HfCoefficients,
+    guard: &mut AllocGuard,
+) -> Result<()> {
     decode_hf_group_with_prev_reading(
         reader,
         params,
+        hshift,
+        vshift,
         varblocks,
         orders,
         histograms,
@@ -723,6 +757,8 @@ pub fn decode_hf_group(
 fn decode_hf_group_with_prev_reading(
     reader: &mut BitReader<'_>,
     params: &HfGroupParams,
+    hshift: [u32; NUM_CHANNELS],
+    vshift: [u32; NUM_CHANNELS],
     varblocks: &[HfVarblock],
     orders: &OrderLookup<'_>,
     histograms: &mut SymbolDecoder,
@@ -774,6 +810,15 @@ fn decode_hf_group_with_prev_reading(
             .map_err(|_| DecodeError::out_of_range("size", "I.4", size as u64))?;
 
         for &channel in &CHANNEL_DECODE_ORDER {
+            let hs = hshift[channel] as usize;
+            let vs = vshift[channel] as usize;
+            // I.4: if a channel is subsampled, skip its varblocks unless the
+            // varblock aligns with the subsampled channel grid.
+            if (bx & ((1usize << hs) - 1)) != 0 || (by & ((1usize << vs) - 1)) != 0 {
+                continue;
+            }
+            let (sx, sy) = (bx >> hs, by >> vs);
+
             let block_ctx = block_context(
                 model,
                 channel,
@@ -783,7 +828,7 @@ fn decode_hf_group_with_prev_reading(
                 params.lf_idx_is_zero,
             )?;
 
-            let predicted = grid.predicted(channel, bx, by);
+            let predicted = grid.predicted(channel, sx, sy);
             let ctx = non_zeros_context(block_ctx, nb_block_ctx, predicted) + offset;
             let non_zeros = histograms.read_uint(reader, ctx)?;
 
@@ -803,7 +848,7 @@ fn decode_hf_group_with_prev_reading(
             let per_block = non_zeros.div_ceil(num_blocks_u32);
             for j in 0..block_rows {
                 for i in 0..block_cols {
-                    grid.set(channel, bx + i, by + j, per_block);
+                    grid.set(channel, sx + i, sy + j, per_block);
                 }
             }
 
@@ -1456,6 +1501,8 @@ mod tests {
             decode_hf_group_with_prev_reading(
                 &mut reader,
                 &params,
+                [0; 3],
+                [0; 3],
                 &varblocks,
                 &orders,
                 histograms,
@@ -1530,6 +1577,8 @@ mod tests {
         decode_hf_group_with_prev_reading(
             &mut reader,
             &params,
+            [0; 3],
+            [0; 3],
             &varblocks,
             &orders,
             histograms,
