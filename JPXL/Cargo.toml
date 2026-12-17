@@ -20,8 +20,8 @@ version = "0.4.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
-repository = "https://github.com/LegeApp/JPXL"
-homepage = "https://github.com/LegeApp/JPXL"
+repository = "https://github.com/liminalism/JPXL"
+homepage = "https://github.com/liminalism/JPXL"
 keywords = ["jpeg-xl", "jxl", "image", "codec", "compression"]
 categories = ["multimedia::images", "encoding", "compression"]
 

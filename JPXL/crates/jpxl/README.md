@@ -1,6 +1,6 @@
 # jpxl
 
-High-level, dependency-light Rust API for [JPXL](https://github.com/LegeApp/JPXL) — a clean-room, pure-Rust **JPEG XL (ISO/IEC 18181)** decoder, encoder, and lossless JPEG-1 transcoder with zero C dependencies.
+High-level, dependency-light Rust API for [JPXL](https://github.com/liminalism/JPXL) — a clean-room, pure-Rust **JPEG XL (ISO/IEC 18181)** decoder, encoder, and lossless JPEG-1 transcoder with zero C dependencies.
 
 - **100% official ISO/IEC 18181-3 conformance** (40/40 streams including PR #48 `mul_no_extra_channels`).
 - **Pixel-buffer API:** accepts ordinary interleaved 8- and 16-bit RGB, RGBA (associated & unassociated alpha), and greyscale buffers with no image-format dependencies.
@@ -39,7 +39,7 @@ assert_eq!(restored, orig_jpeg);
 
 The builder also supports `encode_rgb16`, `encode_rgba8`, `encode_rgba16`, `encode_gray8`, `encode_gray16`, explicit thread caps, Part 2 containers with Exif, `--bpp` / `--global-scale` expert modes, and custom decoder resource `Limits`.
 
-The lower-level `jpxl-decode`, `jpxl-encode`, `jpxl-encode-policy`, `jpxl-jpeg`, and `jpxl-perceptual` crates remain public for callers that need syntax-level or research controls. See the [repository README](https://github.com/LegeApp/JPXL#readme) for benchmarks and the full feature matrix.
+The lower-level `jpxl-decode`, `jpxl-encode`, `jpxl-encode-policy`, `jpxl-jpeg`, and `jpxl-perceptual` crates remain public for callers that need syntax-level or research controls. See the [repository README](https://github.com/liminalism/JPXL#readme) for benchmarks and the full feature matrix.
 
 ## License
 

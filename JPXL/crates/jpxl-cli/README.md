@@ -1,6 +1,6 @@
 # jpxl-cli
 
-Command-line front end for [JPXL](https://github.com/LegeApp/JPXL) — a clean-room, pure-Rust **JPEG XL (ISO/IEC 18181)** encoder, decoder, and lossless JPEG-1 transcoder. No C dependencies, 100% conformant on the official ISO/IEC 18181-3 test suite (40/40).
+Command-line front end for [JPXL](https://github.com/liminalism/JPXL) — a clean-room, pure-Rust **JPEG XL (ISO/IEC 18181)** encoder, decoder, and lossless JPEG-1 transcoder. No C dependencies, 100% conformant on the official ISO/IEC 18181-3 test suite (40/40).
 
 ## Install
 
@@ -41,7 +41,7 @@ jpxl info photo.jxl
 - **Transparency:** alpha channels are preserved natively by default on both lossless and lossy paths (`--background '#ffffff'` optionally flattens against a solid colour).
 - **Formats:** PNG, JPEG, WebP, TIFF, BMP, GIF, ICO, TGA, QOI, PGM, and PPM (16-bit preserved on PNG, TIFF, and PNM).
 
-Run `jpxl --help` for everyday options and `jpxl --help-advanced` for research, comparison, and calibration controls. See the [repository README](https://github.com/LegeApp/JPXL#readme) for benchmarks and conformance details.
+Run `jpxl --help` for everyday options and `jpxl --help-advanced` for research, comparison, and calibration controls. See the [repository README](https://github.com/liminalism/JPXL#readme) for benchmarks and conformance details.
 
 ## License
 
