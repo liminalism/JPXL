@@ -615,3 +615,29 @@ fn corpus_blendmodes() {
     // its own codestream.
     let _ = corpus_rung("blendmodes_5");
 }
+
+/// An 8x8 Modular RGB stream with a `kMul`-blended second frame and **no**
+/// extra channels (added in `libjxl/conformance` PR #48).
+///
+/// Proves that `BlendingInfo` reads the `clamp` bit for `kMul` even when
+/// `num_extra == 0`; skipping it shifts the remaining header bits by one and
+/// misreads `is_last`, causing the decoder to read a nonexistent third frame.
+#[test]
+fn corpus_mul_no_extra_channels() {
+    let dir = corpus("mul_no_extra_channels");
+    if !dir.join("input.jxl").exists() {
+        eprintln!(
+            "skipping corpus mul_no_extra_channels: not present in pinned conformance checkout"
+        );
+        return;
+    }
+    let codestream = codestream_of(&dir.join("input.jxl"));
+    let headers = frame_headers(&codestream);
+    assert_eq!(headers.len(), 2, "mul_no_extra_channels has two frames");
+    let first = headers.first().expect("frame 0");
+    let second = headers.get(1).expect("frame 1");
+    assert_eq!(first.blending_info.mode, BlendMode::Replace);
+    assert_eq!(second.blending_info.mode, BlendMode::Mul);
+    assert!(second.is_last);
+    let _ = corpus_rung("mul_no_extra_channels");
+}

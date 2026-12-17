@@ -4,11 +4,22 @@
 //! condition                                             type               default  name
 //!                                                       U32(0,1,2,3+u(2))  0        mode
 //! extra and (mode == kBlend or kMulAdd)                 U32(0,1,2,3+u(3))  0        alpha_channel
-//! extra and (mode == kBlend or kMulAdd or kMul)         Bool()             false    clamp
+//! (extra and (mode == kBlend or kMulAdd)) or kMul       Bool()             false    clamp
 //! !resets_canvas                                        u(2)               0        source
 //! ```
 //!
 //! `extra` is "the number of extra channels is at least one".
+//!
+//! # `clamp` under `kMul` without extra channels
+//!
+//! ISO/IEC 18181-1:2024 Table F.7 prints `extra` outside the parentheses for
+//! all three clamping modes (`kBlend`, `kMulAdd`, `kMul`), whereas F.2 defines
+//! `kMul` as clamping `new_sample` directly without consulting any extra
+//! channel. Both the official conformance suite (`mul_no_extra_channels`,
+//! `libjxl/conformance` PR #48) and the reference decoder (`djxl` v0.13.0)
+//! read `clamp` whenever `mode == kMul`, regardless of `extra`, and gate
+//! `clamp` on `extra` only for the alpha-using modes (`kBlend` and `kMulAdd`).
+//! See `docs/experiments/2026-12-17-blending-info-kmul-clamp-no-extra.md`.
 //!
 //! # `resets_canvas` is one value, not one per bundle
 //!
@@ -91,10 +102,24 @@ impl BlendMode {
         matches!(self, Self::Blend | Self::MulAdd)
     }
 
-    /// Whether this mode reads a `clamp` flag (`kBlend`/`kMulAdd`/`kMul`).
+    /// Whether this mode has a `clamp` flag (`kBlend`/`kMulAdd`/`kMul`).
+    ///
+    /// Note that `kBlend` and `kMulAdd` only serialize `clamp` when `extra` is
+    /// true, whereas `kMul` always serializes it; see [`Self::reads_clamp`].
     #[must_use]
     pub const fn uses_clamp(self) -> bool {
         matches!(self, Self::Blend | Self::MulAdd | Self::Mul)
+    }
+
+    /// Whether this mode reads a `clamp` flag on the wire given `extra` (at
+    /// least one extra channel).
+    ///
+    /// `kBlend` and `kMulAdd` clamp `new_alpha` and therefore read `clamp` only
+    /// when `extra` is true; `kMul` clamps `new_sample` directly and always
+    /// reads `clamp`.
+    #[must_use]
+    pub const fn reads_clamp(self, extra: bool) -> bool {
+        matches!(self, Self::Mul) || (extra && self.uses_alpha_channel())
     }
 }
 
@@ -142,7 +167,7 @@ pub fn read_blending_info(
         0
     };
 
-    let clamp = if extra && mode.uses_clamp() {
+    let clamp = if mode.reads_clamp(extra) {
         trace_field!(reader, "blending_info.clamp", read_bool(reader))?
     } else {
         false
@@ -404,6 +429,58 @@ mod tests {
         assert_eq!(bi.alpha_channel, 0, "kMul has no alpha_channel row");
         assert!(bi.clamp);
         assert_eq!(bi.source, 1);
+    }
+
+    #[test]
+    fn mul_reads_clamp_even_without_extra_channels() {
+        // Regression for GitHub issue #4 / libjxl conformance `mul_no_extra_channels`:
+        // kMul clamps new_sample (not alpha), so its clamp bit is present even
+        // when extra == false.
+        for clamp_bit in [false, true] {
+            let mut w = BitWriter::new();
+            // mode = kMul (4 => selector 3, u(2) = 1), clamp, source = 1.
+            w.u32_field(3, 2, 1).bool(clamp_bit).u(2, 1);
+            let data = w.finish_padded(1);
+            let mut r = BitReader::new(&data);
+            let bi = read_blending_info(&mut r, false, false, "blending_info").expect("valid");
+
+            assert_eq!(r.total_bits_read(), 7, "4 mode + 1 clamp + 2 source");
+            assert_eq!(bi.mode, BlendMode::Mul);
+            assert_eq!(bi.alpha_channel, 0);
+            assert_eq!(bi.clamp, clamp_bit);
+            assert_eq!(bi.source, 1);
+        }
+    }
+
+    #[test]
+    fn mul_add_reads_neither_alpha_nor_clamp_without_extra_channels() {
+        // kMulAdd is 3 => selector 3 with payload 0 (3 + 0). Without extra
+        // channels neither alpha_channel nor clamp is read.
+        let mut w = BitWriter::new();
+        w.u32_field(3, 2, 0).u(2, 2);
+        let data = w.finish_padded(1);
+        let mut r = BitReader::new(&data);
+        let bi = read_blending_info(&mut r, false, false, "blending_info").expect("valid");
+
+        assert_eq!(r.total_bits_read(), 6, "4 mode + 2 source");
+        assert_eq!(bi.mode, BlendMode::MulAdd);
+        assert_eq!(bi.alpha_channel, 0);
+        assert!(!bi.clamp);
+        assert_eq!(bi.source, 2);
+    }
+
+    #[test]
+    fn reads_clamp_matches_table_f7_with_kmul_exception() {
+        assert!(!BlendMode::Replace.reads_clamp(false));
+        assert!(!BlendMode::Replace.reads_clamp(true));
+        assert!(!BlendMode::Add.reads_clamp(false));
+        assert!(!BlendMode::Add.reads_clamp(true));
+        assert!(!BlendMode::Blend.reads_clamp(false));
+        assert!(BlendMode::Blend.reads_clamp(true));
+        assert!(!BlendMode::MulAdd.reads_clamp(false));
+        assert!(BlendMode::MulAdd.reads_clamp(true));
+        assert!(BlendMode::Mul.reads_clamp(false));
+        assert!(BlendMode::Mul.reads_clamp(true));
     }
 
     #[test]

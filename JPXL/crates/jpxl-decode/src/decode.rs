@@ -4703,4 +4703,166 @@ mod tests {
             let _ = decode(&bytes, &Limits::default());
         }
     }
+
+    /// Builds a single-section Modular frame body (G.1 + H.2/H.4.2) whose
+    /// 1-leaf global MA tree sets every sample of an 8x8 RGB frame to `value`
+    /// (`value` in `1..=16_000`) using prefix codes.
+    fn constant_modular_section(value: u32) -> Vec<u8> {
+        use crate::testsupport::BitWriter;
+
+        let packed = value * 2; // UnpackSigned(2 * v) == v
+        let n = 31 - packed.leading_zeros();
+        let rem = packed - (1u32 << n);
+        let alphabet_bits = 32 - packed.leading_zeros();
+
+        let mut w = BitWriter::new();
+        // G.1.2 LfChannelDequantization: all_default = true.
+        w.bool(true);
+        // G.1.3 GlobalModular: have_global_tree = true.
+        w.bool(true);
+        // H.4.2 MA tree: 6 pre-clustered distributions (C.1).
+        w.bool(false); // lz77.enabled = false
+        w.bool(true).u(2, 1); // simple clustering, nbits = 1
+        // Contexts 0..6: only ctx 3 (leaf offset) uses cluster 1.
+        for cluster in [0u32, 0, 0, 1, 0, 0] {
+            w.u(1, cluster);
+        }
+        w.bool(true); // use_prefix_code = true (log_alphabet_size = 15)
+        w.u(4, 0); // configs[0]: split_exponent = 0
+        w.u(4, 15); // configs[1]: split_exponent = 15 (token returned verbatim)
+        w.bool(false); // count[0] = 1 (always emits 0)
+        w.bool(true).u(4, n).u(n, rem); // count[1] = packed + 1
+        // Simple prefix code for cluster 1 with 1 symbol == packed (RFC 7932 §3.4).
+        w.u(2, 1).u(2, 0).u(alphabet_bits, packed);
+        // Leaf distributions (1 context, always emits 0 residual).
+        w.bool(false); // lz77.enabled = false
+        w.bool(true); // use_prefix_code = true
+        w.u(4, 0); // configs[0]: split_exponent = 0
+        w.bool(false); // count[0] = 1
+        // H.2 ModularHeader: use_global_tree = true, default_wp = true, nb_transforms = 0.
+        w.bool(true).bool(true).u32_field(0, 0, 0);
+        w.pad_to_byte();
+        w.finish()
+    }
+
+    /// Builds a clean-room 2-frame 8x8 8-bit Modular RGB codestream with **no**
+    /// extra channels: frame 0 is `kReplace` (`frame0_val`, saved to ref 1),
+    /// frame 1 is `kMul` (`frame1_val`, `clamp`, `source = 1`, `is_last = true`).
+    fn two_frame_modular_kmul_no_extra(frame0_val: u32, frame1_val: u32, clamp: bool) -> Vec<u8> {
+        use crate::testsupport::BitWriter;
+
+        let mut w = BitWriter::new();
+        // D.1 signature FF 0A.
+        w.u(8, 0xFF).u(8, 0x0A);
+        // D.2 SizeHeader: div8 = true, h_div8 = 1 (8px), ratio = 1 (square 8x8).
+        w.bool(true).u(5, 0).u(3, 1);
+        // D.3 ImageMetadata: all_default=false, extra_fields=false,
+        // BitDepth(int, 8), modular_16bit_buffers=false, num_extra=0,
+        // xyb_encoded=false, ColourEncoding(all_default=true),
+        // extensions=0, default_m=true.
+        w.bool(false)
+            .bool(false)
+            .bool(false)
+            .u32_field(0, 0, 0)
+            .bool(false)
+            .u32_field(0, 0, 0)
+            .bool(false)
+            .bool(true)
+            .u64_field(0)
+            .bool(true);
+        w.pad_to_byte();
+
+        let write_frame =
+            |w: &mut BitWriter, is_mul: bool, clamp: bool, is_last: bool, section: &[u8]| {
+                w.bool(false); // all_default
+                w.u(2, 0); // frame_type = kRegularFrame
+                w.u(1, 1); // encoding = kModular
+                w.u64_field(0); // flags = 0
+                w.bool(false); // do_YCbCr = false
+                w.u32_field(0, 0, 0); // upsampling = 1
+                w.u(2, 1); // group_size_shift = 1 (256)
+                w.u32_field(0, 0, 0); // passes.num_passes = 1
+                w.bool(false); // have_crop = false
+                if is_mul {
+                    // BlendingInfo: mode = kMul (4 => selector 3, u(2)=1), clamp, source = 1.
+                    w.u32_field(3, 2, 1).bool(clamp).u(2, 1);
+                } else {
+                    // BlendingInfo: mode = kReplace (resets_canvas = true => no source).
+                    w.u32_field(0, 0, 0);
+                }
+                w.bool(is_last); // is_last
+                if !is_last {
+                    w.u(2, 1); // save_as_reference = 1
+                    if !is_mul {
+                        w.bool(false); // save_before_ct = false (resets_canvas && can_reference)
+                    }
+                }
+                w.u32_field(0, 0, 0); // name_len = 0
+                // RestorationFilter: all_default=false, gab=false, epf_iters=0, ext=0.
+                w.bool(false).bool(false).u(2, 0).u64_field(0);
+                w.u64_field(0); // frame extensions = 0
+                // TOC (F.3): permuted_toc=false, pad, single section size < 1024, pad.
+                w.bool(false);
+                w.pad_to_byte();
+                let len = u32::try_from(section.len()).expect("tiny section");
+                assert!(len < 1024);
+                w.u32_field(0, 10, len);
+                w.pad_to_byte();
+                for &b in section {
+                    w.u(8, u32::from(b));
+                }
+            };
+
+        let sec0 = constant_modular_section(frame0_val);
+        let sec1 = constant_modular_section(frame1_val);
+        write_frame(&mut w, false, false, false, &sec0);
+        write_frame(&mut w, true, clamp, true, &sec1);
+        w.finish()
+    }
+
+    /// Regression for GitHub issue #4: a 2-frame Modular RGB stream with a
+    /// `kMul`-blended second frame and no extra channels must read `clamp`
+    /// from `BlendingInfo`, decode cleanly to completion (without misreading
+    /// `is_last` and running off the end of the bitstream), and apply `clamp`
+    /// to `new_sample` when set.
+    #[test]
+    fn modular_kmul_without_extra_channels_decodes_and_respects_clamp() {
+        let stream = two_frame_modular_kmul_no_extra(128, 128, false);
+        let img = decode(&stream, &Limits::default()).expect("kMul without extra channels decodes");
+        assert_eq!((img.width, img.height, img.num_colour_channels), (8, 8, 3));
+        assert_eq!(img.planes.len(), 3);
+        let float_planes = img.float_planes.as_ref().expect("blended float planes");
+        let expected = (128.0_f32 / 255.0_f32) * (128.0_f32 / 255.0_f32);
+        for plane in float_planes {
+            for &sample in &plane.samples {
+                assert_eq!(sample, expected);
+            }
+        }
+
+        // With frame 1 = 510 (> 255, i.e. 2.0 on the [0, 1] scale), `clamp`
+        // distinguishes unclamped multiplication from clamping new_sample to 1.0.
+        let unclamped_stream = two_frame_modular_kmul_no_extra(128, 510, false);
+        let unclamped = decode(&unclamped_stream, &Limits::default()).expect("unclamped kMul");
+        let unclamped_val = unclamped
+            .float_planes
+            .as_ref()
+            .and_then(|planes| planes.first())
+            .and_then(|plane| plane.samples.first())
+            .copied()
+            .expect("first float sample");
+        let want_unclamped = (128.0_f32 / 255.0_f32) * (510.0_f32 / 255.0_f32);
+        assert_eq!(unclamped_val, want_unclamped);
+
+        let clamped_stream = two_frame_modular_kmul_no_extra(128, 510, true);
+        let clamped = decode(&clamped_stream, &Limits::default()).expect("clamped kMul");
+        let clamped_val = clamped
+            .float_planes
+            .as_ref()
+            .and_then(|planes| planes.first())
+            .and_then(|plane| plane.samples.first())
+            .copied()
+            .expect("first float sample");
+        let want_clamped = 128.0_f32 / 255.0_f32;
+        assert_eq!(clamped_val, want_clamped);
+    }
 }
