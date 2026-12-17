@@ -6225,6 +6225,46 @@ record jpegxl-rs.work.cli-netpbm-subtype-contract/1 : work {
     implements [ @jpegxl-rs.requirement.general-use-integration-surface ]
 }
 
+record jpegxl-rs.work.decode-8bit-throughput-pass-2026-12-18/1 : work {
+    title "Close 8-bit Modular and VarDCT decode throughput and RSS gap vs djxl before v0.4.0 publish"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-core/**",
+        path "JPXL/crates/jpxl-decode/**"
+    ]
+    intent """
+        Close the remaining 8-bit decode throughput gap against djxl v0.13.0 before publishing v0.4.0 to crates.io. At ff065a042d5c (Track F-v2, 4 physical AMD EPYC 7B12 cores), 16-bit lossless PNG16 decode already beats djxl (7.57 vs 4.52 MP/s, 1.64x faster), but 8-bit Modular decode trails by 3.1-5.3x (10.5-11.3 vs 50.6-61.7 MP/s on jpxl streams; 3.9-4.8 vs 12.8-17.4 MP/s on cjxl streams) and 8-bit VarDCT decode trails by 3.0-3.4x (16.3-26.6 vs 53.7-84.6 MP/s, 287 MB vs 75 MB RSS on 11 MP).
+        """
+    note """
+        Two high-leverage targets identified from the 2026-12-17 profiling pass:
+        1. 8-bit Modular decode: profile Modular group entropy/MA-tree/predictor hot loops (Gradient, Weighted, RCT, parallel group decode, and avoiding i32 plane overhead for 8-bit output).
+        2. 8-bit VarDCT decode: row-strip / 256-row group-band pipelining across IDCT -> Gaborish -> EPF -> XYB -> sRGB -> u8 (with overlap halo) to stay in L2/L3 cache and eliminate full-frame f32 + i32 dual-plane allocations (~287 MB -> ~75-120 MB RSS), plus optional integer/u8-only output path using jpxl-core's zero-powf linear_to_srgb_u8_slice.
+        All optimizations must keep scalar paths as lock-step bit-identical oracles (AGENTS.md section 1 phase two) and preserve 40/40 official ISO/IEC 18181-3 conformance.
+        """
+    acceptance {
+        check abba-8bit-decode-speed-and-rss {
+            statement """
+                """
+            method observation
+        }
+        check conformance-40-of-40-intact {
+            statement """
+                """
+            method command
+            command "cd JPXL && cargo test --workspace --release"
+        }
+        check scalar-simd-bit-identity {
+            statement """
+                """
+            method command
+            command "cd JPXL && cargo test -p jpxl-core -p jpxl-decode --profile fast-debug"
+        }
+    }
+    derived_from [ @jpegxl-rs.evidence.colab-v2-verification-2026-12-17/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.work.dispose-performance-md/1 : work {
     title "Dispose PERFORMANCE.md into AKR and scratch"
     state superseded

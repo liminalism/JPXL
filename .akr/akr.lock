@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:75d7af4d2ebd3e5f6f427a0d69abf0c68b527bb200bb11d025de84407047fd5f"
+    source_graph "sha256:c64169e7f68cadb926bb7f7cd5fc3a04a4de4356efb9cd65ae922f6763b712d6"
 }
 
 source ".akr/project.akr" {
@@ -69,8 +69,8 @@ source ".akr/records/jpegxl-rs/tracks.akr" {
 }
 
 source ".akr/records/jpegxl-rs/work.akr" {
-    hash "sha256:ecaf4e59625ae8f322e6aa8f569a87eb6a1e613e8d3bf6ea00f7b6511ec29f60"
-    records 228
+    hash "sha256:1b491b90e4e18295b8b89f36e69b9427b078174e7b07a9de9df04f19fc56830d"
+    records 229
 }
 
 resolution @jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1 {
