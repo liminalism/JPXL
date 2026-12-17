@@ -643,6 +643,23 @@ record jpegxl-rs.evidence.colab-tracks-cd-policy-gates-2026-12-17/1 : evidence {
     author "dk"
 }
 
+record jpegxl-rs.evidence.colab-v2-verification-2026-12-17/1 : evidence {
+    title "Post-fix Colab verification (ff065a042d5c): Balanced -12.95% BD-rate, Modular e1 5.1x faster, lossy decode 3-9x faster and -49% RSS"
+    state verified
+    result pass
+    method observation
+    observed_at git:ff065a042d5ccb9fe24388435763ed97b8717a86
+    artifact "JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md"
+    summary """
+        Measured on AMD EPYC 7B12 (4 physical cores pinned via taskset -c 0,1,2,3, static musl binary sha256=ff89ddde8fa86066aa6dc292f03d337d859467799b79cb3623959e6d29270a6c), identical corpus and djxl v0.13.0 + jpxl-score pipeline.
+        Track A-v2 (126 encodes): jpxl-v2-balanced improved -12.95% SSIM2 BD-rate vs 3d1c971 (now -0.62% vs cjxl -e 7 and -3.70% med / -8.58% mean vs 6dce0a3) at 3.25x faster total wall; jpxl-v2-fast improved -3.31% SSIM2 BD-rate vs 6dce0a3 at 2.55x faster wall vs 3d1c971.
+        Track B-v2 (96 encodes, default text routing on): 96/96 self-verified floor, 0/96 rescued_fresh_structure (down from 13/96), balanced mean probes 1.56 (27/48 1-probe solves), -15.9% bytes vs prev and base, balanced wall 1.74x faster.
+        Track E-v2 (38/38 exact): e=1 4.28 MP/s (5.1x faster than 3d1c971, beating cjxl -d 0 -e 7 on 3/4 anchors, -501 MB RSS on 11 MP); e=7 -7.15% smaller than cjxl -d 0 -e 7 at 1.89x speed.
+        Track F-v2 (34 ABBA pairs): lossy decode jumped 2.9x-9.1x to 16.3-26.6 MP/s (eliminating the 2.5x jpxl-vs-cjxl decode gap: 26.56 vs 24.91 MP/s on 11 MP) and cut peak RSS from 561 MB to 287 MB (-49%); 16-bit lossless PNG16 decode beat djxl 7.57 vs 4.52 MP/s (1.64x faster).
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.conformance-40-of-40-and-jpeg-interop-2026-12-17/1 : evidence {
     title "Phases 1-4 verification: 40/40 official conformance, animation/preview, brob, and bidirectional JPEG-1 interop pass"
     state verified
@@ -1690,6 +1707,20 @@ record jpegxl-rs.evidence.history-backfilled/1 : evidence {
     author "GitHub Uploader"
 }
 
+record jpegxl-rs.evidence.jpeg-180-bidirectional-oracle-sweep-2026-12-17/1 : evidence {
+    title "180-JPEG bidirectional lossless recompression/reconstruction sweep: 172/172 jpxl->djxl and 168/168 cjxl->jpxl byte-exact"
+    state verified
+    result pass
+    method command
+    observed_at git:ff065a042d5ccb9fe24388435763ed97b8717a86
+    command "cd JPXL && cargo test -p jpxl-jpeg -p jpxl-encode -p jpxl-decode --profile fast-debug && python ../.agent/scratch/jpeg_sweep_v2/run_sweep_v2.py"
+    artifact "JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md"
+    summary """
+        After fixing 3-component RGB 1024/Q0 DC bias, F.2 redundant 2x sampling MCU padding, and 0xFF fill bytes before markers, all 172/172 valid JPEGs (37 test-set paintings up to 87 MP, 3 conformance, 31 PDF, 17 fixtures, 77 generated, 7 minimal repros) passed jpxl->jpxl and jpxl->djxl byte-exactly, all 168/168 cjxl-valid JPEGs passed cjxl->jpxl byte-exactly, all 8/8 unsupported files (5 CMYK/YCCK, SOF9 arithmetic, 2 prog multi-DRI) matched cjxl mutual refusals, and 13/13 RGB3 + ffmpeg pixel decodes matched undithered djxl PFM within <= 1/255.
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.jpeg-phase-a-roundtrip-2026-08-25/1 : evidence {
     title "jpxl-jpeg roundtrips the full 5,218-file Pol Art archive byte-identically except one provably corrupt file, with typed refusals proven"
     state verified
@@ -2273,6 +2304,19 @@ record jpegxl-rs.evidence.opt-v2-recheck-opt-p/1 : evidence {
     summary """
         Opt-V2 recheck after Opt-P: rate_probe_multiplicity_is_down still passes.
         """
+}
+
+record jpegxl-rs.evidence.perceptual-boundary-test-2026-12-17/1 : evidence {
+    title "jpxl-perceptual tests/boundary.rs asserts default = [], all deps optional, and parity-oracle isolated"
+    state verified
+    result pass
+    method command
+    observed_at git:ff065a042d5ccb9fe24388435763ed97b8717a86
+    command "cd JPXL && cargo test -p jpxl-perceptual --test boundary --profile fast-debug"
+    summary """
+        Added JPXL/crates/jpxl-perceptual/tests/boundary.rs with 4 passing tests asserting [features] default = [], every [dependencies] entry optional = true (codec-free default feature set), and parity-oracle / ssimulacra2 isolated to the parity-oracle feature.
+        """
+    author "dk"
 }
 
 record jpegxl-rs.evidence.performance-md-akr-check/1 : evidence {
@@ -7374,6 +7418,20 @@ record jpegxl-rs.evidence.qpv2-current-corpus-retrain-2026-09-02/1 : evidence {
     summary """
         Current-corpus all-knot QPv2 source+transform blind holdout fails quick-screen and production gates; no runtime model was promoted.
         """
+}
+
+record jpegxl-rs.evidence.qpv2-retrain-75-cases-2026-12-17/1 : evidence {
+    title "One-shot quality predictor retrained on ssimulacra2-jpxl-2 (24 -> 75 real+synthetic cases): -53.4% blind holdout MAE"
+    state verified
+    result pass
+    method observation
+    observed_at git:ff065a042d5ccb9fe24388435763ed97b8717a86
+    artifact "JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md"
+    summary """
+        Retrained quality_predictor.rs, quality_predictor_v2.rs, and quality_predictor_cases.rs on Colab using a 95-image (87-family) stratified real+synthetic corpus (75 train cases + 20 blind holdouts across all 12 classes).
+        Blind holdout MAE dropped 0.3809 -> 0.1776 (-53.4%), mean bias -0.2727 -> +0.0160 (-94.1%), within +-0.10 ln-scale rose 27.2% -> 45.6%. End-to-end Track B (168 encodes) dropped rescued_fresh_structure 25 -> 0 and cut blind-holdout bytes by -3.72% at 100% floor compliance.
+        """
+    author "dk"
 }
 
 record jpegxl-rs.evidence.quality-q2-chroma-attribution-2026-08-18/1 : evidence {

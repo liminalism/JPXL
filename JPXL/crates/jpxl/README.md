@@ -28,13 +28,16 @@ let lossy = Encoder::new()
 
 The builder also accepts RGB16, RGBA8/RGBA16 (associated and unassociated
 alpha), greyscale 8/16-bit (lossless and lossy), explicit thread limits,
-Part 2 containers, Exif, target byte counts, `--text-routing`, opt-in Hybrid
-perceptual scoring, and custom decoder limits. Streaming animations
-(`decode_frames`, `Decoder::frames`, `decode_first_frame`), embedded previews
-(`decode_preview`), and byte-exact lossless JPEG-1 recompression/reconstruction
-(`recompress_jpeg`, `reconstruct_jpeg`) are exposed directly on the facade. The
-lower-level `jpxl-decode`, `jpxl-encode`, `jpxl-encode-policy`, and `jpxl-jpeg`
-crates stay public for callers that need syntax-level or research controls.
+Part 2 containers, Exif, target byte counts, default-on text/UI routing
+(`with_text_routing(false)` to opt out), opt-in Hybrid perceptual scoring, and
+custom decoder limits. Streaming animations (`decode_frames`,
+`Decoder::frames`, `decode_first_frame`), embedded previews (`decode_preview`),
+opt-in HDR display tone mapping (`Decoder::with_tone_mapping`,
+`with_display_nits`), and byte-exact lossless JPEG-1
+recompression/reconstruction (`recompress_jpeg`, `reconstruct_jpeg`) are
+exposed directly on the facade. The lower-level `jpxl-decode`, `jpxl-encode`,
+`jpxl-encode-policy`, and `jpxl-jpeg` crates stay public for callers that need
+syntax-level or research controls.
 
 ## Status
 

@@ -9,13 +9,14 @@ cargo install jpxl-cli   # installs the `jpxl` binary
 
 ```sh
 jpxl encode photo.png                    # lossless -> photo.jxl (alpha preserved natively)
-jpxl encode --quality photo.jpg          # lossy at the effort's default score
+jpxl encode --quality photo.jpg          # lossy at the effort's default score (text routing on by default)
 jpxl encode --quality 90 photo.jpg out.jxl
 jpxl encode --quality --effort fast photo.jpg
-jpxl encode --quality 85 --text-routing screenshot.png out.jxl
+jpxl encode --quality 85 --no-text-routing photo.png out.jxl
 jpxl encode --quality 85 --perceptual-metric hybrid photo.png out.jxl
 jpxl encode --lossless-jpeg photo.jpg photo.jxl   # byte-exact JPEG-1 recompression
 jpxl decode photo.jxl                    # -> photo.png
+jpxl decode --tone-map rec2408 --display-nits 250 hdr.jxl sdr.png
 jpxl decode photo.jxl restored.jpg       # auto-reconstructs exact JPEG when `jbrd` is present
 jpxl decode --reconstruct-jpeg photo.jxl restored.jpg
 jpxl decode --frame 0 anim.jxl first.png

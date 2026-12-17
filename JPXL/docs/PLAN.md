@@ -108,9 +108,9 @@ rounding. Two hosts must produce identical output for identical input.
 Do not add these without a decision recorded here first:
 
 - Animation encoding (decoding is admitted & shipped)
-- 4-component CMYK JPEG-1 recompression/reconstruction (1- and 3-component JPEGs are admitted & shipped)
 - Progressive / partial streaming decode API (multi-pass syntax decodes completely)
 - GPU anything
+- *(Note: 4-component CMYK/YCCK lossless `jbrd` JPEG-1 recompression is a normative limitation of ISO/IEC 18181-1 itself — VarDCT is 3-channel only — matching `cjxl`; `jpxl-jpeg` round-trips 4-component CMYK/YCCK byte-exactly, and opt-in HDR display tone mapping is now shipped.)*
 
 ## Dependency decisions (AGENTS.md §6)
 

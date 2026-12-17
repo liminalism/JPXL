@@ -5964,7 +5964,7 @@ record jpegxl-rs.work.arch-s8-phase-d-prune-wired/1 : work {
 
 record jpegxl-rs.work.assert-perceptual-default-is-codec-free-2026-09-08/1 : work {
     title "Assert jpxl-perceptual's default feature set stays codec-free, as tests/boundary.rs already does for the other two edges"
-    state proposed
+    state completed
     intent """
         jpxl-perceptual's independence from the JPXL codec crates is real and
         deliberate but is not asserted anywhere. crates/jpxl-perceptual/Cargo.toml sets
@@ -7418,6 +7418,7 @@ record jpegxl-rs.work.jpeg-bitstream-recompression/1 : work {
                 djxl reconstructs our recompressed .jxl to the byte-exact original, and we reconstruct cjxl --lossless_jpeg=1 output byte-exactly, on a 50-image sample, treating both oracles as black boxes.
                 """
             method command
+            verified_by [ @jpegxl-rs.evidence.jpeg-180-bidirectional-oracle-sweep-2026-12-17/1 ]
         }
     }
     part_of [ @jpegxl-rs.track.vardct-encoder/1 ]
@@ -8256,7 +8257,8 @@ record jpegxl-rs.work.pqc-one-shot-controller/3 : work {
         2026-08-25 update: open item (2), the saturated/banding corpus coverage gap, is closed on the GENERATION side at commit 6e13305 — the generator now provides 26 saturated and 25 gradient/banding-stress families (memo section 10 asks >= 25 per critical class), split-audited, sha256-idempotent, with the 13 locked holdout fixtures byte-unchanged (see @jpegxl-rs.observation.quality-corpus-critical-class-families-2026-08-25). The remaining steps on that item are the SSIMULACRA2 oracle-label sweeps over the 39 new families and a qpv2 retrain/gate on the widened coverage. Other open items stand: (1) the 12 MP wall anchor remains above the 2.0x matched-rate requirement (the quiet-host re-baseline in @jpegxl-rs.observation.pqc-wall-quiet-host-attribution-2026-08-25 shows the residual is fixed render/metric cost, not search); (3) achieved-score dips above the floor exist in both arms (pre-existing bounded-search artifact); (4) 108 unswept ext-polart images remain for future label runs (resumable). Reproduce: quality_oracle_labels.py sweep/labels, quality_predictor_v2.py train, one_shot_promotion_ab.py; artifacts kept in .agent/scratch/one-shot-qpv2-20260824/.
         """
     trace [
-        "Reconciliation 2026-12-06: one-shot controller still default in policy crate, but open items in the record note (12 MP wall anchor, corpus retrain) are unresolved; stays active."
+        "Reconciliation 2026-12-06: one-shot controller still default in policy crate, but open items in the record note (12 MP wall anchor, corpus retrain) are unresolved; stays active.",
+        "Retrained on ssimulacra2-jpxl-2 (24->75 cases) at ff065a042d5c: -53% blind MAE, 0/96 rescued_fresh_structure, 1.56 balanced mean probes."
     ]
     depends_on [ @jpegxl-rs.work.pqc-one-shot-pr0-hard-floor ]
     implements [ @jpegxl-rs.decision.perceptual-quality-contract/1 ]
@@ -10745,7 +10747,8 @@ record jpegxl-rs.work.text-aware-routing/4 : work {
         """
     trace [
         "Reconciliation 2026-12-06: --text-routing still opt-in in jpxl-cli; remaining default-on decision is the operator's and evidence is stale; stays active.",
-        "2026-12-17 Colab Track D passed all 5 promotion gates (-57.4% UI bytes, 0/12 photo false positives, +1.8% neg-ctrl wall, 100% floor, worst ratio 1.0000); cleared for default promotion in follow-up commit."
+        "2026-12-17 Colab Track D passed all 5 promotion gates (-57.4% UI bytes, 0/12 photo false positives, +1.8% neg-ctrl wall, 100% floor, worst ratio 1.0000); cleared for default promotion in follow-up commit.",
+        "Promoted text routing to default-on at 352f45a931bc with --no-text-routing opt-out; Track B-v2 verified -16% bytes and 96/96 floor compliance."
     ]
     acceptance {
         check classifier-routes-corpus {

@@ -8,12 +8,14 @@ than accepted merely because it round-trips through itself.
 **Status:** 100% conformant on the official ISO/IEC 18181-3 test suite (39/39
 pinned streams plus PR #48 `mul_no_extra_channels` = 40/40) and ready for
 application integration. The Rust facade accepts ordinary 8- and 16-bit
-RGB/RGBA/greyscale pixel buffers, streams animations and previews, and
-recompresses/reconstructs JPEG-1 files losslessly; the CLI converts common
-image formats. Pure-Rust lossless Modular encoding beats `cjxl -d 0 -e 7` on
-file size at efforts 5–9 across the mixed benchmark corpus, while `cjxl`/`djxl`
-still lead on VarDCT encode/decode throughput, low-bpp VarDCT density, and
-sharp-edge Butteraugli.
+RGB/RGBA/greyscale pixel buffers, streams animations and previews, supports
+opt-in HDR display tone mapping, and recompresses/reconstructs JPEG-1 files
+losslessly; the CLI converts common image formats. Pure-Rust lossless Modular
+encoding beats `cjxl -d 0 -e 7` on file size at efforts 5–9 across the mixed
+benchmark corpus (and beats `cjxl -d 0 -e 7` on speed at effort 1 on 3 of 4
+anchors), `Balanced` VarDCT matches `cjxl -e 7` on SSIMULACRA2 BD-rate
+(−0.6% median on the 9-image stratified set), and `cjxl`/`djxl` still lead on
+Butteraugli, 8-bit decode speed (~3×), and `Balanced` encode speed.
 
 ## Install
 
@@ -34,26 +36,30 @@ or research controls. Every crate is MIT.
 
 - **Decoding (100% official ISO/IEC 18181-3 conformance, 40/40):** entropy
   coding, Modular (including K.2 upsampling and L.3 `do_YCbCr`), VarDCT
-  (including J.2 chroma-subsampled `do_YCbCr`), ICC, Part 2 containers
-  (`jxlc`/`jxlp`/`brob` Brotli-compressed boxes/`jbrd`), extra channels
-  (associated/unassociated alpha, spot colours, CMYK `kBlack`), blending and
-  compositing (all five blend modes), streaming multi-frame animations and
-  multi-page sequences (`decode_frames` / `FrameDecoder`), embedded previews
-  (`decode_preview`), progressive LF frames, Gaborish + EPF, orientation,
-  patches, splines (K.4), noise synthesis (K.5), XYB, and lossless JPEG-1
-  bitstream reconstruction (`reconstruct_jpeg`).
+  (including J.2 chroma-subsampled `do_YCbCr` and 3-component non-YCbCr RGB),
+  ICC, Part 2 containers (`jxlc`/`jxlp`/`brob` Brotli-compressed boxes/`jbrd`),
+  extra channels (associated/unassociated alpha, spot colours, CMYK `kBlack`),
+  blending and compositing (all five blend modes), streaming multi-frame
+  animations and multi-page sequences (`decode_frames` / `FrameDecoder`),
+  embedded previews (`decode_preview`), progressive LF frames, Gaborish + EPF,
+  orientation, patches, splines (K.4), noise synthesis (K.5), XYB, BT.2100
+  PQ/HLG transfer functions with opt-in display tone mapping
+  (`Decoder::with_tone_mapping` / `--tone-map`), and lossless JPEG-1 bitstream
+  reconstruction (`reconstruct_jpeg`).
 - **Lossless encoding:** greyscale, RGB, and RGBA (8- and 16-bit, preserving
   non-zero RGB under transparent alpha), reversible colour transform, palette
   and Squeeze transforms, MA trees, ANS/LZ77, multi-section streams, `jxlc`
   containers, and byte-exact lossless JPEG-1 bitstream recompression
-  (`recompress_jpeg`, bidirectional interop with `cjxl`/`djxl` v0.13.0).
+  (`recompress_jpeg`, 100% bidirectional interop with `cjxl`/`djxl` v0.13.0
+  across 172/172 valid JPEGs including 3-component RGB, `ffmpeg` redundant
+  sampling, `0xFF` fill bytes, and multi-chunk ICC).
 - **Lossy encoding:** RGB8/RGB16, RGBA8/RGBA16, and greyscale 8/16-bit VarDCT
-  with square DCT 8/16/32 transforms, CfL, entropy clustering, opt-in
-  `--text-routing` for UI/diagrams, and a perceptual quality controller
-  (`--quality N`, a minimum `ssimulacra2-jpxl-2` floor verified on the
-  reconstructed pixels, plus opt-in `--perceptual-metric hybrid` for stricter
-  ringing protection), alongside byte-targeted (`--bpp`) and fixed-quantizer
-  expert modes.
+  with square DCT 8/16/32 transforms, CfL, entropy clustering, default-on
+  text/UI routing (`--no-text-routing` to opt out), and a perceptual quality
+  controller (`--quality N`, a minimum `ssimulacra2-jpxl-2` floor verified on
+  the reconstructed pixels, plus opt-in `--perceptual-metric hybrid` for
+  stricter ringing protection), alongside byte-targeted (`--bpp`) and
+  fixed-quantizer expert modes.
 - **Interoperability:** supported encoder streams and recompressed JPEGs are
   validated by JPXL, `djxl` v0.13.0, and `jxl-oxide`; lossless paths require
   exact samples (and exact bytes for JPEG-1 reconstruction).
@@ -70,14 +76,15 @@ combinations rather than silently guessing — including `lf_level > 1`,
 and patches inside non-displayed `kModular` frames. `decode()` intentionally
 returns `DecodeError::MultipleFrames` on animations so still-image callers do
 not silently discard frames; use `decode_frames()`, `FrameDecoder`, or
-`decode_first_frame()` instead. Decoded HDR samples are preserved as-stored
-without display tone mapping.
+`decode_first_frame()` instead. Decoded HDR samples are preserved as-stored by
+default per ISO/IEC 18181-3 §4.1.2; pass `--tone-map` / `--display-nits` (or
+`Decoder::with_tone_mapping`) for SDR display tone mapping.
 
-On the encoder side, JPXL does not yet encode animations or 4-component CMYK
-JPEG-1 recompression (1-component greyscale and 3-component YCbCr JPEGs —
-including 4:4:4, 4:2:2, 4:4:0, and 4:2:0 — are supported). Lossy VarDCT speed,
-low-bpp density on sharp edges, and 8-bit VarDCT decode throughput still trail
-`libjxl`; see the measured comparison below.
+On the encoder side, JPXL does not yet encode animations. Lossless `jbrd`
+recompression of 4-component CMYK/YCCK JPEGs is intentionally refused per
+ISO/IEC 18181-1 (matching `cjxl`: VarDCT is 3-channel only, though `jpxl-jpeg`
+round-trips 4-component CMYK/YCCK JPEGs byte-exactly). `cjxl`/`djxl` still lead
+on Butteraugli, 8-bit decode speed (~3×), and `Balanced` encode throughput.
 
 ## Build and test
 
@@ -107,14 +114,15 @@ jpxl encode input.png output.jxl
 
 # Lossy VarDCT to a minimum SSIMULACRA2 quality (the normal contract):
 # the smallest stream that scores at least N. Balanced (archival) defaults
-# to 85, `--effort fast` (web) to 70; 100 is exact-lossless.
+# to 85, `--effort fast` (web) to 70; 100 is exact-lossless. Text/UI routing
+# is enabled by default (`--no-text-routing` opts out).
 jpxl encode --quality input.jpg
 jpxl encode --quality 85 input.jpg output.jxl
 jpxl encode --quality --effort fast input.jpg output.jxl
-jpxl encode --quality 85 --text-routing screenshot.png output.jxl
+jpxl encode --quality 85 --no-text-routing photo.png output.jxl
 jpxl encode --quality 85 --perceptual-metric hybrid photo.png output.jxl
 
-# Lossless JPEG-1 bitstream recompression (~20% smaller) & exact reconstruction
+# Lossless JPEG-1 bitstream recompression (~10–24% smaller) & exact reconstruction
 jpxl encode --lossless-jpeg photo.jpg photo.jxl
 jpxl decode photo.jxl restored.jpg              # auto-reconstructs exact JPEG when `jbrd` is present
 jpxl decode --reconstruct-jpeg photo.jxl restored.jpg
@@ -128,9 +136,10 @@ jpxl encode --background '#ffffff' transparent.png flattened.jxl
 jpxl encode --bpp 1.0 input.jpg output.jxl
 jpxl encode --global-scale 40000 input.jpg output.jxl
 
-# Decode stills, animations, previews, and inspect
+# Decode stills, HDR (opt-in tone mapping), animations, previews, and inspect
 jpxl decode output.jxl
 jpxl decode output.jxl decoded.png
+jpxl decode --tone-map rec2408 --display-nits 250 hdr.jxl sdr.png
 jpxl decode --frame 0 anim.jxl first.png
 jpxl decode --all-frames anim.jxl frames/
 jpxl decode --preview with_preview.jxl preview.png
@@ -203,17 +212,20 @@ a viewer would see it.
   bands rows without cross-band reductions, and the cube root and blur use
   host-independent arithmetic.
 
-On the 2026-12-17 Colab benchmark (Track B, 8 stratified images × 6 quality
-targets `50..=95`, independently decoded with `djxl v0.13.0` and rescored with
-`ssimulacra2-jpxl-2`), the controller succeeded in 48/48 `fast` and 48/48
-`balanced` encodes with 0 refusals, meeting the floor on 97.9% (`fast`, worst
-rounding miss −0.04 pts) and 95.8% (`balanced`, worst −0.11 pts), with median
-overshoot +1.37 (`fast`) and +0.85 (`balanced`). Opt-in `--perceptual-metric
-hybrid` enforces a stricter ringing-aware quality floor (+15–20% more bytes at
-equal requested `--quality N` for −20% to −26% Butteraugli, ~0% equal-byte
-BD-rate shift, so kept opt-in). Opt-in `--text-routing` cut UI/diagram bytes by
-−57.4% geometric mean with 0/12 photo false positives and +1.8% negative-control
-wall overhead.
+On the 2026-12-17 Colab verification benchmark (`ff065a042d5c`, Track B-v2,
+8 stratified images × 6 quality targets `50..=95`, default text routing on,
+retrained 75-case `ssimulacra2-jpxl-2` predictor, independently decoded with
+`djxl v0.13.0` and rescored with `ssimulacra2-jpxl-2`), the controller
+succeeded in **96/96** encodes with **0 refusals** and **0
+`rescued_fresh_structure` fallbacks**, meeting the floor on **100%** (`fast`,
+48/48) and **97.9%** (`balanced`, 47/48, single −0.08 rounding delta after
+`djxl`), solving 27/48 `balanced` targets in a single probe (mean 1.56 probes)
+while cutting bytes by **−16%** vs the pre-retrain baseline. Opt-in
+`--perceptual-metric hybrid` remains opt-in (it enforces a stricter
+ringing-aware floor spending +15–20% more bytes at equal `--quality N` for
+−20% to −26% Butteraugli, ~0% equal-byte BD-rate shift). Text/UI routing is
+now default-on after passing all 5 promotion gates (−57.4% geometric-mean
+UI/diagram bytes, 0/12 photo false positives).
 
 ## Rust API
 
@@ -246,8 +258,10 @@ The same builder accepts RGB16, RGBA8/RGBA16 (unassociated and associated
 alpha), greyscale 8/16-bit (both lossless and lossy), explicit thread limits,
 Part 2 containers, Exif, target byte counts, and custom decoder resource
 limits. Streaming animations (`jpxl::decode_frames`, `jpxl::Decoder::frames`,
-`jpxl::decode_first_frame`), embedded previews (`jpxl::decode_preview`), and
-byte-exact lossless JPEG-1 recompression/reconstruction (`jpxl::recompress_jpeg`,
+`jpxl::decode_first_frame`), embedded previews (`jpxl::decode_preview`),
+opt-in HDR display tone mapping (`jpxl::Decoder::with_tone_mapping`,
+`with_display_nits`), and byte-exact lossless JPEG-1
+recompression/reconstruction (`jpxl::recompress_jpeg`,
 `jpxl::reconstruct_jpeg`) are exposed on the same facade. Low-level
 `jpxl-decode`, `jpxl-encode`, `jpxl-encode-policy`, and `jpxl-jpeg` crates
 remain available for callers that need syntax-level or research controls.
@@ -258,53 +272,47 @@ All lossy outputs below were decoded through pinned `djxl v0.13.0` (`196a43d9`)
 to canonical RGB8 PPM and rescored through one immutable `jpxl-score` build
 (`ssimulacra2-jpxl-2`, independent rust-av `ssimulacra2`, `butteraugli_pnorm3`,
 `butteraugli` max). Lossless streams were verified sample-for-sample through
-`djxl v0.13.0` (199/199 exact). Revision: `3d1c971b1aab` (static musl release
-build, 4 threads pinned via `taskset -c 0,1,2,3` on 4 physical Colab cloud VM
-cores: Intel Xeon @ 2.20 GHz for Track A; AMD EPYC 7B12 for Tracks B–F). Cloud
-timings are diagnostic comparative measurements; byte counts and scores are
-deterministic. Full methodology, per-image curves, CIs, and raw artifact hashes
-are frozen in
-[JPXL/docs/experiments/2026-12-17-colab-head-vs-base-and-libjxl.md](JPXL/docs/experiments/2026-12-17-colab-head-vs-base-and-libjxl.md).
+`djxl v0.13.0`. Revision: `ff065a042d5c` (static musl release build, 4 threads
+pinned via `taskset -c 0,1,2,3` on 4 physical AMD EPYC 7B12 Colab VM cores).
+Cloud timings are diagnostic comparative measurements; byte counts and scores
+are deterministic. Full methodology, per-image curves, CIs, and raw artifact
+hashes are frozen in
+[JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md](JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md)
+(follow-up to
+[JPXL/docs/experiments/2026-12-17-colab-head-vs-base-and-libjxl.md](JPXL/docs/experiments/2026-12-17-colab-head-vs-base-and-libjxl.md)).
 
-### Lossy compression at matched quality (`jpxl --effort fast` vs `cjxl -e 7`)
+### Lossy compression at matched quality (9-image stratified set vs `cjxl -e 7`)
 
-| Corpus | Images | JPXL bytes vs `cjxl -e 7` (SSIM2 BD-rate) | Butteraugli p3 delta @ 1.0 bpp | Encode MP/s (4c Xeon) |
-| --- | ---: | ---: | ---: | ---: |
-| Photographs (`natural` + `difficult`) | 8 | +5.7% (best −6.6%) | +4.7% | 1.41 |
-| Sharp-edge / flat crops | 4 | +21.2% | +67.9% | 0.73 |
-| UI and diagrams (pure VarDCT, routing off) | 3¹ | +43.4% | +44.7% | 0.85 |
+| Preset | Images | JPXL bytes vs `cjxl -e 7` (SSIM2 BD-rate) | Butteraugli p3 BD-rate | Encode MP/s (4c EPYC) | Decode MP/s (4c EPYC)¹ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `jpxl --effort balanced` | 9 | **−0.6%** (vs `6dce0a3`: **−3.7%** med / −8.6% mean) | +7.4% | 0.47 | **16.3–26.6** (`djxl` 54–85) |
+| `jpxl --effort fast` | 9 | +11.2% (vs `6dce0a3`: **−3.3%**) | +25.3% | **2.2–6.0** (`cjxl` 5.2–6.8) | **16.3–26.6** (`djxl` 54–85) |
 
-¹ *`diag_flowchart` lacked 4 overlapping curve points without extrapolation and
-is excluded from Track A BD-rate. Enabling `--text-routing` cuts UI/diagram
-bytes by **−57.4%** geometric mean across 8 UI/diagram targets (`0.4258×`) with
-0/12 photo false positives (Track D).*
+¹ *Pure-VarDCT `--bpp` curves without `--text-routing`; under `--quality`,
+default-on text/UI routing additionally cuts UI/diagram bytes by **−57.4%**
+geometric mean with 0/12 photo false positives. End-to-end CLI lossy decode
+(`jpxl decode`) jumped **3×–9×** to `16.3–26.6 MP/s` (~3.0–3.4× of `djxl` AVX2)
+with `287 MB` peak RSS on 11 MP (down from `561 MB`).*
 
-### Lossless compression (Modular vs `cjxl -d 0 -e 7`, 19 images, 199/199 exact)
+### Lossless compression (Modular vs `cjxl -d 0 -e 7`, 19 images, 38/38 exact)
 
 | Corpus | JPXL effort | Bytes vs `cjxl -d 0 -e 7` | Encode MP/s (4c EPYC) | Decode MP/s (4c EPYC)² |
 | --- | ---: | ---: | ---: | ---: |
-| Photos (`natural` + `difficult`, `n=5`) | 1 | +28.8% (`1.288×`) | 0.82 | 10.5–11.5 |
-| Photos (`natural` + `difficult`, `n=5`) | 7 | +6.2% (`1.062×`) | 0.19 | — |
-| UI & diagrams (`n=6`) | 7 | **−14.9%** (`0.851×`) | 0.54 | 10.6 |
-| Native 16-bit (`n=2`) | 7 | **−7.0%** (`0.930×`) | 0.13 | **7.28** (`djxl` 4.41) |
-| Expanded 8→16-bit (`n=2`) | 7 | **−16.1%** (`0.839×`) | 0.20 | — |
-| RGBA8 / RGBA16 (`n=2`) | 7 | **−13.2%** (`0.868×`) | 0.20 | — |
-| All 19 images (overall geomean) | 7 / 9 | **−7.2%** / **−8.6%** | 0.19 / 0.17 | — |
+| All 19 images (fast tier) | 1 | +54.3% (`1.543×`) | **4.28** (`cjxl` 3.82) | 10.5–11.3 |
+| Photos (`natural` + `difficult`, `n=5`) | 7 | +6.2% (`1.062×`) | 0.36 (med all) | 10.5–11.3 |
+| UI & diagrams (`n=6`) | 7 | **−14.9%** (`0.851×`) | — | 11.0 |
+| Native 16-bit (`n=2`) | 7 | **−7.0%** (`0.930×`) | — | **7.57** (`djxl` 4.52) |
+| Expanded 8→16-bit (`n=2`) | 7 | **−16.1%** (`0.839×`) | — | — |
+| RGBA8 / RGBA16 (`n=2`) | 7 | **−13.2%** (`0.868×`) | — | — |
+| All 19 images (overall geomean) | 7 | **−7.2%** (`0.9285×`) | 0.36 | — |
 
-² *End-to-end CLI decode throughput on JPXL lossless streams from Track F
+² *End-to-end CLI decode throughput on JPXL lossless streams from Track F-v2
 ABBA/BAAB pairs (4 physical EPYC cores, including PPM / PNG16 serialization).
-On 8-bit lossless and VarDCT streams, `djxl` remains substantially faster
-(55–89 MP/s vs 2.8–11.5 MP/s for `jpxl decode`); on 16-bit lossless PNG16
-output, `jpxl decode` is 1.67× faster than `djxl` on JPXL streams (`7.28` vs
-`4.41 MP/s`) and matches `djxl` on `cjxl` streams (`3.58` vs `3.51 MP/s`).*
-
-Honest note on remaining performance gaps (Track A & F): relative to the
-pre-remediation baseline `6dce0a3`, `jpxl-head fast` improved R-D density
-(−1.8% BD-rate), but `jpxl-head balanced` regressed on photographs (+12–15%
-BD-rate, 5–10× slower) and fixed-bpp / effort-1 encode throughput slowed
-1.7×–4.1× (leaving `cjxl -e 7` 2.0×–4.6× faster on fixed-rate VarDCT). Those
-regressions are tracked as explicit follow-up work rather than hidden behind
-older numbers.
+At effort 1, JPXL Modular encode (`4.2–4.7 MP/s` on 8-bit, `3.18 MP/s` on
+16-bit) beats `cjxl -d 0 -e 7` on 3 of 4 anchors (`0.48×–0.76×` wall). On
+16-bit lossless PNG16 decode, `jpxl decode` is **1.64× faster** than `djxl` on
+JPXL streams (`7.57` vs `4.52 MP/s`) and matches `djxl` on `cjxl` streams
+(`3.40` vs `3.42 MP/s`).*
 
 Two local reproduction entry points remain in-tree: `JPXL/tools/bench_vs_libjxl.sh`
 (portable, optional ZenJXL adapter under `.agent/scratch/`) and

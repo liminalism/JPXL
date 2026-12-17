@@ -39,17 +39,18 @@ Last reviewed: 2026-12-17.
 | K.4 | Splines rendering | Part 3 class | corpus `animation_spline`/`animation_spline_5` | Supported |
 | K.5 | Noise synthesis (`NoiseParameters` LUT, `XorShift128Plus`/`SplitMix64`, K.5.2 rendering) | Part 3 class | corpus `noise`/`noise_5` (peak 4.9e-5 vs 0.004), fixture 110, `e2e_noise.rs` | Supported in `kVarDCT` frames with `upsampling == 1`; `kModular`/LF/ref/upsampled noise refused |
 | L.2.2 | `kModular` pre-step for displayed `xyb_encoded` frame | Tolerance | corpus `bicycles`, `e2e_modular_displayed.rs` | Supported |
-| L.2 | XYB inverse, transfer functions incl. negative-branch behaviour | Tolerance | `color.rs` tests, fixture 63, corpus | Supported |
-| L.3 | `do_YCbCr` colour reconstruction in `kVarDCT` and `kModular` frames | Tolerance | corpus `bench_oriented_brg`/`_5`, `grayscale_jpeg`/`_5`, `cafe`/`_5`, `e2e_ycbcr.rs` | Supported |
-| Part 2 §8–9, Annex A | Box parser, `jxlc`/`jxlp`, `brob` Brotli decompression, `jbrd` lossless JPEG-1 reconstruction & recompression | Bit-exact framing & byte-exact JPEG-1 | `container` suite, `jpxl-jpeg`, `e2e_jpeg_reconstruct.rs`, `e2e_jpeg_recompress.rs`, `cli_jpeg.rs` (bidirectional vs `cjxl`/`djxl` v0.13.0) | Supported (1- and 3-component JPEGs: 4:4:4, 4:2:2, 4:4:0, 4:2:0; 4-component CMYK refused) |
-| — | Encoder, lossless Modular (gray/RGB/RGBA 8 & 16-bit; RCT / exact palette / Squeeze; multi-section; ANS + LZ77 + MA trees) | Exact samples | self + `djxl` + `jxl-oxide` + Track E 199/199 exact | Supported (beats `cjxl -d 0 -e 7` overall at efforts 5–9) |
-| — | Encoder, lossy VarDCT (RGB8/16, RGBA8/16, greyscale 8/16; DCT 8/16/32, CfL, AQ, clustering, Gaborish/EPF, perceptual `--quality` controller, opt-in `--text-routing` & `--perceptual-metric hybrid`) | Decoders agree within quantization; verified `ssimulacra2-jpxl-2` floor | `vardct_oracle.rs`, `vardct_roundtrip.rs`, `rate_loop.rs`, `cli_jpeg.rs`, Colab Tracks A–D | Supported |
+| L.2 | XYB inverse, transfer functions (sRGB, Rec.709, Linear, Gamma, BT.2100 PQ & HLG), gamut matrices (BT.2020/P3/sRGB), opt-in HDR display tone mapping (`Rec2408`/`Reinhard`/`Hable`) | Tolerance (as-stored default per Part 3 §4.1.2) | `color.rs`, `tone_map.rs`, `decode.rs` HDR tests, facade & CLI tests, corpus | Supported |
+| L.3 | `do_YCbCr` colour reconstruction in `kVarDCT` and `kModular` frames; direct 3-component non-YCbCr RGB VarDCT decode | Tolerance | corpus `bench_oriented_brg`/`_5`, `grayscale_jpeg`/`_5`, `cafe`/`_5`, `e2e_ycbcr.rs` (`adobe_rgb_vardct_pixel_decode_matches_djxl`) | Supported |
+| Part 2 §8–9, Annex A | Box parser, `jxlc`/`jxlp`, `brob` Brotli decompression, `jbrd` lossless JPEG-1 reconstruction & recompression | Bit-exact framing & byte-exact JPEG-1 | `container` suite, `jpxl-jpeg` (incl. 4-comp CMYK/YCCK roundtrip), `e2e_jpeg_reconstruct.rs`, `e2e_jpeg_recompress.rs`, `cli_jpeg.rs`, 180-JPEG bidirectional sweep (172/172 valid + 168/168 `cjxl->jpxl` byte-exact) | Supported (1- and 3-component JPEGs: YCbCr 4:4:4/4:2:2/4:4:0/4:2:0, redundant 2× sampling, 3-comp RGB, `0xFF` fill bytes; 4-comp CMYK normatively refused per 18181-1 VarDCT 3-channel limit, matching `cjxl`) |
+| — | Encoder, lossless Modular (gray/RGB/RGBA 8 & 16-bit; RCT / exact palette / Squeeze; multi-section; ANS + LZ77 + MA trees) | Exact samples | self + `djxl` + `jxl-oxide` + Track E/E-v2 100% exact | Supported (beats `cjxl -d 0 -e 7` by −7.2% at e7 and beats `cjxl -d 0 -e 7` speed at e1 on 3/4 anchors) |
+| — | Encoder, lossy VarDCT (RGB8/16, RGBA8/16, greyscale 8/16; DCT 8/16/32, CfL, AQ, clustering, Gaborish/EPF, perceptual `--quality` controller w/ 75-case `ssimulacra2-jpxl-2` predictor, default-on text routing, opt-in `--perceptual-metric hybrid`) | Decoders agree within quantization; verified `ssimulacra2-jpxl-2` floor | `vardct_oracle.rs`, `vardct_roundtrip.rs`, `rate_loop.rs`, `cli_jpeg.rs`, Colab Tracks A–D & A-v2/B-v2 (`Balanced` −0.6% vs `cjxl -e 7`) | Supported |
 
 Refused (typed `Unsupported`, never guessed): `lf_level > 1`, `kVarDCT` LF
 frames, noise combined with K.2 upsampling, noise in `kModular`/LF/ref-only
-frames, patches in non-displayed `kModular` frames, a `kVarDCT` frame that is
-neither `xyb_encoded` nor `do_YCbCr`, and 4-component CMYK JPEG-1
-recompression/reconstruction.
+frames, patches in non-displayed `kModular` frames, and 4-component CMYK/YCCK
+`jbrd` JPEG-1 recompression/reconstruction (normatively impossible in 18181-1
+3-channel VarDCT; `jpxl-jpeg` itself round-trips 4-component CMYK/YCCK JPEGs
+byte-exactly).
 
 ## Official conformance corpus
 
