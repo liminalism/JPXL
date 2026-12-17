@@ -58,7 +58,7 @@ use crate::vardct::features;
 use crate::vardct::geometry::VardctGeometry;
 use crate::vardct::headers::{
     FLAG_NOISE, FLAG_PATCHES, FLAG_SKIP_ADAPTIVE_LF_SMOOTHING, FLAG_SPLINES,
-    VARDCT_GROUP_SIZE_SHIFT, VardctFrameHeaderSpec, write_image_headers_full,
+    VARDCT_GROUP_SIZE_SHIFT, VardctFrameHeaderSpec, write_image_headers_full_with_colour,
     write_vardct_frame_header,
 };
 use crate::vardct::ids::{ClusterId, LfGroupId, PreContextId};
@@ -395,13 +395,14 @@ fn emit_codestream_mode_inner(
         .iter()
         .flat_map(|group| (0..3).flat_map(|c| group.lf.plane(c).unwrap_or(&[])))
         .all(|&sample| i16::try_from(sample).is_ok());
-    write_image_headers_full(
+    write_image_headers_full_with_colour(
         &mut w,
         img_w,
         img_h,
         inner.spatial.frame.bits_per_sample,
         lf_fits_16bit,
         extra_channels,
+        ext.is_some_and(|e| e.greyscale),
     )?;
     // F.1: every frame starts on a byte boundary, so this division is exact.
     w.zero_pad_to_byte();

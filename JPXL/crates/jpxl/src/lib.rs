@@ -496,15 +496,35 @@ enum PerceptualSource<'a> {
         /// Linear-light RGB samples.
         rgb: &'a [f32],
     },
+    /// 8-bit sRGB greyscale.
+    Gray8 {
+        /// Width in samples.
+        width: u32,
+        /// Height in samples.
+        height: u32,
+        /// Greyscale samples.
+        gray: &'a [u8],
+    },
+    /// High-precision sRGB greyscale (`1..=16` bits per sample).
+    Gray16 {
+        /// Width in samples.
+        width: u32,
+        /// Height in samples.
+        height: u32,
+        /// Greyscale samples.
+        gray: &'a [u16],
+        /// Bits per sample, `1..=16`.
+        bits_per_sample: u32,
+    },
 }
 
 impl PerceptualSource<'_> {
     /// `(width, height, bits_per_sample)`.
     const fn dimensions(&self) -> (u32, u32, u32) {
         match *self {
-            Self::Rgb8 { width, height, .. } | Self::Rgba8 { width, height, .. } => {
-                (width, height, 8)
-            }
+            Self::Rgb8 { width, height, .. }
+            | Self::Rgba8 { width, height, .. }
+            | Self::Gray8 { width, height, .. } => (width, height, 8),
             Self::Rgb16 {
                 width,
                 height,
@@ -512,6 +532,12 @@ impl PerceptualSource<'_> {
                 ..
             }
             | Self::Rgba16 {
+                width,
+                height,
+                bits_per_sample,
+                ..
+            }
+            | Self::Gray16 {
                 width,
                 height,
                 bits_per_sample,
@@ -1121,20 +1147,58 @@ impl Encoder {
         }
     }
 
-    /// Encode 8-bit greyscale samples losslessly.
-    ///
-    /// The current VarDCT policy is RGB-only, so a lossy encoder returns a
-    /// clear error instead of silently expanding greyscale to RGB.
+    /// Encode 8-bit greyscale samples (lossless Modular or lossy VarDCT
+    /// signalling `ColourSpace::kGrey`).
     pub fn encode_gray8(&self, width: u32, height: u32, gray: &[u8]) -> Result<Vec<u8>> {
-        if matches!(self.mode, Mode::Lossy(_)) {
-            return Err(Error::InvalidOption(
-                "lossy VarDCT currently requires RGB input; use lossless mode for greyscale",
-            ));
-        }
-        self.encode_lossless(width, height, 1, 8, gray)
+        Ok(self.encode_gray8_reported(width, height, gray)?.0)
     }
 
-    /// Encode high-precision greyscale samples losslessly.
+    /// Encode 8-bit greyscale samples, reporting how the encode resolved.
+    pub fn encode_gray8_reported(
+        &self,
+        width: u32,
+        height: u32,
+        gray: &[u8],
+    ) -> Result<(Vec<u8>, EncodeReport)> {
+        self.require_srgb_for_lossy()?;
+        match self.mode {
+            Mode::Lossless => {
+                let bytes = self.encode_lossless(width, height, 1, 8, gray)?;
+                Ok((bytes, EncodeReport::Lossless))
+            }
+            Mode::Lossy(LossyTarget::Rate(target)) => {
+                let mut request = self.lossy_request(target);
+                request.bits_per_sample = 8;
+                let outcome = jpxl_encode_policy::encode_gray8_to_target(
+                    width, height, gray, &request, target,
+                )?;
+                let report = EncodeReport::Rate(rate_summary(&outcome));
+                let bytes = self.finish(outcome.codestream, 8);
+                Ok((bytes, report))
+            }
+            Mode::Lossy(LossyTarget::Perceptual(target)) => self.perceptual_encode(
+                target,
+                PerceptualSource::Gray8 {
+                    width,
+                    height,
+                    gray,
+                },
+                || self.encode_lossless(width, height, 1, 8, gray),
+            ),
+            Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
+                let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
+                self.apply_lossy_options(&mut request);
+                request.bits_per_sample = 8;
+                let bytes = jpxl_encode_policy::encode_gray8_vardct(width, height, gray, &request)?;
+                let wrapped = self.finish(bytes, 8);
+                let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
+                Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
+            }
+        }
+    }
+
+    /// Encode high-precision greyscale samples (`1..=16` bits each, lossless
+    /// Modular or lossy VarDCT signalling `ColourSpace::kGrey`).
     pub fn encode_gray16(
         &self,
         width: u32,
@@ -1142,12 +1206,64 @@ impl Encoder {
         bits_per_sample: u32,
         gray: &[u16],
     ) -> Result<Vec<u8>> {
-        if matches!(self.mode, Mode::Lossy(_)) {
-            return Err(Error::InvalidOption(
-                "lossy VarDCT currently requires RGB input; use lossless mode for greyscale",
-            ));
+        Ok(self
+            .encode_gray16_reported(width, height, bits_per_sample, gray)?
+            .0)
+    }
+
+    /// Encode high-precision greyscale samples, reporting how the encode resolved.
+    pub fn encode_gray16_reported(
+        &self,
+        width: u32,
+        height: u32,
+        bits_per_sample: u32,
+        gray: &[u16],
+    ) -> Result<(Vec<u8>, EncodeReport)> {
+        self.require_srgb_for_lossy()?;
+        match self.mode {
+            Mode::Lossless => {
+                let bytes = self.encode_lossless(width, height, 1, bits_per_sample, gray)?;
+                Ok((bytes, EncodeReport::Lossless))
+            }
+            Mode::Lossy(LossyTarget::Rate(target)) => {
+                let request = self.lossy_request(target);
+                let outcome = jpxl_encode_policy::encode_gray16_to_target(
+                    width,
+                    height,
+                    gray,
+                    bits_per_sample,
+                    &request,
+                    target,
+                )?;
+                let report = EncodeReport::Rate(rate_summary(&outcome));
+                let bytes = self.finish(outcome.codestream, bits_per_sample);
+                Ok((bytes, report))
+            }
+            Mode::Lossy(LossyTarget::Perceptual(target)) => self.perceptual_encode(
+                target,
+                PerceptualSource::Gray16 {
+                    width,
+                    height,
+                    gray,
+                    bits_per_sample,
+                },
+                || self.encode_lossless(width, height, 1, bits_per_sample, gray),
+            ),
+            Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
+                let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
+                self.apply_lossy_options(&mut request);
+                let bytes = jpxl_encode_policy::encode_gray16_vardct(
+                    width,
+                    height,
+                    gray,
+                    bits_per_sample,
+                    &request,
+                )?;
+                let wrapped = self.finish(bytes, bits_per_sample);
+                let count = u64::try_from(wrapped.len()).unwrap_or(u64::MAX);
+                Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
+            }
         }
-        self.encode_lossless(width, height, 1, bits_per_sample, gray)
     }
 
     /// The perceptual path: score 100 routes to the lossless encoder, a frame
@@ -1282,6 +1398,34 @@ impl Encoder {
                     .collect();
                 jpxl_encode_policy::content_class::classify_srgb16(width, height, &srgb16, 16)
             }
+            PerceptualSource::Gray8 {
+                width,
+                height,
+                gray,
+            } => {
+                let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+                for &g in gray {
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+                jpxl_encode_policy::content_class::classify_srgb8(width, height, &rgb)
+            }
+            PerceptualSource::Gray16 {
+                width,
+                height,
+                gray,
+                bits_per_sample,
+            } => {
+                let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+                for &g in gray {
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+                jpxl_encode_policy::content_class::classify_srgb16(
+                    width,
+                    height,
+                    &rgb,
+                    bits_per_sample,
+                )
+            }
         };
         let executor = request.resources.executor();
         let (raw_frame, evaluator) = match source {
@@ -1393,6 +1537,60 @@ impl Encoder {
                         width,
                         height,
                         eval_planes,
+                        &executor,
+                    )
+                    .map_err(|_| {
+                        Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                    })?,
+                )
+            }
+            PerceptualSource::Gray8 {
+                width,
+                height,
+                gray,
+            } => {
+                let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+                for &g in gray {
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+                (
+                    jpxl_encode_policy::PreparedFrame::from_gray8_with(
+                        width,
+                        height,
+                        gray,
+                        Some(&executor),
+                    )?,
+                    jpxl_perceptual::PlanRenderEvaluator::from_srgb8(
+                        width, height, &rgb, &executor,
+                    )
+                    .map_err(|_| {
+                        Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                    })?,
+                )
+            }
+            PerceptualSource::Gray16 {
+                width,
+                height,
+                gray,
+                bits_per_sample,
+            } => {
+                let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+                for &g in gray {
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+                (
+                    jpxl_encode_policy::PreparedFrame::from_gray16_with(
+                        width,
+                        height,
+                        gray,
+                        bits_per_sample,
+                        Some(&executor),
+                    )?,
+                    jpxl_perceptual::PlanRenderEvaluator::from_srgb16(
+                        width,
+                        height,
+                        &rgb,
+                        bits_per_sample,
                         &executor,
                     )
                     .map_err(|_| {
@@ -1591,7 +1789,9 @@ impl Encoder {
             }
             PerceptualSource::LinearRgbF32 { .. }
             | PerceptualSource::Rgba8 { .. }
-            | PerceptualSource::Rgba16 { .. } => return None,
+            | PerceptualSource::Rgba16 { .. }
+            | PerceptualSource::Gray8 { .. }
+            | PerceptualSource::Gray16 { .. } => return None,
         };
         let histogram = ColourHistogram::build(&rgb8, ROUTE_MAX_COLOURS)?;
         let over_cap = |bytes: usize| byte_cap.is_some_and(|cap| bytes >= cap);
@@ -2079,5 +2279,48 @@ mod tests {
         assert_eq!(decoded.colour_bits_per_sample(), 32);
         let floats = decoded.float_planes.expect("float planes");
         assert_eq!(floats.len(), 3);
+    }
+
+    #[test]
+    fn lossy_gray8_and_gray16_roundtrip_as_single_channel_greyscale() {
+        let (w, h) = (64u32, 64u32);
+        let gray8: Vec<u8> = (0..(w * h))
+            .map(|i| u8::try_from(((i % w) * 3 + (i / w) * 2) % 256).unwrap_or(0))
+            .collect();
+        let (cs8, rep8) = Encoder::new()
+            .with_effort(Effort::Fast)
+            .with_quality(80.0)
+            .expect("quality")
+            .with_threads(1)
+            .expect("threads")
+            .encode_gray8_reported(w, h, &gray8)
+            .expect("lossy gray8");
+        assert!(matches!(rep8, EncodeReport::Perceptual(_)));
+        let dec8 = decode(&cs8).expect("decode lossy gray8");
+        assert_eq!(
+            (dec8.width, dec8.height, dec8.num_colour_channels),
+            (w, h, 1)
+        );
+        assert_eq!(dec8.planes.len(), 1);
+
+        let gray16: Vec<u16> = gray8.iter().map(|&g| u16::from(g) * 257).collect();
+        let cs16 = Encoder::new()
+            .with_effort(Effort::Fast)
+            .with_target_bpp(1.5)
+            .expect("bpp")
+            .with_threads(1)
+            .expect("threads")
+            .encode_gray16(w, h, 16, &gray16)
+            .expect("lossy gray16");
+        let dec16 = decode(&cs16).expect("decode lossy gray16");
+        assert_eq!(
+            (
+                dec16.width,
+                dec16.height,
+                dec16.num_colour_channels,
+                dec16.colour_bits_per_sample()
+            ),
+            (w, h, 1, 16)
+        );
     }
 }

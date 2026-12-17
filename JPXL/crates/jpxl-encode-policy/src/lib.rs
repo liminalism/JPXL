@@ -1228,6 +1228,7 @@ fn build_pixel_plan(
             } else {
                 None
             },
+            greyscale: frame.is_greyscale_output(),
         };
         pixel_plan = pixel_plan.with_extensions(ext);
     }
@@ -7316,6 +7317,98 @@ pub fn encode_srgb16_vardct(
     resolved.b_qm_scale = request.effective_b_qm_scale();
     resolved.x_qm_scale = request.effective_x_qm_scale();
     let frame = PreparedFrame::from_srgb16(width, height, rgb, bits_per_sample)?;
+    let plan = plan_frame(&frame, &resolved)?;
+    Ok(jpxl_encode::vardct::write_codestream_with(
+        &plan,
+        resolved.resources,
+    )?)
+}
+
+/// Encodes 8-bit sRGB greyscale samples to a byte or bits-per-pixel target
+/// (lossy VarDCT signalling `ColourSpace::kGrey`).
+pub fn encode_gray8_to_target(
+    width: u32,
+    height: u32,
+    gray: &[u8],
+    request: &EncodeRequest,
+    target: RateTarget,
+) -> Result<RateOutcome> {
+    let mut resolved = *request;
+    resolved.bits_per_sample = 8;
+    resolved.b_qm_scale = request.effective_b_qm_scale();
+    resolved.x_qm_scale = request.effective_x_qm_scale();
+    let executor = resolved.resources.executor();
+    let raw_frame = PreparedFrame::from_gray8_with(width, height, gray, Some(&executor))?;
+    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze(&frame);
+    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+}
+
+/// Encodes 8-bit sRGB greyscale samples as a naked kVarDCT codestream
+/// signalling `ColourSpace::kGrey`.
+pub fn encode_gray8_vardct(
+    width: u32,
+    height: u32,
+    gray: &[u8],
+    request: &EncodeRequest,
+) -> Result<Vec<u8>> {
+    if let Some(target) = request.target {
+        return Ok(encode_gray8_to_target(width, height, gray, request, target)?.codestream);
+    }
+    let mut resolved = *request;
+    resolved.bits_per_sample = 8;
+    resolved.b_qm_scale = request.effective_b_qm_scale();
+    resolved.x_qm_scale = request.effective_x_qm_scale();
+    let frame = PreparedFrame::from_gray8(width, height, gray)?;
+    let plan = plan_frame(&frame, &resolved)?;
+    Ok(jpxl_encode::vardct::write_codestream_with(
+        &plan,
+        resolved.resources,
+    )?)
+}
+
+/// Encodes `1..=16`-bit sRGB greyscale samples to a byte or bits-per-pixel target
+/// (lossy VarDCT signalling `ColourSpace::kGrey`).
+pub fn encode_gray16_to_target(
+    width: u32,
+    height: u32,
+    gray: &[u16],
+    bits_per_sample: u32,
+    request: &EncodeRequest,
+    target: RateTarget,
+) -> Result<RateOutcome> {
+    let mut resolved = *request;
+    resolved.bits_per_sample = bits_per_sample;
+    resolved.b_qm_scale = request.effective_b_qm_scale();
+    resolved.x_qm_scale = request.effective_x_qm_scale();
+    let executor = resolved.resources.executor();
+    let raw_frame =
+        PreparedFrame::from_gray16_with(width, height, gray, bits_per_sample, Some(&executor))?;
+    let frame = preprocess_frame_for_request(&raw_frame, &resolved)?;
+    let atlas = AnalysisAtlas::analyze(&frame);
+    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+}
+
+/// Encodes `1..=16`-bit sRGB greyscale samples as a naked kVarDCT codestream
+/// signalling `ColourSpace::kGrey`.
+pub fn encode_gray16_vardct(
+    width: u32,
+    height: u32,
+    gray: &[u16],
+    bits_per_sample: u32,
+    request: &EncodeRequest,
+) -> Result<Vec<u8>> {
+    if let Some(target) = request.target {
+        return Ok(
+            encode_gray16_to_target(width, height, gray, bits_per_sample, request, target)?
+                .codestream,
+        );
+    }
+    let mut resolved = *request;
+    resolved.bits_per_sample = bits_per_sample;
+    resolved.b_qm_scale = request.effective_b_qm_scale();
+    resolved.x_qm_scale = request.effective_x_qm_scale();
+    let frame = PreparedFrame::from_gray16(width, height, gray, bits_per_sample)?;
     let plan = plan_frame(&frame, &resolved)?;
     Ok(jpxl_encode::vardct::write_codestream_with(
         &plan,

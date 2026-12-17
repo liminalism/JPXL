@@ -142,8 +142,7 @@ pub fn decode_input(
                     .filter_map(|pixel| pixel.first().copied())
                     .collect();
                 from_u8(width, height, 1, gray)
-            } else {
-                let bg = background.ok_or_else(transparency_message)?;
+            } else if let Some(bg) = background {
                 let mut rgb = Vec::with_capacity(raw.len() / 2 * 3);
                 for pixel in raw.chunks_exact(2) {
                     let [gray, alpha] = pixel else { continue };
@@ -154,12 +153,26 @@ pub fn decode_input(
                     ]);
                 }
                 from_u8(width, height, 3, rgb)
+            } else {
+                let mut rgba = Vec::with_capacity(raw.len() * 2);
+                for pixel in raw.chunks_exact(2) {
+                    let [gray, alpha] = pixel else { continue };
+                    rgba.extend_from_slice(&[*gray, *gray, *gray, *alpha]);
+                }
+                from_u8(width, height, 4, rgba)
             }
         }
         DynamicImage::ImageRgba8(buffer) => {
             let raw = buffer.into_raw();
-            let rgb = rgba8_to_rgb(&raw, background)?;
-            from_u8(width, height, 3, rgb)
+            if alpha_is_opaque(&raw, 4, u8::MAX) {
+                let rgb = rgba8_to_rgb(&raw, None)?;
+                from_u8(width, height, 3, rgb)
+            } else if let Some(bg) = background {
+                let rgb = rgba8_to_rgb(&raw, Some(bg))?;
+                from_u8(width, height, 3, rgb)
+            } else {
+                from_u8(width, height, 4, raw)
+            }
         }
         DynamicImage::ImageLumaA16(buffer) => {
             let raw = buffer.into_raw();
@@ -169,8 +182,7 @@ pub fn decode_input(
                     .filter_map(|pixel| pixel.first().copied())
                     .collect();
                 from_u16(width, height, 1, 16, gray)
-            } else {
-                let bg = background.ok_or_else(transparency_message)?;
+            } else if let Some(bg) = background {
                 let bg = bg.map(|channel| u16::from(channel) * 257);
                 let mut rgb = Vec::with_capacity(raw.len() / 2 * 3);
                 for pixel in raw.chunks_exact(2) {
@@ -182,12 +194,26 @@ pub fn decode_input(
                     ]);
                 }
                 from_u16(width, height, 3, 16, rgb)
+            } else {
+                let mut rgba = Vec::with_capacity(raw.len() * 2);
+                for pixel in raw.chunks_exact(2) {
+                    let [gray, alpha] = pixel else { continue };
+                    rgba.extend_from_slice(&[*gray, *gray, *gray, *alpha]);
+                }
+                from_u16(width, height, 4, 16, rgba)
             }
         }
         DynamicImage::ImageRgba16(buffer) => {
             let raw = buffer.into_raw();
-            let rgb = rgba16_to_rgb(&raw, background)?;
-            from_u16(width, height, 3, 16, rgb)
+            if alpha_is_opaque(&raw, 4, u16::MAX) {
+                let rgb = rgba16_to_rgb(&raw, None)?;
+                from_u16(width, height, 3, 16, rgb)
+            } else if let Some(bg) = background {
+                let rgb = rgba16_to_rgb(&raw, Some(bg))?;
+                from_u16(width, height, 3, 16, rgb)
+            } else {
+                from_u16(width, height, 4, 16, raw)
+            }
         }
         other => {
             // HDR/float formats are normalised by image's documented dynamic
@@ -680,14 +706,19 @@ mod tests {
     }
 
     #[test]
-    fn transparent_input_requires_an_explicit_background() {
+    fn transparent_input_preserves_alpha_by_default_and_flattens_with_background() {
         let source = DynamicImage::ImageRgba8(
             ImageBuffer::from_raw(1, 1, vec![255, 0, 0, 128]).expect("shape"),
         );
         let mut bytes = Cursor::new(Vec::new());
         source.write_to(&mut bytes, ImageFormat::Png).expect("png");
-        assert!(decode_input(bytes.get_ref(), None).is_err());
-        let image = decode_input(bytes.get_ref(), Some([0, 0, 0])).expect("flatten");
-        assert_eq!(image.planes().first(), Some(&vec![128]));
+        let preserved = decode_input(bytes.get_ref(), None).expect("preserve alpha");
+        assert_eq!(preserved.num_channels(), 4);
+        assert_eq!(preserved.planes().first(), Some(&vec![255]));
+        assert_eq!(preserved.planes().get(3), Some(&vec![128]));
+
+        let flattened = decode_input(bytes.get_ref(), Some([0, 0, 0])).expect("flatten");
+        assert_eq!(flattened.num_channels(), 3);
+        assert_eq!(flattened.planes().first(), Some(&vec![128]));
     }
 }

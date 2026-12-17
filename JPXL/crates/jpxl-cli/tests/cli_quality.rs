@@ -239,3 +239,132 @@ fn global_scale_encodes() {
     let info = run(&["info", output.to_str().expect("utf8 path")]);
     assert_eq!(info.status.code(), Some(0), "output is a JPEG XL stream");
 }
+
+#[test]
+fn perceptual_metric_hybrid_and_compare_report_ringing() {
+    let (input, output) = fixture("hybrid_metric", 64, 64);
+    let out = encode(
+        &input,
+        &output,
+        &[
+            "--effort",
+            "fast",
+            "--quality",
+            "75",
+            "--perceptual-metric",
+            "hybrid",
+            "--threads",
+            "1",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("metric=jpxl-hybrid-perceptual-1"),
+        "expected hybrid metric version: {stdout}"
+    );
+
+    let decoded = input.with_file_name("dec.ppm");
+    let dec = run(&[
+        "decode",
+        output.to_str().expect("utf8"),
+        decoded.to_str().expect("utf8"),
+    ]);
+    assert_eq!(dec.status.code(), Some(0), "decode hybrid jxl");
+
+    let cmp = run(&[
+        "compare",
+        input.to_str().expect("utf8"),
+        decoded.to_str().expect("utf8"),
+    ]);
+    assert_eq!(cmp.status.code(), Some(0), "compare outputs");
+    let cmp_out = String::from_utf8_lossy(&cmp.stdout);
+    assert!(
+        cmp_out.contains("hybrid_jpxl=")
+            && cmp_out.contains("hybrid_jpxl_version=jpxl-hybrid-perceptual-1")
+            && cmp_out.contains("ringing_l8="),
+        "compare should report hybrid and ringing: {cmp_out}"
+    );
+}
+
+#[test]
+fn lossy_greyscale_pgm_and_transparent_rgba_png_encode_via_cli() {
+    let dir = std::env::temp_dir().join(format!("jpxl_cli_gray_rgba_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 1. 64x64 P5 PGM -> lossy VarDCT greyscale.
+    let pgm_path = dir.join("gray.pgm");
+    let pgm_jxl = dir.join("gray.jxl");
+    let mut pgm = b"P5\n64 64\n255\n".to_vec();
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            pgm.push(u8::try_from((x * 3 + y * 2) % 256).unwrap_or(0));
+        }
+    }
+    std::fs::write(&pgm_path, &pgm).expect("write pgm");
+    let out = encode(
+        &pgm_path,
+        &pgm_jxl,
+        &["--effort", "fast", "--quality", "80", "--threads", "1"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "greyscale lossy failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let jxl_bytes = std::fs::read(&pgm_jxl).expect("read gray jxl");
+    let decoded = jpxl::decode(&jxl_bytes).expect("decode gray jxl");
+    assert_eq!(
+        (decoded.width, decoded.height, decoded.num_colour_channels),
+        (64, 64, 1)
+    );
+
+    // 2. 64x64 RGBA8 PNG with transparency -> preserved by default in both lossless & lossy.
+    let png_path = dir.join("alpha.png");
+    let png_jxl = dir.join("alpha.jxl");
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            rgba.extend_from_slice(&[
+                u8::try_from((x * 4) % 256).unwrap_or(0),
+                u8::try_from((y * 4) % 256).unwrap_or(0),
+                128,
+                u8::try_from(((x + y) * 2) % 256).unwrap_or(0),
+            ]);
+        }
+    }
+    // Encode an uncompressed minimal PNG via `jpxl decode` roundtrip? No: write via `jpxl::Encoder` -> `jpxl decode alpha.jxl alpha.png`!
+    let seed_jxl = dir.join("seed_alpha.jxl");
+    let seed_bytes = jpxl::Encoder::new()
+        .encode_rgba8(64, 64, &rgba)
+        .expect("seed rgba");
+    std::fs::write(&seed_jxl, &seed_bytes).expect("write seed");
+    let dec_png = run(&[
+        "decode",
+        seed_jxl.to_str().expect("utf8"),
+        png_path.to_str().expect("utf8"),
+    ]);
+    assert_eq!(dec_png.status.code(), Some(0), "decode seed alpha png");
+
+    let enc_lossy = encode(
+        &png_path,
+        &png_jxl,
+        &["--effort", "fast", "--quality", "75", "--threads", "1"],
+    );
+    assert_eq!(
+        enc_lossy.status.code(),
+        Some(0),
+        "rgba lossy failed: {}",
+        String::from_utf8_lossy(&enc_lossy.stderr)
+    );
+    let alpha_jxl_bytes = std::fs::read(&png_jxl).expect("read alpha jxl");
+    let dec_alpha = jpxl::decode(&alpha_jxl_bytes).expect("decode alpha jxl");
+    assert_eq!(dec_alpha.planes.len(), 4, "alpha plane preserved");
+    assert_eq!(dec_alpha.num_colour_channels, 3);
+}

@@ -1648,29 +1648,13 @@ fn check_supported_modular(
             "18181-1 K.4",
         ));
     }
-    if header.do_ycbcr {
-        // L.3 is wired only into the kVarDCT tail (`ycbcr_to_rgb` in
-        // `vardct::render`); nothing available emits a do_YCbCr kModular
-        // frame to test the same conversion on raw integers.
+    if header.do_ycbcr && header.jpeg_upsampling != [0, 0, 0] {
         return Err(unsupported(
-            "do_YCbCr colour reconstruction in a kModular frame",
-            "18181-1 L.3",
+            "chroma subsampling in a kModular frame",
+            "18181-1 J.2",
         ));
     }
-    // K.2 produces fractional samples, and a kModular frame's output is its
-    // integers — there is no float stage to put them in. Upsampling one would
-    // mean building the whole float pipeline the kVarDCT path already has.
-    if header.upsampling != 1 {
-        return Err(unsupported("upsampling in a kModular frame", "18181-1 K.2"));
-    }
-    if header.ec_upsampling.iter().any(|&f| f != 1)
-        || metadata.ec_info.iter().any(|info| info.dim_shift != 0)
-    {
-        return Err(unsupported(
-            "a subsampled extra channel in a kModular frame",
-            "18181-1 K.2",
-        ));
-    }
+    check_supported_extra_channels(header, metadata)?;
     if header.flags.use_lf_frame() {
         // G.2.2's substitution is defined against the `LF coefficients` row of
         // Table G.3, which only exists for `encoding == kVarDCT`. A kModular
@@ -1802,7 +1786,19 @@ fn decode_frame(
         limits,
         guard,
     )?;
-    if !header.flags.patches() && !header.flags.splines() && !headers.metadata.xyb_encoded {
+    let needs_ec_upsample = header.ec_upsampling.iter().any(|&f| f != 1)
+        || headers
+            .metadata
+            .ec_info
+            .iter()
+            .any(|info| info.dim_shift != 0);
+    if !header.flags.patches()
+        && !header.flags.splines()
+        && !headers.metadata.xyb_encoded
+        && !header.do_ycbcr
+        && header.upsampling == 1
+        && !needs_ec_upsample
+    {
         // The ordinary lossless-modular path: no float stage needed, no
         // rounding introduced. Unchanged from before this wave.
         return Ok(image);
@@ -1862,9 +1858,14 @@ fn modular_displayed_pipeline(
             "18181-1 J",
         ));
     }
-    if image.num_colour_channels != 3 {
+    if image.num_colour_channels != 3
+        && (metadata.xyb_encoded
+            || header.do_ycbcr
+            || header.flags.patches()
+            || header.flags.splines())
+    {
         return Err(unsupported(
-            "a non-RGB displayed kModular frame with xyb_encoded or patches",
+            "a non-RGB displayed kModular frame with xyb_encoded, do_YCbCr, patches, or splines",
             "18181-1 L.2",
         ));
     }
@@ -1872,20 +1873,43 @@ fn modular_displayed_pipeline(
     let mut planes = render::ColourPlanes::zeros(width, height, guard)?;
     planes.planes = if metadata.xyb_encoded {
         xyb_from_modular(&image, lf_dequant, metadata)?
+    } else if image.num_colour_channels == 1 {
+        let plane = image
+            .planes
+            .first()
+            .ok_or_else(|| unsupported("a missing colour plane", "18181-1 L.1"))?;
+        let max = plane.max_value() as f32;
+        let grey: Vec<f32> = plane.samples.iter().map(|&v| v as f32 / max).collect();
+        [grey.clone(), grey.clone(), grey]
     } else {
-        // L.1: not xyb_encoded means the samples are already in the
-        // signalled colour encoding — no colour transform at all.
+        // L.1 / L.3: non-XYB modular colour samples are interpreted per BitDepth
+        // directly (R, G, B or Cb, Y, Cr).
         normalized_rgb_planes(&image, "18181-1 L.1")?
     };
 
+    let weights = upsampling_weights(metadata);
+    upsample_colour(&mut planes, geometry, &weights, guard)?;
+
+    let (out_width, out_height) = (geometry.upsampled_width(), geometry.upsampled_height());
     let num_extra = metadata.num_extra();
-    let mut extra = crate::vardct::render::ExtraPlanes::zeros(width, height, num_extra, guard)?;
-    for (c, plane) in image.planes.iter().skip(3).take(num_extra).enumerate() {
+    let mut extra =
+        crate::vardct::render::ExtraPlanes::zeros(out_width, out_height, num_extra, guard)?;
+    let target = PlaneDims::new(out_width as usize, out_height as usize);
+    for (c, plane) in image
+        .planes
+        .iter()
+        .skip(image.num_colour_channels)
+        .take(num_extra)
+        .enumerate()
+    {
         let max = plane.max_value() as f32;
+        let src_dims = PlaneDims::new(plane.width as usize, plane.height as usize);
+        let samples: Vec<f32> = plane.samples.iter().map(|&v| v as f32 / max).collect();
+        let factor = ec_total_upsampling(header, metadata, c)?;
+        let upsampled =
+            crate::frame::upsample_plane(&samples, src_dims, factor, target, &weights, guard)?;
         if let Some(dst) = extra.planes.get_mut(c) {
-            for (slot, &v) in dst.iter_mut().zip(&plane.samples) {
-                *slot = v as f32 / max;
-            }
+            dst.copy_from_slice(&upsampled);
         }
     }
 
@@ -1900,7 +1924,9 @@ fn modular_displayed_pipeline(
         )?;
     }
 
-    if metadata.xyb_encoded {
+    if header.do_ycbcr {
+        render::ycbcr_to_rgb(&mut planes);
+    } else if metadata.xyb_encoded {
         render::to_linear_srgb(&mut planes, &opsin_inverse(metadata));
         apply_transfer_function(&mut planes, metadata)?;
     }

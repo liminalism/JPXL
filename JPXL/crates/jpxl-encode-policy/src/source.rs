@@ -93,6 +93,9 @@ pub struct PreparedFrame {
     xyb: XybPlanes,
     intensity_target: f32,
     grayscale: bool,
+    /// Whether the image header should declare `ColourSpace::kGrey` (18181-1 E.2)
+    /// so decoders output a single greyscale channel rather than 3-channel RGB.
+    greyscale_output: bool,
     /// Structure statistics attached at preparation by callers that read
     /// the 8-bit samples (see [`crate::preanalysis`]); `None` otherwise.
     preanalysis: Option<crate::preanalysis::PreanalysisFeatures>,
@@ -180,6 +183,7 @@ impl PreparedFrame {
             },
             intensity_target: jpxl_core::color::NOMINAL_INTENSITY_TARGET,
             grayscale,
+            greyscale_output: false,
             preanalysis,
             extra_alpha: None,
             upsampled_size: None,
@@ -231,6 +235,7 @@ impl PreparedFrame {
             },
             intensity_target: jpxl_core::color::NOMINAL_INTENSITY_TARGET,
             grayscale,
+            greyscale_output: false,
             preanalysis: None,
             extra_alpha: None,
             upsampled_size: None,
@@ -537,6 +542,7 @@ impl PreparedFrame {
             },
             intensity_target: jpxl_core::color::NOMINAL_INTENSITY_TARGET,
             grayscale,
+            greyscale_output: false,
             preanalysis: None,
             extra_alpha: None,
             upsampled_size: None,
@@ -621,6 +627,7 @@ impl PreparedFrame {
             },
             intensity_target: self.intensity_target,
             grayscale: self.grayscale,
+            greyscale_output: self.greyscale_output,
             preanalysis: self.preanalysis,
             extra_alpha: self.extra_alpha.clone(),
             upsampled_size: self.upsampled_size,
@@ -795,6 +802,7 @@ impl PreparedFrame {
             },
             intensity_target: self.intensity_target,
             grayscale: self.grayscale,
+            greyscale_output: self.greyscale_output,
             preanalysis: None,
             extra_alpha: ds_alpha,
             upsampled_size: Some((full_w, full_h)),
@@ -873,7 +881,88 @@ impl PreparedFrame {
         self.noise_params
     }
 
-    /// Whether any Annex K / extra-channel extension is active on this frame.
+    /// Whether the source was explicitly greyscale and should emit `ColourSpace::kGrey`.
+    #[must_use]
+    pub const fn is_greyscale_output(&self) -> bool {
+        self.greyscale_output
+    }
+
+    /// Converts 8-bit sRGB greyscale samples to XYB and marks the frame for
+    /// `ColourSpace::kGrey` output.
+    pub fn from_gray8(width: u32, height: u32, gray: &[u8]) -> Result<Self> {
+        Self::from_gray8_with(width, height, gray, None)
+    }
+
+    /// [`Self::from_gray8`], spreading colour conversion over `executor`.
+    pub fn from_gray8_with(
+        width: u32,
+        height: u32,
+        gray: &[u8],
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(PolicyError::Unsupported {
+                what: "a zero frame dimension",
+            });
+        }
+        let expected = u64::from(width) * u64::from(height);
+        let found = gray.len() as u64;
+        if found != expected {
+            return Err(PolicyError::SampleCountMismatch { expected, found });
+        }
+        let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+        for &g in gray {
+            rgb.extend_from_slice(&[g, g, g]);
+        }
+        let mut frame = Self::from_srgb8_with(width, height, &rgb, executor)?;
+        frame.greyscale_output = true;
+        Ok(frame)
+    }
+
+    /// Converts `1..=16`-bit sRGB greyscale samples to XYB and marks the frame
+    /// for `ColourSpace::kGrey` output.
+    pub fn from_gray16(
+        width: u32,
+        height: u32,
+        gray: &[u16],
+        bits_per_sample: u32,
+    ) -> Result<Self> {
+        Self::from_gray16_with(width, height, gray, bits_per_sample, None)
+    }
+
+    /// [`Self::from_gray16`], spreading colour conversion over `executor`.
+    pub fn from_gray16_with(
+        width: u32,
+        height: u32,
+        gray: &[u16],
+        bits_per_sample: u32,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(PolicyError::Unsupported {
+                what: "a zero frame dimension",
+            });
+        }
+        if bits_per_sample == 0 || bits_per_sample > 16 {
+            return Err(PolicyError::Unsupported {
+                what: "a source bit depth outside 1..=16",
+            });
+        }
+        let expected = u64::from(width) * u64::from(height);
+        let found = gray.len() as u64;
+        if found != expected {
+            return Err(PolicyError::SampleCountMismatch { expected, found });
+        }
+        let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+        for &g in gray {
+            rgb.extend_from_slice(&[g, g, g]);
+        }
+        let mut frame = Self::from_srgb16_with(width, height, &rgb, bits_per_sample, executor)?;
+        frame.greyscale_output = true;
+        Ok(frame)
+    }
+
+    /// Whether any Annex K / extra-channel / colour-space extension is active on this frame.
     #[must_use]
     pub fn has_extensions(&self) -> bool {
         self.upsampling > 1
@@ -882,6 +971,7 @@ impl PreparedFrame {
             || self.patch_bundle.is_some()
             || !self.splines_bundle.is_empty()
             || self.noise_params.is_some()
+            || self.greyscale_output
     }
 }
 

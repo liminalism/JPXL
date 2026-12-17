@@ -257,6 +257,29 @@ pub fn write_image_headers_full(
     modular_16bit_buffers: bool,
     extra_channels: &[crate::vardct::plan::ExtraChannelDecision],
 ) -> Result<()> {
+    write_image_headers_full_with_colour(
+        w,
+        width,
+        height,
+        bits_per_sample,
+        modular_16bit_buffers,
+        extra_channels,
+        false,
+    )
+}
+
+/// Writes signature, `SizeHeader` and `ImageMetadata` for an XYB-encoded VarDCT
+/// image with optional §D.3.6 `kAlpha` extra channels and optional `kGrey`
+/// colour-space signalling (18181-1 E.2).
+pub fn write_image_headers_full_with_colour(
+    w: &mut BitWriter,
+    width: u32,
+    height: u32,
+    bits_per_sample: u32,
+    modular_16bit_buffers: bool,
+    extra_channels: &[crate::vardct::plan::ExtraChannelDecision],
+    greyscale: bool,
+) -> Result<()> {
     let is_float32_linear = bits_per_sample == FLOAT32_LINEAR_BITS_PER_SAMPLE;
     if !is_float32_linear && (bits_per_sample == 0 || bits_per_sample > crate::MAX_BITS_PER_SAMPLE)
     {
@@ -272,6 +295,7 @@ pub fn write_image_headers_full(
     if bits_per_sample == DEFAULT_BITS_PER_SAMPLE
         && modular_16bit_buffers
         && extra_channels.is_empty()
+        && !greyscale
     {
         w.write_bool(true); // ImageMetadata all_default — see the module docs
         w.write_bool(true); // default_m, read even under all_default
@@ -311,7 +335,16 @@ pub fn write_image_headers_full(
     }
     w.write_bool(true); // xyb_encoded: the point of a kVarDCT frame
 
-    if is_float32_linear {
+    if greyscale {
+        // Table E.1: kGrey with D65 white point, no primaries, sRGB (or linear) transfer.
+        w.write_bool(false); // all_default
+        w.write_bool(false); // want_icc
+        w.write_u32(&ENUM_SPEC, 1)?; // kGrey
+        w.write_u32(&ENUM_SPEC, 1)?; // kD65
+        w.write_bool(false); // have_gamma
+        w.write_u32(&ENUM_SPEC, if is_float32_linear { 8 } else { 13 })?;
+        w.write_u32(&ENUM_SPEC, 1)?; // kRelative
+    } else if is_float32_linear {
         w.write_bool(false); // all_default
         w.write_bool(false); // want_icc
         w.write_u32(&ENUM_SPEC, 0)?; // kRGB

@@ -921,6 +921,9 @@ pub struct FrameExtensions {
     pub splines: jpxl_core::splines::SplinesBundle,
     /// §K.5 `NoiseParams` LUT synthesized after splines (`upsampling == 1` only).
     pub noise: Option<jpxl_core::noise::NoiseParams>,
+    /// Signal `ColourSpace::kGrey` in `ImageMetadata.colour_encoding` (18181-1 E.2)
+    /// so single-channel greyscale inputs decode back as 1-channel greyscale.
+    pub greyscale: bool,
 }
 
 impl FrameExtensions {

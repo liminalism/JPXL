@@ -79,8 +79,8 @@ Encode options:
     --target-bytes <n>            Expert mode: target output size in bytes
     --global-scale <n>            Expert mode: pinned VarDCT global_scale;
                                   emits an exact quantizer
-    --background <#RRGGBB>        Explicitly flatten a transparent input;
-                                  transparent JPEG XL output is not yet encoded
+    --background <#RRGGBB>        Optional: flatten a transparent input onto
+                                  a solid background instead of preserving alpha
     --container                   Wrap the codestream in a Part 2 container
     --threads <n>                 Section-parallel workers (default: host
                                   available_parallelism; 1 = serial)
@@ -103,9 +103,9 @@ Exit codes:
 Use `-` as an input or output path for pipelines. Binary output goes to stdout
 and the human-readable summary moves to stderr.
 
-`encode` preserves 8- or 16-bit greyscale/RGB precision where the input format
-provides it. Opaque alpha is discarded; non-opaque alpha must be flattened
-explicitly with `--background` so transparency is never lost silently.
+`encode` preserves 8- or 16-bit greyscale, RGB, and RGBA precision where the
+input format provides it. Opaque alpha is stripped; non-opaque alpha is
+encoded as an alpha channel by default, or flattened with `--background`.
 ";
 
 const ADVANCED_USAGE: &str = "\
@@ -149,7 +149,11 @@ Container and layout options:
     --jxlp <bytes>                Split the codestream across jxlp boxes
                                   (18181-2 9.10); implies --container
 
-Routing:
+Routing and metric selection:
+    --perceptual-metric <mode>    Perceptual metric for `--quality`: ssimulacra2
+                                  (default, `ssimulacra2-jpxl-2`) or hybrid
+                                  (`jpxl-hybrid-perceptual-1`, adding scale-0
+                                  locally-masked L8 edge-ringing pooling).
     --text-routing                Experimental: on census-sparse text/UI/line-
                                   art sources, also price colour-reduced
                                   lossless Modular candidates and emit the
@@ -547,6 +551,8 @@ fn cmd_encode(args: &[String]) -> u8 {
     let mut quality_fallback = jpxl::QualityFallback::Refuse;
     // Experimental text/UI routed candidate competition (`--text-routing`).
     let mut text_routing = false;
+    // Perceptual metric for `--quality` (`--perceptual-metric`).
+    let mut perceptual_metric = jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2;
     // Fixed-quantizer expert mode.
     let mut global_scale: Option<u32> = None;
     // Lossy effort (search-latency budget); also picks the `--quality` default.
@@ -598,6 +604,20 @@ fn cmd_encode(args: &[String]) -> u8 {
             }
             "--lossy" => quality = Some(None),
             "--text-routing" => text_routing = true,
+            "--perceptual-metric" => {
+                let Some(mode) = rest.next() else {
+                    fail("`--perceptual-metric` needs `ssimulacra2` or `hybrid`");
+                    return EXIT_ERROR;
+                };
+                perceptual_metric = match mode.as_str() {
+                    "ssimulacra2" => jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2,
+                    "hybrid" => jpxl_encode_policy::request::PerceptualMetric::Hybrid,
+                    _ => {
+                        fail("`--perceptual-metric` needs `ssimulacra2` or `hybrid`");
+                        return EXIT_ERROR;
+                    }
+                };
+            }
             "--quality-fallback" => {
                 let Some(mode) = rest.next() else {
                     fail("`--quality-fallback` needs `lossless` or `best-effort`");
@@ -1032,6 +1052,7 @@ fn cmd_encode(args: &[String]) -> u8 {
         match encode_quality(
             &image,
             score,
+            perceptual_metric,
             &options,
             lossy_effort,
             quality_fallback,
@@ -1239,10 +1260,10 @@ fn cmd_encode(args: &[String]) -> u8 {
 /// better, 0 = identical; `butteraugli` is the distance `cjxl -d` targets).
 /// PSNR is printed because it is always available, not because it is the
 /// quality axis.
-fn in_tree_ssimulacra2_score(
+fn in_tree_perceptual_scores(
     reference: &jpxl_conformance::metrics::Image,
     candidate: &jpxl_conformance::metrics::Image,
-) -> Option<f64> {
+) -> Option<jpxl_perceptual::HybridResult> {
     if !reference.same_shape(candidate) {
         return None;
     }
@@ -1289,9 +1310,15 @@ fn in_tree_ssimulacra2_score(
         &candidate_b,
     )
     .ok()?;
-    jpxl_perceptual::score_pair(reference_view, candidate_view)
-        .ok()
-        .map(|result| result.score)
+    jpxl_perceptual::score_pair_hybrid(reference_view, candidate_view).ok()
+}
+
+#[cfg(test)]
+fn in_tree_ssimulacra2_score(
+    reference: &jpxl_conformance::metrics::Image,
+    candidate: &jpxl_conformance::metrics::Image,
+) -> Option<f64> {
+    in_tree_perceptual_scores(reference, candidate).map(|r| r.ssimulacra2_score)
 }
 
 fn cmd_compare(args: &[String]) -> u8 {
@@ -1339,14 +1366,21 @@ fn cmd_compare(args: &[String]) -> u8 {
         format!("rmse={err:.6} psnr_db={db:.4}")
     };
 
-    match in_tree_ssimulacra2_score(a, b) {
-        Some(score) => line.push_str(&format!(
-            " ssimulacra2_jpxl={score:.6} ssimulacra2_jpxl_version={}",
-            jpxl_perceptual::METRIC_VERSION
+    match in_tree_perceptual_scores(a, b) {
+        Some(res) => line.push_str(&format!(
+            " ssimulacra2_jpxl={:.6} ssimulacra2_jpxl_version={} \
+             hybrid_jpxl={:.6} hybrid_jpxl_version={} ringing_l8={:.6}",
+            res.ssimulacra2_score,
+            jpxl_perceptual::METRIC_VERSION,
+            res.score,
+            jpxl_perceptual::HYBRID_METRIC_VERSION,
+            res.ringing.l8_norm,
         )),
         None => line.push_str(&format!(
-            " ssimulacra2_jpxl=n/a ssimulacra2_jpxl_version={}",
-            jpxl_perceptual::METRIC_VERSION
+            " ssimulacra2_jpxl=n/a ssimulacra2_jpxl_version={} \
+             hybrid_jpxl=n/a hybrid_jpxl_version={} ringing_l8=n/a",
+            jpxl_perceptual::METRIC_VERSION,
+            jpxl_perceptual::HYBRID_METRIC_VERSION,
         )),
     }
 
@@ -2775,32 +2809,14 @@ fn encode_lossy_to_target(
     target: jpxl_encode_policy::RateTarget,
     overrides: LossyOverrides,
 ) -> Result<LossyReport, String> {
-    if image.num_channels() != 3 {
+    let channels = image.num_channels();
+    if !matches!(channels, 1 | 3 | 4) {
         return Err(format!(
-            "lossy encoding needs RGB input; this is {} channel(s) at {} bits",
-            image.num_channels(),
+            "lossy encoding needs greyscale, RGB, or RGBA input; this is {channels} channel(s) at {} bits",
             image.bits_per_sample()
         ));
     }
-    let planes = image.planes();
-    let (Some(r), Some(g), Some(b)) = (planes.first(), planes.get(1), planes.get(2)) else {
-        return Err("lossy encoding needs three colour planes".to_owned());
-    };
-    let bits_per_sample = image.bits_per_sample();
-    let max = if bits_per_sample >= 16 {
-        i32::from(u16::MAX)
-    } else {
-        i32::try_from((1u32 << bits_per_sample) - 1).unwrap_or(i32::MAX)
-    };
-    let mut rgb = Vec::with_capacity(r.len().saturating_mul(3));
-    for i in 0..r.len() {
-        for plane in [r, g, b] {
-            // Planes are validated to the declared bit depth, so the
-            // clamp is belt-and-braces rather than load-bearing.
-            let v = plane.get(i).copied().unwrap_or(0).clamp(0, max);
-            rgb.push(u16::try_from(v).unwrap_or(0));
-        }
-    }
+    let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(image)?;
     let mut request = jpxl_encode_policy::EncodeRequest::for_target(target);
     if let Some(preset) = overrides.rate_preset {
         request.rate_preset = preset;
@@ -2865,31 +2881,52 @@ fn encode_lossy_to_target(
             fraction,
         };
     }
-    jpxl_encode_policy::encode_srgb16_to_target(
-        image.width(),
-        image.height(),
-        &rgb,
-        bits_per_sample,
-        &request,
-        target,
-    )
-    .map(|outcome| LossyReport {
-        target_bytes: outcome.target,
-        achieved: outcome.achieved(),
-        allowed_undershoot: request
-            .rate_preset
-            .tolerance(request.tolerance)
-            .bytes_for(outcome.target),
-        status: outcome.status,
-        fast_prices: outcome.stats.fast_prices,
-        full_prices: outcome.stats.full_prices,
-        stats: outcome.stats,
-        sizing: outcome.sizing,
-        trace: outcome.trace,
-        plan: outcome.plan,
-        codestream: outcome.codestream,
-    })
-    .map_err(|e| e.to_string())
+    let outcome = match channels {
+        1 => jpxl_encode_policy::encode_gray16_to_target(
+            width,
+            height,
+            &interleaved,
+            bits_per_sample,
+            &request,
+            target,
+        ),
+        3 => jpxl_encode_policy::encode_srgb16_to_target(
+            width,
+            height,
+            &interleaved,
+            bits_per_sample,
+            &request,
+            target,
+        ),
+        4 => jpxl_encode_policy::encode_rgba16_to_target(
+            width,
+            height,
+            &interleaved,
+            bits_per_sample,
+            false,
+            &request,
+            target,
+        ),
+        _ => unreachable!(),
+    };
+    outcome
+        .map(|outcome| LossyReport {
+            target_bytes: outcome.target,
+            achieved: outcome.achieved(),
+            allowed_undershoot: request
+                .rate_preset
+                .tolerance(request.tolerance)
+                .bytes_for(outcome.target),
+            status: outcome.status,
+            fast_prices: outcome.stats.fast_prices,
+            full_prices: outcome.stats.full_prices,
+            stats: outcome.stats,
+            sizing: outcome.sizing,
+            trace: outcome.trace,
+            plan: outcome.plan,
+            codestream: outcome.codestream,
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Maps a lossy effort name to its facade effort and rate-search preset.
@@ -2960,19 +2997,31 @@ fn format_perceptual_line(outcome: &jpxl::PerceptualOutcome, effort: &str) -> St
 }
 
 /// Builds an interleaved RGB `u16` buffer from a three-channel image.
-///
-/// Returns `(width, height, bits_per_sample, interleaved_rgb)`.
 fn image_to_rgb16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, Vec<u16>), String> {
     if image.num_channels() != 3 {
         return Err(format!(
-            "lossy encoding needs RGB input; this is {} channel(s) at {} bits",
+            "RGB input required; this is {} channel(s) at {} bits",
             image.num_channels(),
             image.bits_per_sample()
         ));
     }
+    image_to_interleaved16(image)
+}
+
+/// Builds an interleaved `u16` buffer from a 1-, 3-, or 4-channel image.
+///
+/// Returns `(width, height, bits_per_sample, interleaved)`.
+fn image_to_interleaved16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, Vec<u16>), String> {
+    let channels = image.num_channels();
+    if !matches!(channels, 1 | 3 | 4) {
+        return Err(format!(
+            "lossy encoding needs greyscale, RGB, or RGBA input; this is {channels} channel(s) at {} bits",
+            image.bits_per_sample()
+        ));
+    }
     let planes = image.planes();
-    let (Some(r), Some(g), Some(b)) = (planes.first(), planes.get(1), planes.get(2)) else {
-        return Err("lossy encoding needs three colour planes".to_owned());
+    let Some(first) = planes.first() else {
+        return Err("lossy encoding needs at least one colour plane".to_owned());
     };
     let bits_per_sample = image.bits_per_sample();
     let max = if bits_per_sample >= 16 {
@@ -2980,17 +3029,17 @@ fn image_to_rgb16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, Vec<u16>
     } else {
         i32::try_from((1u32 << bits_per_sample) - 1).unwrap_or(i32::MAX)
     };
-    let mut rgb = Vec::with_capacity(r.len().saturating_mul(3));
-    for i in 0..r.len() {
-        for plane in [r, g, b] {
+    let mut out = Vec::with_capacity(first.len().saturating_mul(channels));
+    for i in 0..first.len() {
+        for plane in planes.iter().take(channels) {
             let v = plane.get(i).copied().unwrap_or(0).clamp(0, max);
-            rgb.push(u16::try_from(v).unwrap_or(0));
+            out.push(u16::try_from(v).unwrap_or(0));
         }
     }
-    Ok((image.width(), image.height(), bits_per_sample, rgb))
+    Ok((image.width(), image.height(), bits_per_sample, out))
 }
 
-/// The `--quality` path: a minimum-SSIMULACRA2 encode through the facade.
+/// The `--quality` path: a minimum perceptual-score encode through the facade.
 ///
 /// Returns the codestream, the perceptual report line, and the summary mode
 /// string. A score of 100 routes to the lossless encoder; anything lower runs
@@ -3000,34 +3049,53 @@ fn image_to_rgb16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, Vec<u16>
 fn encode_quality(
     image: &jpxl_encode::Image,
     score: f64,
+    metric: jpxl_encode_policy::request::PerceptualMetric,
     options: &jpxl_encode::EncodeOptions,
     effort: jpxl::Effort,
     fallback: jpxl::QualityFallback,
     text_routing: bool,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let (width, height, bits_per_sample, rgb) = image_to_rgb16(image)?;
-    let encoder = jpxl::Encoder::new()
+    let channels = image.num_channels();
+    let (width, height, bits_per_sample, samples) = image_to_interleaved16(image)?;
+    let builder = jpxl::Encoder::new()
         .with_resources(options.resources)
         .with_container(options.container)
         .with_jxlp_fragment_size(options.jxlp_fragment_size)
         .with_effort(effort)
         .with_quality_fallback(fallback)
-        .with_text_routing(text_routing)
-        .with_ssimulacra2_score(score)
-        .map_err(|error| error.to_string())?;
-    match encoder.encode_rgb16_reported(width, height, bits_per_sample, &rgb) {
+        .with_text_routing(text_routing);
+    let encoder = match metric {
+        jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2 => {
+            builder.with_ssimulacra2_score(score)
+        }
+        jpxl_encode_policy::request::PerceptualMetric::Hybrid => {
+            builder.with_hybrid_perceptual_score(score)
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    let metric_label = match metric {
+        jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2 => "ssimulacra2",
+        jpxl_encode_policy::request::PerceptualMetric::Hybrid => "hybrid",
+    };
+    let result = match channels {
+        1 => encoder.encode_gray16_reported(width, height, bits_per_sample, &samples),
+        3 => encoder.encode_rgb16_reported(width, height, bits_per_sample, &samples),
+        4 => encoder.encode_rgba16_reported(width, height, bits_per_sample, &samples),
+        _ => unreachable!(),
+    };
+    match result {
         Ok((bytes, jpxl::EncodeReport::Perceptual(outcome))) => {
             let line = format_perceptual_line(&outcome, effort_name(effort));
             append_quality_trace(outcome.trace_json.as_deref());
             let mode = if outcome.status == jpxl::PerceptualStatus::FallbackLossless {
-                format!("lossless Modular (fallback: ssimulacra2>={score:.4} unmet)")
+                format!("lossless Modular (fallback: {metric_label}>={score:.4} unmet)")
             } else {
-                format!("lossy VarDCT (perceptual), ssimulacra2>={score:.4}")
+                format!("lossy VarDCT (perceptual), {metric_label}>={score:.4}")
             };
             Ok((bytes, line, mode))
         }
         Ok(_) => Err("perceptual encode produced an unexpected report".to_owned()),
-        Err(jpxl::Error::Unsupported(what)) => Err(format!("ssimulacra2>={score:.4}: {what}")),
+        Err(jpxl::Error::Unsupported(what)) => Err(format!("{metric_label}>={score:.4}: {what}")),
         // A refused under-target encode still ran a full search; its trace is
         // calibration input, so the harness sees it even though nothing is
         // written.
@@ -3089,7 +3157,8 @@ fn encode_global_scale(
     quant_lf: Option<u32>,
     options: &jpxl_encode::EncodeOptions,
 ) -> Result<(Vec<u8>, String), String> {
-    let (width, height, bits_per_sample, rgb) = image_to_rgb16(image)?;
+    let channels = image.num_channels();
+    let (width, height, bits_per_sample, samples) = image_to_interleaved16(image)?;
     let defaults = jpxl_encode_policy::EncodeRequest::defaults();
     let quant_lf = quant_lf.unwrap_or_else(|| defaults.quant_lf.get());
     let target = jpxl_encode_policy::request::FixedQuantizerTarget::new(
@@ -3100,9 +3169,32 @@ fn encode_global_scale(
     .map_err(|error| error.to_string())?;
     let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(target);
     request.resources = options.resources;
-    let bytes =
-        jpxl_encode_policy::encode_srgb16_vardct(width, height, &rgb, bits_per_sample, &request)
-            .map_err(|error| error.to_string())?;
+    let bytes = match channels {
+        1 => jpxl_encode_policy::encode_gray16_vardct(
+            width,
+            height,
+            &samples,
+            bits_per_sample,
+            &request,
+        ),
+        3 => jpxl_encode_policy::encode_srgb16_vardct(
+            width,
+            height,
+            &samples,
+            bits_per_sample,
+            &request,
+        ),
+        4 => jpxl_encode_policy::encode_rgba16_vardct(
+            width,
+            height,
+            &samples,
+            bits_per_sample,
+            false,
+            &request,
+        ),
+        _ => unreachable!(),
+    }
+    .map_err(|error| error.to_string())?;
     let bytes = wrap_for_output(bytes, bits_per_sample, options);
     let mode = format!("lossy VarDCT (fixed quantizer), global_scale {global_scale}");
     Ok((bytes, mode))
