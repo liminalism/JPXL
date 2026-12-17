@@ -61,6 +61,7 @@ pub mod entropy;
 pub mod error;
 pub mod frame;
 pub mod headers;
+pub mod jpeg_recompress;
 pub mod lossless;
 pub mod modular;
 pub mod resources;
@@ -77,6 +78,7 @@ use section::SectionStore;
 
 pub use error::{EncodeError, Result};
 pub use headers::ColourSpace;
+pub use jpeg_recompress::recompress_jpeg;
 pub use lossless::Effort;
 pub use resources::{EncodeExecutor, EncodeResources, ParallelAxis};
 

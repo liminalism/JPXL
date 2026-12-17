@@ -18,7 +18,7 @@ use super::stream::ByteStream;
 /// The tag signatures E.4.4 selects with `tagcode` 4..=20.
 const TAG_DICTIONARY: [&[u8; 4]; 17] = [
     b"cprt", b"wtpt", b"bkpt", b"rXYZ", b"gXYZ", b"bXYZ", b"kXYZ", b"rTRC", b"gTRC", b"bTRC",
-    b"kTRC", b"chad", b"desc", b"chrm", b"dmnd", b"dmda", b"lumi",
+    b"kTRC", b"chad", b"desc", b"chrm", b"dmnd", b"dmdd", b"lumi",
 ];
 
 /// Tags whose payload is a 20-byte `XYZType` or `XYZ`-shaped record, for which

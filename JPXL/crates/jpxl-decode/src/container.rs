@@ -60,8 +60,10 @@
 //! before it is taken, and both the box count and the reassembled codestream
 //! are charged to an [`AllocGuard`] before they allocate.
 
+use std::io::Read;
+
 use jpxl_core::JpxlError;
-use jpxl_core::limits::AllocGuard;
+use jpxl_core::limits::{AllocGuard, Limits};
 
 use crate::error::{DecodeError, Result};
 
@@ -196,6 +198,41 @@ pub struct ExifBox<'a> {
     pub payload: &'a [u8],
 }
 
+/// An owned `Exif` box payload (18181-2 9.5), returned when transparent
+/// `brob` decompression may have allocated the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedExifBox {
+    /// Bytes from the first payload byte to the first TIFF header.
+    pub tiff_header_offset: u32,
+    /// The Exif payload bytes after the `tiff_header_offset` field.
+    pub payload: Vec<u8>,
+}
+
+/// Decompresses a single RFC 7932 Brotli stream while metering every output
+/// chunk through `guard` so decompression bombs fail before allocating.
+pub(crate) fn brotli_decompress_metered(
+    compressed: &[u8],
+    clause: &str,
+    guard: &mut AllocGuard,
+) -> Result<Vec<u8>> {
+    let mut dec = brotli_decompressor::Decompressor::new(compressed, 4096);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = dec
+            .read(&mut chunk)
+            .map_err(|e| malformed(clause, &format!("invalid Brotli stream: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        guard.charge(n as u64).map_err(DecodeError::Core)?;
+        if let Some(slice) = chunk.get(..n) {
+            out.extend_from_slice(slice);
+        }
+    }
+    Ok(out)
+}
+
 /// A `brob` box (18181-2 9.7): a Brotli-compressed box of another type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrobBox<'a> {
@@ -208,20 +245,27 @@ pub struct BrobBox<'a> {
 }
 
 impl BrobBox<'_> {
-    /// The decompressed box content.
+    /// Decompresses the `brob` box content using [`Limits::default`] for
+    /// decompression-bomb protection (18181-2 9.7).
     ///
     /// # Errors
     ///
-    /// Always [`DecodeError::Unsupported`]: RFC 7932 decompression would be a
-    /// third-party dependency, which `AGENTS.md` forbids without a recorded
-    /// decision. The compressed bytes and the target type are available on
-    /// this struct so a caller with its own Brotli implementation can finish
-    /// the job.
+    /// [`DecodeError::Core`] if the Brotli stream is malformed, truncated, or
+    /// exceeds the allocation budget.
     pub fn decompressed(&self) -> Result<Vec<u8>> {
-        Err(DecodeError::Unsupported {
-            feature: "transparent Brotli decompression of a brob box",
-            clause: "18181-2 9.7",
-        })
+        let mut guard = AllocGuard::new(&Limits::default());
+        self.decompressed_metered(&mut guard)
+    }
+
+    /// Decompresses the `brob` box content while charging every output chunk
+    /// against `guard` (18181-2 9.7).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Core`] if the Brotli stream is malformed, truncated, or
+    /// exceeds `guard`'s remaining allocation budget.
+    pub fn decompressed_metered(&self, guard: &mut AllocGuard) -> Result<Vec<u8>> {
+        brotli_decompress_metered(self.compressed, "9.7", guard)
     }
 }
 
@@ -495,6 +539,75 @@ impl<'a> BoxTree<'a> {
     #[must_use]
     pub fn jumbf(&self) -> Vec<&'a [u8]> {
         self.of_kind(BoxKind::Jumbf).map(|b| b.payload).collect()
+    }
+
+    /// Every `Exif` box in file order, transparently decompressing any `brob`
+    /// box whose target type is `Exif` (18181-2 9.5, 9.7).
+    pub fn exif_all(&self, guard: &mut AllocGuard) -> Result<Vec<OwnedExifBox>> {
+        let mut out = Vec::new();
+        for b in &self.boxes {
+            if b.kind == BoxKind::Exif {
+                let offset = b.payload.get(..4).ok_or_else(|| {
+                    malformed("9.5", "an Exif box with no tiff_header_offset field")
+                })?;
+                let payload = b.payload.get(4..).unwrap_or_default();
+                guard
+                    .charge(payload.len() as u64)
+                    .map_err(DecodeError::Core)?;
+                out.push(OwnedExifBox {
+                    tiff_header_offset: be_u32(offset),
+                    payload: payload.to_vec(),
+                });
+            } else if b.kind == BoxKind::Brob {
+                let head = b
+                    .payload
+                    .get(..4)
+                    .ok_or_else(|| malformed("9.7", "a brob box with no payload box type"))?;
+                if head == b"Exif" {
+                    let raw = brotli_decompress_metered(
+                        b.payload.get(4..).unwrap_or_default(),
+                        "9.7",
+                        guard,
+                    )?;
+                    let offset = raw.get(..4).ok_or_else(|| {
+                        malformed("9.5", "a brob Exif box with no tiff_header_offset field")
+                    })?;
+                    out.push(OwnedExifBox {
+                        tiff_header_offset: be_u32(offset),
+                        payload: raw.get(4..).unwrap_or_default().to_vec(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every `xml ` box payload in file order, transparently decompressing any
+    /// `brob` box whose target type is `xml ` (18181-2 9.6, 9.7).
+    pub fn xml_all(&self, guard: &mut AllocGuard) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for b in &self.boxes {
+            if b.kind == BoxKind::Xml {
+                guard
+                    .charge(b.payload.len() as u64)
+                    .map_err(DecodeError::Core)?;
+                out.push(b.payload.to_vec());
+            } else if b.kind == BoxKind::Brob {
+                let head = b
+                    .payload
+                    .get(..4)
+                    .ok_or_else(|| malformed("9.7", "a brob box with no payload box type"))?;
+                if head == b"xml " {
+                    let raw = brotli_decompress_metered(
+                        b.payload.get(4..).unwrap_or_default(),
+                        "9.7",
+                        guard,
+                    )?;
+                    out.push(raw);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Every `brob` box (18181-2 9.7), with the target type validated.
@@ -1170,28 +1283,110 @@ mod tests {
         assert_eq!(tree.jumbf(), vec![&b"jumbf-bytes"[..]]);
     }
 
+    /// Minimal valid RFC 7932 uncompressed Brotli meta-block carrying `data`.
+    fn brotli_uncompressed(data: &[u8]) -> Vec<u8> {
+        // WBITS=16 (1 bit '0'), ISLAST=1 (1 bit '1'), ISLASTEMPTY=0 (1 bit '0'),
+        // MNIBBLES=4 (2 bits '00') -> 16-bit MLEN-1, ISUNCOMPRESSED=1 (1 bit '1'),
+        // then pad to byte boundary, then raw bytes.
+        // Wait: bit order LSB-first:
+        // bit 0: WBITS=0 (16)
+        // bit 1: ISLAST=1
+        // bit 2: ISLASTEMPTY=0
+        // bits 3..5: MNIBBLES=00 (4 nibbles = 16 bits)
+        // bits 5..21: MLEN - 1 (16 bits)
+        // bit 21: ISUNCOMPRESSED=1 -> wait: ISUNCOMPRESSED is ONLY present if !ISLAST!
+        // So emit a non-last uncompressed block followed by an empty last block:
+        // bit 0: WBITS = 0 (16)
+        // bit 1: ISLAST = 0
+        // bits 2..4: MNIBBLES = 00 (4 nibbles -> 16-bit MLEN - 1)
+        // bits 4..20: MLEN - 1
+        // bit 20: ISUNCOMPRESSED = 1
+        // bits 21..24: zero-pad to byte boundary (3 zero bits)
+        // then `data` raw bytes
+        // then final empty block: ISLAST=1, ISLASTEMPTY=1 -> 0x03!
+        assert!(!data.is_empty() && data.len() <= 65536);
+        let mlen_m1 = (data.len() - 1) as u32;
+        let header: u32 = (mlen_m1 << 4) | (1u32 << 20);
+        let mut out = Vec::with_capacity(3 + data.len() + 1);
+        out.push((header & 0xFF) as u8);
+        out.push(((header >> 8) & 0xFF) as u8);
+        out.push(((header >> 16) & 0xFF) as u8);
+        out.extend_from_slice(data);
+        out.push(0x03); // ISLAST=1, ISLASTEMPTY=1
+        out
+    }
+
     #[test]
-    fn brob_exposes_its_target_and_refuses_to_guess_at_decompression() {
-        let mut payload = b"xml ".to_vec();
-        payload.extend_from_slice(&[0x1B, 0x00, 0x00]); // an opaque Brotli stream
+    fn brob_decompresses_transparently_and_enforces_alloc_guard() {
+        let xml_text = b"<x:xmpmeta>hello brob</x:xmpmeta>";
+        let brotli_xml = brotli_uncompressed(xml_text);
+        let mut xml_payload = b"xml ".to_vec();
+        xml_payload.extend_from_slice(&brotli_xml);
+
+        let mut exif_raw = 0u32.to_be_bytes().to_vec();
+        exif_raw.extend_from_slice(b"II*\0exif-body");
+        let mut exif_payload = b"Exif".to_vec();
+        exif_payload.extend_from_slice(&brotli_uncompressed(&exif_raw));
+
         let mut file = CONTAINER_SIGNATURE.to_vec();
         file.extend_from_slice(&ftyp());
-        file.extend_from_slice(&boxed(b"brob", &payload));
+        file.extend_from_slice(&boxed(b"brob", &xml_payload));
+        file.extend_from_slice(&boxed(b"brob", &exif_payload));
         file.extend_from_slice(&boxed(b"jxlc", &[0xFF, 0x0A]));
+
         let tree = tree_of(&file);
         tree.validate().expect("conforming");
-        let brob = tree.brob().expect("one brob box");
-        assert_eq!(brob.len(), 1);
+        let brob = tree.brob().expect("two brob boxes");
+        assert_eq!(brob.len(), 2);
         assert_eq!(&brob[0].target_type_code, b"xml ");
         assert_eq!(brob[0].target_kind, BoxKind::Xml);
-        assert_eq!(brob[0].compressed, &[0x1B, 0x00, 0x00]);
-        // The target is *not* transparently substituted: an undecompressed
-        // brob must not look like an XML box that happens to be empty.
-        assert!(tree.xml().is_empty());
-        let err = brob[0]
-            .decompressed()
-            .expect_err("no Brotli in this workspace");
-        assert!(matches!(err, DecodeError::Unsupported { .. }), "{err}");
+        assert_eq!(brob[0].decompressed().expect("decompress xml"), xml_text);
+        assert_eq!(brob[1].decompressed().expect("decompress exif"), exif_raw);
+
+        // Transparent box accessors find brob-wrapped XML and Exif in file order.
+        let mut g = guard();
+        assert_eq!(
+            tree.xml_all(&mut g).expect("xml_all"),
+            vec![xml_text.to_vec()]
+        );
+        let exifs = tree.exif_all(&mut g).expect("exif_all");
+        assert_eq!(exifs.len(), 1);
+        assert_eq!(exifs[0].tiff_header_offset, 0);
+        assert_eq!(exifs[0].payload, b"II*\0exif-body");
+
+        // Tight AllocGuard rejects a brob payload that exceeds the budget.
+        let big = vec![b'A'; 32_768];
+        let mut big_payload = b"xml ".to_vec();
+        big_payload.extend_from_slice(&brotli_uncompressed(&big));
+        let mut bomb_file = CONTAINER_SIGNATURE.to_vec();
+        bomb_file.extend_from_slice(&ftyp());
+        bomb_file.extend_from_slice(&boxed(b"brob", &big_payload));
+        bomb_file.extend_from_slice(&boxed(b"jxlc", &[0xFF, 0x0A]));
+        let bomb_tree = tree_of(&bomb_file);
+        let bomb_brob = bomb_tree.brob().expect("brob");
+        let tight_limits = Limits {
+            max_alloc_bytes: 8_192,
+            ..Limits::default()
+        };
+        let mut tight_guard = AllocGuard::new(&tight_limits);
+        assert!(matches!(
+            bomb_brob[0].decompressed_metered(&mut tight_guard),
+            Err(DecodeError::Core(JpxlError::LimitExceeded(_)))
+        ));
+
+        // Corrupt Brotli stream returns an error cleanly.
+        let mut corrupt_payload = b"xml ".to_vec();
+        corrupt_payload.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        let mut corrupt_file = CONTAINER_SIGNATURE.to_vec();
+        corrupt_file.extend_from_slice(&ftyp());
+        corrupt_file.extend_from_slice(&boxed(b"brob", &corrupt_payload));
+        corrupt_file.extend_from_slice(&boxed(b"jxlc", &[0xFF, 0x0A]));
+        let corrupt_tree = tree_of(&corrupt_file);
+        assert!(
+            corrupt_tree.brob().expect("brob")[0]
+                .decompressed()
+                .is_err()
+        );
     }
 
     #[test]

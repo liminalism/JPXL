@@ -173,6 +173,22 @@ pub fn frames(data: &[u8]) -> Result<FrameDecoder<'_>> {
     Decoder::new().frames(data)
 }
 
+/// Losslessly reconstruct the byte-exact original JPEG-1 bitstream from a
+/// Part 2 JPEG XL container carrying a `jbrd` box (ISO/IEC 18181-2 §9.11 &
+/// Annex A) using default limits.
+pub fn reconstruct_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    Decoder::new().reconstruct_jpeg(data)
+}
+
+/// Losslessly recompress a JPEG-1 bitstream into a Part 2 JPEG XL container
+/// carrying a `jbrd` reconstruction box (ISO/IEC 18181-2 §9.11).
+///
+/// Passing the returned bytes to [`reconstruct_jpeg`] (or `djxl`) reproduces
+/// `jpeg` byte-for-byte.
+pub fn recompress_jpeg(jpeg: &[u8]) -> Result<Vec<u8>> {
+    Encoder::new().recompress_jpeg(jpeg)
+}
+
 /// A decoder configured with explicit resource limits.
 #[derive(Debug, Clone, Default)]
 pub struct Decoder {
@@ -218,6 +234,13 @@ impl Decoder {
     /// Open a streaming [`FrameDecoder`] over `data`.
     pub fn frames<'a>(&self, data: &'a [u8]) -> Result<FrameDecoder<'a>> {
         Ok(FrameDecoder::new(data, &self.limits)?)
+    }
+
+    /// Losslessly reconstruct the byte-exact original JPEG-1 bitstream from a
+    /// Part 2 JPEG XL container carrying a `jbrd` box (ISO/IEC 18181-2 §9.11 &
+    /// Annex A).
+    pub fn reconstruct_jpeg(&self, data: &[u8]) -> Result<Vec<u8>> {
+        Ok(jpxl_decode::reconstruct_jpeg(data, &self.limits)?)
     }
 }
 
@@ -1245,6 +1268,15 @@ impl Encoder {
                 Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
             }
         }
+    }
+
+    /// Losslessly recompress a JPEG-1 bitstream into a Part 2 JPEG XL container
+    /// carrying a `jbrd` reconstruction box (ISO/IEC 18181-2 §9.11).
+    ///
+    /// Passing the returned container to [`Decoder::reconstruct_jpeg`] (or
+    /// `djxl`) reproduces `jpeg` byte-for-byte.
+    pub fn recompress_jpeg(&self, jpeg: &[u8]) -> Result<Vec<u8>> {
+        Ok(jpxl_encode::recompress_jpeg(jpeg)?)
     }
 
     /// Encode high-precision greyscale samples (`1..=16` bits each, lossless
@@ -2704,5 +2736,18 @@ mod tests {
 
         // decode_first_frame equals frame 0.
         assert_eq!(decode_first_frame(&anim).expect("first frame"), f0.image);
+    }
+
+    #[test]
+    fn facade_recompress_and_reconstruct_jpeg_roundtrip_byte_exact() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/conformance/testcases/grayscale_jpeg/reconstructed.jpg");
+        let Ok(orig_jpg) = std::fs::read(path) else {
+            return;
+        };
+        let jxl = recompress_jpeg(&orig_jpg).expect("recompress_jpeg");
+        assert!(jxl.len() < orig_jpg.len(), "expected smaller JXL container");
+        let recon = reconstruct_jpeg(&jxl).expect("reconstruct_jpeg");
+        assert_eq!(recon, orig_jpg, "byte-exact JPEG roundtrip");
     }
 }

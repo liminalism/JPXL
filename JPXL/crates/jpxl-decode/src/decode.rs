@@ -1137,6 +1137,409 @@ pub fn lf_serves(full_w: u32, full_h: u32, max_w: u32, max_h: u32) -> bool {
     want <= 2 * full_max.div_ceil(8)
 }
 
+/// Quantized 8x8 DCT coefficient planes and dequantization parameters extracted
+/// from a single `kVarDCT` frame for Part 2 Annex A JPEG reconstruction.
+pub(crate) struct DecodedJpegVardct {
+    pub headers: ImageHeaders,
+    pub icc_profile: Option<Vec<u8>>,
+    pub header: FrameHeader,
+    pub lf_dequant: crate::vardct::quantizer::LfChannelDequantization,
+    pub quantizer: crate::vardct::quantizer::Quantizer,
+    pub dequant_matrices: crate::vardct::dequant_matrix::DequantMatrices,
+    /// Per-JXL-channel (`[X/Cb, Y, B/Cr]`) block grid dimensions `(blocks_w, blocks_h)`.
+    pub channel_dims: [(usize, usize); 3],
+    /// Per-JXL-channel (`[X/Cb, Y, B/Cr]`) quantized 8x8 blocks in row-major order.
+    /// Element `0` holds the raw `LfQuant` integer; elements `1..64` hold the
+    /// raw `HfCoefficients` quantized integers in natural `(row * 8 + col)` order.
+    pub blocks: [Vec<[i32; 64]>; 3],
+    /// `LfChannelCorrelation` bundle (I.2.3) for 4:4:4 CfL undo.
+    pub lf_chan_corr: crate::vardct::quantizer::LfChannelCorrelation,
+    /// Per-64x64-tile HF CfL `(k_x, k_b)` grid across the frame (row-major by
+    /// `cfl_tiles_w = ceil(width / 64)`), populated when `!subsampled`.
+    pub hf_cfl_tiles: Vec<(f32, f32)>,
+    pub cfl_tiles_w: usize,
+    /// `extra_precision` from the first LF group (0 for standard JPEG recompression).
+    pub extra_precision: u8,
+    /// Representative `HfMul` from block (0, 0) (1 for standard JPEG recompression).
+    pub first_hf_mul: u32,
+}
+
+/// Decodes a single-frame `kVarDCT` codestream only through quantized LF/HF
+/// coefficients and dequantization matrices (stopping before I.5/I.9 rendering)
+/// for Part 2 Annex A JPEG bitstream reconstruction.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    reason = "channel index c is bounded to 0..3 over fixed 3-element arrays, block indices r/col are 0..8 over [i32; 64], and LF/tile coordinates originate from u32 frame dimensions"
+)]
+pub(crate) fn decode_vardct_for_jpeg(
+    codestream: &[u8],
+    limits: &Limits,
+    guard: &mut AllocGuard,
+) -> Result<DecodedJpegVardct> {
+    use crate::vardct::dequant_matrix::{RawMatrixContext, read_hf_global_params_with};
+    use crate::vardct::hf_coeff::{
+        HfCoefficients, HfGroupParams, HfVarblock, decode_hf_group_subsampled, read_hf_passes,
+    };
+
+    let mut reader = BitReader::new(codestream);
+    let headers = decode_image_headers_metered(&mut reader, limits, guard)?;
+    let icc_profile = if headers.metadata.colour_encoding.want_icc {
+        Some(crate::icc::read_icc_profile(&mut reader, guard)?)
+    } else {
+        None
+    };
+    reader.zero_pad_to_byte()?;
+    let mut cursor = usize::try_from(reader.total_bits_read() / 8)
+        .map_err(|_| unsupported("a codestream larger than the address space", "18181-1 A.1"))?;
+    skip_preview_frame(codestream, &mut cursor, &headers, limits, guard)?;
+
+    let rest = codestream
+        .get(cursor..)
+        .ok_or_else(|| unsupported("a truncated frame", "18181-1 F.1"))?;
+    let mut frame_reader = BitReader::new(rest);
+    let header = read_frame_header(
+        &mut frame_reader,
+        &headers.metadata,
+        headers.width(),
+        headers.height(),
+        limits,
+        guard,
+    )?;
+    if header.encoding != Encoding::VarDct || !header.is_normal_frame() {
+        return Err(unsupported(
+            "JPEG reconstruction of a non-VarDCT frame",
+            "18181-2 A.1",
+        ));
+    }
+    let geometry =
+        FrameGeometry::from_header(&header, headers.width(), headers.height(), limits, guard)?;
+    let toc = read_toc(&mut frame_reader, geometry.num_sections(), limits, guard)?;
+    let base = cursor
+        .checked_add(
+            usize::try_from(frame_reader.total_bits_read() / 8)
+                .map_err(|_| unsupported("an oversized TOC", "18181-1 F.3.3"))?,
+        )
+        .ok_or_else(|| unsupported("an oversized TOC", "18181-1 F.3.3"))?;
+
+    let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
+    let max_h = hshift[0].max(hshift[1]).max(hshift[2]);
+    let max_v = vshift[0].max(vshift[1]).max(vshift[2]);
+
+    let modular_options = ModularOptions {
+        stream_index: 0,
+        bits_per_sample: headers.metadata.bit_depth.bits_per_sample(),
+        ..ModularOptions::level10()
+    };
+    let single = geometry.is_single_section();
+    let whole = section_slice(codestream, base, &toc, 0)?;
+    let mut single_reader = BitReader::new(whole);
+    let lf_frames: LfFrameSlots = [None, None, None, None];
+
+    let LfStageOutput {
+        lf_groups,
+        lf_dequant,
+        vardct,
+        global_tree,
+        use_lf_frame,
+        ..
+    } = decode_lf_stage(
+        codestream,
+        base,
+        &toc,
+        &geometry,
+        &header,
+        &headers,
+        &lf_frames,
+        single,
+        &mut single_reader,
+        modular_options,
+        guard,
+    )?;
+
+    let num_lf_groups = geometry.num_lf_groups();
+    let num_groups = geometry.num_groups();
+    let (hf_params, mut passes) = {
+        let mut owned;
+        let reader: &mut BitReader<'_> = if single {
+            &mut single_reader
+        } else {
+            owned = BitReader::new(section_slice(
+                codestream,
+                base,
+                &toc,
+                usize::try_from(1 + num_lf_groups).unwrap_or(0),
+            )?);
+            &mut owned
+        };
+        let raw_ctx = RawMatrixContext {
+            options: modular_options,
+            tree_source: tree_source(global_tree.as_ref(), true),
+            geometry: &geometry,
+        };
+        let params = read_hf_global_params_with(reader, num_groups, Some(&raw_ctx), guard)?;
+        let passes = read_hf_passes(
+            reader,
+            header.passes.num_passes,
+            vardct.hf_block_ctx.nb_block_ctx(),
+            params.num_hf_presets,
+            guard,
+        )?;
+        (params, passes)
+    };
+
+    let lf_dim = geometry.group_dim() * 8;
+    let lf_groups_x = geometry.width().div_ceil(lf_dim);
+    let mut groups: Vec<GroupState> = Vec::new();
+    for pass in 0..header.passes.num_passes {
+        let (orders, histograms) = passes.split_pass(pass as usize)?;
+        for group in 0..num_groups {
+            let rect = geometry
+                .group_rect(group)
+                .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+            let lf_index =
+                u64::from(rect.y0 / lf_dim) * u64::from(lf_groups_x) + u64::from(rect.x0 / lf_dim);
+            let lf_rect = geometry
+                .lf_group_rect(lf_index)
+                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+            let state = lf_groups
+                .get(usize::try_from(lf_index).unwrap_or(usize::MAX))
+                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+
+            let origin_bx = (rect.x0 - lf_rect.x0) / 8;
+            let origin_by = (rect.y0 - lf_rect.y0) / 8;
+            let blocks_w = rect.width.div_ceil(8 << max_h) << max_h;
+            let blocks_h = rect.height.div_ceil(8 << max_v) << max_v;
+
+            let varblocks: Vec<HfVarblock> = state
+                .placements
+                .iter()
+                .filter(|p| {
+                    let (x, y) = (p.position.bx(), p.position.by());
+                    x >= origin_bx
+                        && y >= origin_by
+                        && x < origin_bx + blocks_w
+                        && y < origin_by + blocks_h
+                })
+                .map(|p| {
+                    let (x, y) = (p.position.bx(), p.position.by());
+                    HfVarblock {
+                        bx: x - origin_bx,
+                        by: y - origin_by,
+                        transform: p.transform,
+                        hf_mul: p.hf_mul,
+                        qdc: state.quant.as_ref().map_or([0; 3], |q| {
+                            [
+                                q.x.get(x >> hshift[0], y >> vshift[0]),
+                                q.y.get(x >> hshift[1], y >> vshift[1]),
+                                q.b.get(x >> hshift[2], y >> vshift[2]),
+                            ]
+                        }),
+                    }
+                })
+                .collect();
+
+            let slot = usize::try_from(group).unwrap_or(usize::MAX);
+            if pass == 0 {
+                let coefficients = HfCoefficients::new(&varblocks, guard)?;
+                groups.push(GroupState {
+                    group,
+                    lf_index,
+                    varblocks,
+                    coefficients,
+                });
+            }
+            let gstate = groups
+                .get_mut(slot)
+                .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+
+            let section = 2 + num_lf_groups + num_groups * u64::from(pass) + group;
+            let group_params = HfGroupParams {
+                shift: header.passes.shift_for(pass),
+                blocks_w,
+                blocks_h,
+                num_hf_presets: hf_params.num_hf_presets,
+                lf_idx_is_zero: use_lf_frame,
+            };
+            let mut owned;
+            let reader: &mut BitReader<'_> = if single {
+                &mut single_reader
+            } else {
+                owned = BitReader::new(section_slice(
+                    codestream,
+                    base,
+                    &toc,
+                    usize::try_from(section).unwrap_or(0),
+                )?);
+                &mut owned
+            };
+            decode_hf_group_subsampled(
+                reader,
+                &group_params,
+                hshift,
+                vshift,
+                &gstate.varblocks,
+                &orders,
+                histograms,
+                &vardct.hf_block_ctx,
+                &mut gstate.coefficients,
+                guard,
+            )?;
+        }
+    }
+
+    // Assemble per-channel 8x8 block grids in [X/Cb, Y, B/Cr] order.
+    let mcu_cols = geometry.width().div_ceil(8 << max_h);
+    let mcu_rows = geometry.height().div_ceil(8 << max_v);
+    let mut channel_dims = [(0usize, 0usize); 3];
+    let mut blocks: [Vec<[i32; 64]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for c in 0..3 {
+        let bw = usize::try_from(mcu_cols << (max_h - hshift[c]))
+            .map_err(|_| unsupported("oversized block grid", "18181-2 A.6"))?;
+        let bh = usize::try_from(mcu_rows << (max_v - vshift[c]))
+            .map_err(|_| unsupported("oversized block grid", "18181-2 A.6"))?;
+        let total = bw
+            .checked_mul(bh)
+            .ok_or_else(|| unsupported("oversized block grid", "18181-2 A.6"))?;
+        guard.charge((total as u64).saturating_mul(64 * 4))?;
+        channel_dims[c] = (bw, bh);
+        blocks[c] = vec![[0i32; 64]; total];
+    }
+
+    // Scatter DC (LfQuant) from each LF group.
+    let extra_precision = lf_groups
+        .first()
+        .and_then(|g| g.quant.as_ref())
+        .map_or(0, |q| q.extra_precision);
+    for (lf_idx, lf_state) in lf_groups.iter().enumerate() {
+        let Some(q) = lf_state.quant.as_ref() else {
+            return Err(unsupported(
+                "JPEG reconstruction without LfQuant",
+                "18181-2 A.6",
+            ));
+        };
+        let lf_rect = geometry
+            .lf_group_rect(lf_idx as u64)
+            .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+        let planes = [&q.x, &q.y, &q.b];
+        for c in 0..3 {
+            let (bw, bh) = channel_dims[c];
+            let ox = ((lf_rect.x0 / 8) >> hshift[c]) as usize;
+            let oy = ((lf_rect.y0 / 8) >> vshift[c]) as usize;
+            let ch = planes[c];
+            for y in 0..ch.height() as usize {
+                for x in 0..ch.width() as usize {
+                    let gx = ox + x;
+                    let gy = oy + y;
+                    if gx < bw
+                        && gy < bh
+                        && let Some(blk) = blocks[c].get_mut(gy * bw + gx)
+                    {
+                        blk[0] = ch.get(x as u32, y as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    // Scatter AC (HfCoefficients) from each PassGroup.
+    let mut first_hf_mul = 1u32;
+    let mut saw_vb = false;
+    for gstate in &groups {
+        let rect = geometry
+            .group_rect(gstate.group)
+            .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+        let group_bx0 = rect.x0 / 8;
+        let group_by0 = rect.y0 / 8;
+        for (vb_idx, vb) in gstate.varblocks.iter().enumerate() {
+            if !saw_vb {
+                first_hf_mul = vb.hf_mul;
+                saw_vb = true;
+            }
+            if vb.transform != jpxl_core::varblock::TransformType::Dct8x8 {
+                return Err(unsupported(
+                    "JPEG reconstruction of a non-DCT8 varblock",
+                    "18181-2 A.6",
+                ));
+            }
+            let abs_bx = group_bx0 + vb.bx;
+            let abs_by = group_by0 + vb.by;
+            for c in 0..3 {
+                if (vb.bx & ((1u32 << hshift[c]) - 1)) != 0
+                    || (vb.by & ((1u32 << vshift[c]) - 1)) != 0
+                {
+                    continue;
+                }
+                let gx = (abs_bx >> hshift[c]) as usize;
+                let gy = (abs_by >> vshift[c]) as usize;
+                let (bw, bh) = channel_dims[c];
+                if gx >= bw || gy >= bh {
+                    continue;
+                }
+                let qblock = gstate.coefficients.block(vb_idx, c)?;
+                let dst = blocks[c]
+                    .get_mut(gy * bw + gx)
+                    .ok_or_else(|| unsupported("block index out of range", "18181-2 A.6"))?;
+                for r in 0..8 {
+                    for col in 0..8 {
+                        if r == 0 && col == 0 {
+                            continue;
+                        }
+                        if let Some(&val) = qblock.as_slice().get(r * 8 + col) {
+                            dst[r * 8 + col] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect per-64x64-tile HF CfL `(k_x, k_b)` factors for 4:4:4 JPEG
+    // reconstruction (skipped when any channel is subsampled per I.6).
+    let cfl_tiles_w = usize::try_from(geometry.width().div_ceil(64)).unwrap_or(1);
+    let cfl_tiles_h = usize::try_from(geometry.height().div_ceil(64)).unwrap_or(1);
+    let mut hf_cfl_tiles = vec![(0.0f32, 0.0f32); cfl_tiles_w * cfl_tiles_h];
+    if max_h == 0 && max_v == 0 {
+        for (lf_idx, lf_state) in lf_groups.iter().enumerate() {
+            let lf_rect = geometry
+                .lf_group_rect(lf_idx as u64)
+                .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+            let tx0 = (lf_rect.x0 / 64) as usize;
+            let ty0 = (lf_rect.y0 / 64) as usize;
+            let tw = lf_rect.width.div_ceil(64) as usize;
+            let th = lf_rect.height.div_ceil(64) as usize;
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let gx = tx0 + lx;
+                    let gy = ty0 + ly;
+                    if gx < cfl_tiles_w
+                        && gy < cfl_tiles_h
+                        && let Some(slot) = hf_cfl_tiles.get_mut(gy * cfl_tiles_w + gx)
+                    {
+                        *slot = lf_state.cfl.at(lx as u32, ly as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(DecodedJpegVardct {
+        headers,
+        icc_profile,
+        header,
+        lf_dequant,
+        quantizer: vardct.quantizer,
+        dequant_matrices: hf_params.matrices,
+        channel_dims,
+        blocks,
+        lf_chan_corr: vardct.lf_chan_corr,
+        hf_cfl_tiles,
+        cfl_tiles_w,
+        extra_precision,
+        first_hf_mul,
+    })
+}
+
 /// Decodes the first displayed regular frame's LF image: a preview at 1/8
 /// resolution (`ceil(width / 8)` × `ceil(height / 8)` of the stored frame)
 /// without touching any HF section.
@@ -3671,6 +4074,7 @@ struct LfStageOutput {
     patches: crate::frame::patches::PatchDictionary,
     splines: jpxl_core::splines::SplinesBundle,
     noise_params: Option<crate::frame::noise::NoiseParams>,
+    lf_dequant: crate::vardct::quantizer::LfChannelDequantization,
     vardct: crate::vardct::quantizer::LfGlobalVarDct,
     global_tree: Option<crate::modular::GlobalTree>,
     ec_partial: crate::modular::PartialModular,
@@ -3929,6 +4333,7 @@ fn decode_lf_stage<'a>(
         patches,
         splines,
         noise_params,
+        lf_dequant,
         vardct,
         global_tree,
         ec_partial,
@@ -4005,6 +4410,7 @@ fn decode_vardct_frame(
         patches,
         splines,
         noise_params,
+        lf_dequant: _,
         vardct,
         global_tree,
         mut ec_partial,

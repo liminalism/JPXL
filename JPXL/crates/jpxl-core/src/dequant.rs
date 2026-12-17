@@ -650,6 +650,14 @@ impl DequantParams {
         self.raw = Some(planes);
     }
 
+    /// Read-only view of the decoded RAW planes (three channel matrices in
+    /// `[X, Y, B]` order); `Some` only when `mode == EncodingMode::Raw` and
+    /// the modular sub-bitstream has been populated.
+    #[must_use]
+    pub const fn raw_planes(&self) -> Option<&[Vec<f32>; 3]> {
+        self.raw.as_ref()
+    }
+
     /// Read-only view of `params` (three channel rows).
     #[must_use]
     pub const fn mode_params(&self) -> &[Vec<f64>; 3] {

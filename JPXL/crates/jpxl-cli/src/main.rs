@@ -46,10 +46,12 @@ did not name.
 
 Common encodes:
     jpxl encode photo.png                    Lossless, to photo.jxl
+    jpxl encode --lossless-jpeg photo.jpg    Lossless JPEG bitstream recompression
     jpxl encode --quality photo.jpg          Lossy at the effort's default score
     jpxl encode --quality 90 photo.jpg out.jxl
     jpxl encode --quality --effort fast photo.jpg
     jpxl decode photo.jxl                    Back to photo.png
+    jpxl decode photo.jxl photo.jpg          Reconstructs exact JPEG when `jbrd` is present
 
 Raster formats in and out: PNG, JPEG, WebP, TIFF, BMP, GIF, ICO, TGA, QOI,
 PGM, PPM. Input format is sniffed from the bytes; output format comes from the
@@ -63,6 +65,9 @@ Encode options:
                                   This is the normal way to ask for lossy
                                   output.
     --lossy                       --quality with the effort's default score.
+    --lossless-jpeg               Losslessly recompress a JPEG-1 bitstream into
+                                  a Part 2 container with a `jbrd` box (reconstructs
+                                  byte-for-byte with `jpxl decode` or `djxl`)
     --effort <mode|1..9>          Lossy effort fast|balanced (the search-latency
                                   budget, and the --quality default). A digit
                                   1..9 is the lossless Modular search effort
@@ -97,6 +102,9 @@ Decode options:
                                   absent)
     --all-frames                  Stream all presented frames into an output
                                   directory as frame-000000.png + animation.json
+    --reconstruct-jpeg            Require byte-exact JPEG-1 bitstream reconstruction
+                                  from a Part 2 `jbrd` box (automatic when writing
+                                  `.jpg`/`.jpeg` from a container carrying `jbrd`)
 
     --quality is a minimum SSIMULACRA2 score (0..100, 100 = lossless), not a
     distance: cjxl's -d targets butteraugli, a different (and inverted) scale.
@@ -368,6 +376,7 @@ fn cmd_decode(args: &[String]) -> u8 {
     let mut frame_index: Option<u32> = None;
     let mut want_preview = false;
     let mut all_frames = false;
+    let mut reconstruct_jpeg = false;
     let mut positional = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -407,6 +416,7 @@ fn cmd_decode(args: &[String]) -> u8 {
             }
             "--preview" => want_preview = true,
             "--all-frames" => all_frames = true,
+            "--reconstruct-jpeg" => reconstruct_jpeg = true,
             other if other.starts_with('-') && other != "-" => {
                 fail(&format!("unknown `decode` option `{other}`"));
                 return EXIT_ERROR;
@@ -415,10 +425,14 @@ fn cmd_decode(args: &[String]) -> u8 {
         }
     }
 
-    let mode_count =
-        u8::from(frame_index.is_some()) + u8::from(want_preview) + u8::from(all_frames);
+    let mode_count = u8::from(frame_index.is_some())
+        + u8::from(want_preview)
+        + u8::from(all_frames)
+        + u8::from(reconstruct_jpeg);
     if mode_count > 1 {
-        fail("`--frame`, `--preview`, and `--all-frames` are mutually exclusive");
+        fail(
+            "`--frame`, `--preview`, `--all-frames`, and `--reconstruct-jpeg` are mutually exclusive",
+        );
         return EXIT_ERROR;
     }
 
@@ -435,9 +449,10 @@ fn cmd_decode(args: &[String]) -> u8 {
         );
     }
 
+    let default_ext = if reconstruct_jpeg { "jpg" } else { "png" };
     let (input, output) = match positional.as_slice() {
         [input, output] => ((*input).clone(), (*output).clone()),
-        [input] => match default_output(input, "png") {
+        [input] => match default_output(input, default_ext) {
             Ok(output) => ((*input).clone(), output),
             Err(error) => {
                 fail(&error);
@@ -458,6 +473,47 @@ fn cmd_decode(args: &[String]) -> u8 {
             return EXIT_ERROR;
         }
     };
+
+    let inferred_format = format.or_else(|| image_io::RasterFormat::from_path(output).ok());
+    let auto_reconstruct = !reconstruct_jpeg
+        && frame_index.is_none()
+        && !want_preview
+        && !all_frames
+        && inferred_format == Some(image_io::RasterFormat::Jpeg)
+        && jpxl_decode::container::is_container(&bytes)
+        && {
+            let mut guard = jpxl_core::limits::AllocGuard::new(&Limits::default());
+            jpxl_decode::container::BoxTree::parse(&bytes, &mut guard)
+                .ok()
+                .is_some_and(|tree| tree.jpeg_reconstruction().is_some())
+        };
+
+    if reconstruct_jpeg || auto_reconstruct {
+        match jpxl::reconstruct_jpeg(&bytes) {
+            Ok(jpeg) => {
+                return match write_path(output, &jpeg) {
+                    Ok(()) => {
+                        status_line(
+                            output,
+                            &format!(
+                                "{output}: reconstructed lossless JPEG ({} bytes)",
+                                jpeg.len()
+                            ),
+                        );
+                        EXIT_OK
+                    }
+                    Err(err) => {
+                        fail(&format!("{output}: {err}"));
+                        EXIT_ERROR
+                    }
+                };
+            }
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        }
+    }
 
     let image = if want_preview {
         match jpxl::decode_preview(&bytes) {
@@ -772,6 +828,8 @@ fn cmd_encode(args: &[String]) -> u8 {
     let mut quality_fallback = jpxl::QualityFallback::Refuse;
     // Experimental text/UI routed candidate competition (`--text-routing`).
     let mut text_routing = false;
+    // Lossless JPEG-1 bitstream recompression (`--lossless-jpeg`).
+    let mut lossless_jpeg = false;
     // Perceptual metric for `--quality` (`--perceptual-metric`).
     let mut perceptual_metric = jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2;
     // Fixed-quantizer expert mode.
@@ -824,6 +882,7 @@ fn cmd_encode(args: &[String]) -> u8 {
                 }
             }
             "--lossy" => quality = Some(None),
+            "--lossless-jpeg" => lossless_jpeg = true,
             "--text-routing" => text_routing = true,
             "--perceptual-metric" => {
                 let Some(mode) = rest.next() else {
@@ -1244,6 +1303,44 @@ fn cmd_encode(args: &[String]) -> u8 {
             return EXIT_ERROR;
         }
     };
+
+    if lossless_jpeg {
+        if quality.is_some() || rate_target.is_some() || global_scale.is_some() {
+            fail(
+                "`--lossless-jpeg` cannot be combined with lossy options (`--quality`, `--bpp`, `--target-bytes`, `--global-scale`)",
+            );
+            return EXIT_ERROR;
+        }
+        let encoded = match jpxl::recompress_jpeg(&bytes) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        };
+        return match write_path(output, &encoded) {
+            Ok(()) => {
+                let savings_pct = if bytes.is_empty() {
+                    0.0
+                } else {
+                    (1.0 - (encoded.len() as f64 / bytes.len() as f64)) * 100.0
+                };
+                status_line(
+                    output,
+                    &format!(
+                        "{output}: lossless JPEG recompression, {} -> {} bytes ({savings_pct:+.1}% saved)",
+                        bytes.len(),
+                        encoded.len()
+                    ),
+                );
+                EXIT_OK
+            }
+            Err(err) => {
+                fail(&format!("{output}: {err}"));
+                EXIT_ERROR
+            }
+        };
+    }
 
     let image = match image_io::decode_input(&bytes, background) {
         Ok(image) => image,

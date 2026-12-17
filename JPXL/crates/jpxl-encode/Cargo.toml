@@ -11,12 +11,14 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+brotli.workspace = true
 jpxl-bitstream.workspace = true
 jpxl-core = { workspace = true }
 # The write side of Annex C (slice 11.5). The read side of the same crate is a
 # peer, not a layer: nothing here calls it, and the round-trip tests are what
 # prove the two agree.
 jpxl-entropy.workspace = true
+jpxl-jpeg.workspace = true
 rayon = { workspace = true, optional = true }
 wide = { workspace = true, optional = true }
 

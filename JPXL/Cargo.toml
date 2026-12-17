@@ -30,6 +30,7 @@ categories = ["multimedia::images", "encoding", "compression"]
 jpxl-bitstream = { path = "crates/jpxl-bitstream", version = "0.3.0" }
 jpxl-core = { path = "crates/jpxl-core", version = "0.3.0" }
 jpxl-entropy = { path = "crates/jpxl-entropy", version = "0.3.0" }
+jpxl-jpeg = { path = "crates/jpxl-jpeg", version = "0.3.0" }
 jpxl-decode = { path = "crates/jpxl-decode", version = "0.3.0" }
 jpxl-encode = { path = "crates/jpxl-encode", version = "0.3.0" }
 jpxl-encode-policy = { path = "crates/jpxl-encode-policy", version = "0.3.0" }
@@ -47,6 +48,13 @@ fast_image_resize = "=6.0.0"
 rayon = "1.10"
 # Portable SIMD for leaf kernels (DCT butterflies, Gaborish, quantize).
 wide = "0.7"
+# Pure-Rust RFC 7932 Brotli codec (BSD-3-Clause / MIT, safe Rust by default).
+# Used by jpxl-decode (brotli-decompressor) for Part 2 §9.7 `brob` box
+# decompression and §9.11 `jbrd` JPEG reconstruction payloads, and by
+# jpxl-encode (brotli) for compressing `jbrd` payloads. Dependency decision
+# recorded in docs/PLAN.md and AKR per AGENTS.md §6.
+brotli-decompressor = "6.4"
+brotli = "9.1"
 # SSIMULACRA2 perceptual metric (BSD-2-Clause), for grading lossy encodes
 # against the oracle. MEASUREMENT ONLY, and off by default: it is an optional
 # dependency of the jpxl-conformance harness behind its `ssimulacra2` feature,

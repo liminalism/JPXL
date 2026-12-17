@@ -237,6 +237,14 @@ impl<'a> EntropyWriter<'a> {
         }
     }
 
+    /// Number of bits (`0..=7`) needed to pad the current byte to a byte
+    /// boundary.
+    #[must_use]
+    pub const fn bits_to_byte_boundary(&self) -> u32 {
+        let rem = self.nbits & 7;
+        if rem == 0 { 0 } else { 8 - rem }
+    }
+
     /// Writes the low `n` bits (`0..=32`) of `value`, MSB-first.
     pub fn put_bits(&mut self, value: u32, n: u32) {
         if n == 0 {

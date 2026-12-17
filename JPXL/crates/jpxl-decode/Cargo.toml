@@ -22,9 +22,11 @@ trace = ["jpxl-bitstream/trace"]
 thumb = ["dep:fast_image_resize"]
 
 [dependencies]
+brotli-decompressor.workspace = true
 jpxl-bitstream.workspace = true
 jpxl-core.workspace = true
 jpxl-entropy.workspace = true
+jpxl-jpeg.workspace = true
 fast_image_resize = { workspace = true, optional = true }
 
 [dev-dependencies]

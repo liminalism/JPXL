@@ -31,6 +31,8 @@ pub enum EncodeError {
     /// were trained on and the symbols the replay pass produced disagree —
     /// always a bug on this side, never in the caller's image.
     Entropy(EntropyError),
+    /// Lossless JPEG recompression rejected a malformed or unsupported JPEG.
+    Jpeg(jpxl_jpeg::JpegError),
     /// The image is outside the subset this encoder produces.
     ///
     /// `clause` names where the restriction comes from, so the message says
@@ -73,6 +75,7 @@ impl fmt::Display for EncodeError {
             Self::Core(err) => write!(f, "{err}"),
             Self::Plan(err) => write!(f, "plan rejected: {err}"),
             Self::Entropy(err) => write!(f, "entropy: {err}"),
+            Self::Jpeg(err) => write!(f, "jpeg: {err}"),
             Self::Unsupported { what, clause } => {
                 write!(f, "unsupported: {what} (18181-1 {clause})")
             }
@@ -94,6 +97,7 @@ impl std::error::Error for EncodeError {
             Self::Core(err) => Some(err),
             Self::Plan(err) => Some(err),
             Self::Entropy(err) => Some(err),
+            Self::Jpeg(err) => Some(err),
             _ => None,
         }
     }
@@ -114,6 +118,12 @@ impl From<JpxlError> for EncodeError {
 impl From<EntropyError> for EncodeError {
     fn from(err: EntropyError) -> Self {
         Self::Entropy(err)
+    }
+}
+
+impl From<jpxl_jpeg::JpegError> for EncodeError {
+    fn from(err: jpxl_jpeg::JpegError) -> Self {
+        Self::Jpeg(err)
     }
 }
 
