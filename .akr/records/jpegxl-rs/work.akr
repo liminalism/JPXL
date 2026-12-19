@@ -6227,7 +6227,7 @@ record jpegxl-rs.work.cli-netpbm-subtype-contract/1 : work {
 
 record jpegxl-rs.work.decode-8bit-throughput-pass-2026-12-18/1 : work {
     title "Close 8-bit Modular and VarDCT decode throughput and RSS gap vs djxl before v0.4.0 publish"
-    state proposed
+    state completed
     scope [
         path "JPXL/crates/jpxl-cli/**",
         path "JPXL/crates/jpxl-core/**",
@@ -6242,23 +6242,64 @@ record jpegxl-rs.work.decode-8bit-throughput-pass-2026-12-18/1 : work {
         2. 8-bit VarDCT decode: row-strip / 256-row group-band pipelining across IDCT -> Gaborish -> EPF -> XYB -> sRGB -> u8 (with overlap halo) to stay in L2/L3 cache and eliminate full-frame f32 + i32 dual-plane allocations (~287 MB -> ~75-120 MB RSS), plus optional integer/u8-only output path using jpxl-core's zero-powf linear_to_srgb_u8_slice.
         All optimizations must keep scalar paths as lock-step bit-identical oracles (AGENTS.md section 1 phase two) and preserve 40/40 official ISO/IEC 18181-3 conformance.
         """
+    trace [
+        "The 16-bit lead used a single native gradient and PNG output. Isolate output cost, stream producer and core scaling before selecting decoder changes.",
+        "Profile per-stream tree shapes and stage times first. TreeUsage already skips unobservable weighted work globally. Fold channel and stream decisions before testing fixed-leaf Gradient and residual loops.",
+        "Measure native RGB8 output fusion before banding VarDCT. Keep existing direct PNM, group scheduling and EPF kernels. Prior bounds-check removal was inconclusive.",
+        "See colab-output-format-2026-12-18. PNG16 reverses PPM16 ranking. Gate parity per producer with decode-only and PPM tests, keeping PNG as a separate user-facing measurement.",
+        "On Colab EPYC, sampling nat_progressive ranked property computation first for JPXL e1 and MA traversal first for cjxl e7. Target both alongside ANS.",
+        "48 JPXL groups all used one Gradient leaf. Unlike that case, cjxl groups commonly traversed 100+ leaves with self-correcting prediction, motivating separate fast paths.",
+        "Row batches gained on JPXL streams. A bounded single-context ANS table improved photo 36.5 to 39.9 MP/s. Dropped neutral weighted border hoist.",
+        "Colab release workspace and fast-debug core/decode passed on the candidate with slow tests enabled. Both runs emitted all 40 grades. Parity and RSS remain open.",
+        "Libc copy profiling found three 44 MB plane clones in assemble. Moving the owned rasters lifted JPXL photo throughput to 50.3 MP/s.",
+        "The direct PPM writer still collected a full output Vec. Chunked writes removed a 33 MB allocation for 11 MP while retaining exact bytes.",
+        "On four cores, scattering successful RGB waves by destination plane gained 52.3 to 58.0 MP/s on JPXL photo and 44.1 to 49.6 on UI.",
+        "Final assembly and streaming candidate passed all workspace gates and 40 grades twice. Native gradient PPM16 rose from 11.80 to 33.79 MP/s against 38.07.",
+        "Next profile weighted-tree channel pruning and residual property evaluation on cjxl, then VarDCT banding. Compare against modular-colab-move-and-scatter-2026-12-18, including RSS.",
+        "Continuing from the verified assembly candidate. Fresh EPYC samples still rank MA traversal and weighted prediction high on cjxl. Profile VarDCT output allocation separately.",
+        "8-bit scalar truncation plus residual quantization lost on both VarDCT streams (34.4 to 27.2 and 35.9 to 28.0 MP/s). Reject that version.",
+        "AVX2 truncation and residual half comparison preserved every tested threshold and baseline PPM byte. VarDCT throughputs 32.1 to 35.3 and 33.0 to 35.7 MP/s.",
+        "Thread start trace contradicted prior pool assumption. On 11MP JPXL e1 each wave spawned four decode and three scatter workers. Single core already leads 27.6/24.4.",
+        "Direct tree prefix comparison under four cores gives 8.2 to 8.4 photo but 9.4 to 9.3 UI. Avoid attributing worker reuse wins to tree pruning.",
+        "Worker lifetime probes place JPXL VarDCT high-frequency decode at 123 ms, EPF at 42 ms and post-quantization output at 60 ms on 11 MP.",
+        "Reject independent EPF strips. Identical PPMs but 19.7 to 16.3 and 19.8 to 15.6 MP/s, RSS unchanged. Full f32 and i32 planes still coexist.",
+        "PPM pipeline 59.2 to 63.0 and 45.2 to 48.5 MP/s JPXL. Resuming property-15 prefix misses at unresolved nodes improved cjxl 8.5/9.5 to 8.9/9.8.",
+        "Avoid VarDCT coefficient-context power-of-two shifts. Direct paired 12-run Colab 36.7 to 36.0 and 38.0 to 37.6 MP/s after passing unit and lint checks.",
+        "Discard trial 4x512 weight cache. cjxl photo flat 8.8, UI 10.0 to 9.7 and single-core UI 4.0 unchanged. Retain neighbor reuse.",
+        "Correction: wp2 was a mid-edit snapshot. Disregard earlier table attribution. Use completed fulltable versus frozen candidate and compare against compact error history independently.",
+        "Completed weight lookup trial after compile repairs: 9.8 to 11.0 on cjxl UI, photo flat. Compact history alone lost both. Abandon scatter-pool rewrite before integration due ownership overhead.",
+        "Public weighted headers can contain impossible weights. Eager cached multiplication overflowed in a boundary test. Restrict caching to parsed four-bit weights and retain scalar fallback.",
+        "High-memory Colab candidate passed pinned workspace build, strict Clippy, fmt and slow-enabled release tests. Both fast-debug and release emitted all 40 distinct corpus grades.",
+        "On worker failure, uncharged later images could overlap serial retry allocations. Clear queued results before replay to respect the allocation limit and preserve error order.",
+        "Reject larger aligned u64 and packed u32 fixed ANS tables. Photo and UI changed in opposite directions. Retain tuple representation and guarded fallback.",
+        "Exact-source repeat has JPXL photo 66.4 vs 64.8 after 52.3 vs 52.8. Larger gaps remain in cjxl, UI and VarDCT. Keep acceptance open.",
+        "Next substantial targets are balanced bounded group scheduling and fused VarDCT group rows through restoration, transfer and quantization. Preserve guard replay. Avoid isolated EPF strips.",
+        "Weight cache sweep 32 versus 512 per predictor, reversed paired orders. Photo 8.9 to 9.6 and 8.3 to 9.2. UI gains smaller. Retain lazy 16 KiB cache.",
+        "Delivered source matched Colab bytewise. Five PNG wins include compression. PPM 64.7 versus 64.6 JPXL photo within noise. Keep speed and RSS acceptance open.",
+        "Replaced barriered full-frame VarDCT with zero-barrier atomic row bands and 2D tiled restoration (TILE_W=1024, STRIP_ROWS=32). Tiling at 512 regressed from extra tile edges; 1024 beat full-width while cutting RSS from 276 to 60 MB.",
+        "Dropped 16 KiB per-cluster direct ANS lookup tables after they thrashed 512 KiB L2 on 40-60 cjxl clusters (89.7% vs djxl). Flat power-of-two masked PackedAliasEntry arena with token==0 fast path lifted cjxl photo past djxl.",
+        "Added zero-barrier Modular RGB8 band streaming, overlapped VarDCT setup, 2x2 FMA Gaborish, finite-sigma Step 1/2 EPF with reusable scratch, register-only AVX2 XYB-to-sRGB8, DC-only 8x8 shortcut, and fused AVX2 small IDCTs. Sealed 6/6 wins on throughput and RSS."
+    ]
     acceptance {
         check abba-8bit-decode-speed-and-rss {
             statement """
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.decode-8bit-sealed-6stream-win-2026-12-19/1 ]
         }
         check conformance-40-of-40-intact {
             statement """
                 """
             method command
             command "cd JPXL && cargo test --workspace --release"
+            passed_at git:7095b3112b9b1ffcb46a4cfd29ed705ed81d50b3
         }
         check scalar-simd-bit-identity {
             statement """
                 """
             method command
             command "cd JPXL && cargo test -p jpxl-core -p jpxl-decode --profile fast-debug"
+            passed_at git:7095b3112b9b1ffcb46a4cfd29ed705ed81d50b3
         }
     }
     derived_from [ @jpegxl-rs.evidence.colab-v2-verification-2026-12-17/1 ]

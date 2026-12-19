@@ -1005,6 +1005,16 @@ pub fn transpose_into(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
         debug_assert!(false, "transpose buffers are too short");
         return;
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if rows.is_multiple_of(8) && cols.is_multiple_of(8) && crate::cpu::has_avx2() {
+        // SAFETY: `has_avx2()` confirmed AVX2 support, `rows` and `cols` are
+        // multiples of 8, and `src.len() >= rows * cols && dst.len() >= rows * cols`.
+        #[allow(unsafe_code, reason = "AVX2 8x8 tiled transpose verified by has_avx2")]
+        unsafe {
+            avx2::transpose_tiled_8x8(src, dst, rows, cols);
+        }
+        return;
+    }
     for r in 0..rows {
         for c in 0..cols {
             dst[c * rows + r] = src[r * cols + c];
@@ -1171,8 +1181,62 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
+    #[allow(clippy::cast_precision_loss)]
     fn column_pass_f32x8_small_inv(m: &mut [f32], rows: usize, cols: usize) {
-        super::column_pass_small_lanes::<crate::simd::avx2::F32x8, false>(m, rows, cols);
+        use core::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
+
+        use crate::simd::F32Vec;
+        use crate::simd::avx2::F32x8;
+
+        let n = rows.saturating_mul(cols);
+        if m.len() < n || !cols.is_multiple_of(8) {
+            super::column_pass_small_lanes::<F32x8, false>(m, rows, cols);
+            return;
+        }
+        let scale = F32x8::splat((rows as f32).sqrt());
+        let mp = m.as_mut_ptr();
+        macro_rules! run_inv {
+            ($n:literal, $inv:ident) => {{
+                for c in (0..cols).step_by(8) {
+                    let mut col = [F32x8::splat(0.0); $n];
+                    // SAFETY: `m.len() >= rows * cols`, `r < rows == $n`,
+                    // `c + 8 <= cols`, and AVX2 is enabled on this fn.
+                    #[allow(unsafe_code, reason = "proven in-bounds AVX2 column IDCT")]
+                    unsafe {
+                        for (r, slot) in col.iter_mut().enumerate() {
+                            *slot = F32x8(_mm256_loadu_ps(mp.add(r * cols + c)));
+                        }
+                    }
+                    super::$inv(&mut col);
+                    // SAFETY: same in-bounds contract as load above.
+                    #[allow(unsafe_code, reason = "proven in-bounds AVX2 column IDCT")]
+                    unsafe {
+                        for (r, slot) in col.iter().enumerate() {
+                            _mm256_storeu_ps(mp.add(r * cols + c), (*slot * scale).0);
+                        }
+                    }
+                }
+            }};
+        }
+        match rows {
+            0 => {}
+            1 => {
+                for c in (0..cols).step_by(8) {
+                    // SAFETY: `c + 8 <= cols <= m.len()`.
+                    #[allow(unsafe_code, reason = "proven in-bounds AVX2 scale")]
+                    unsafe {
+                        let v = F32x8(_mm256_loadu_ps(mp.add(c)));
+                        _mm256_storeu_ps(mp.add(c), (v * scale).0);
+                    }
+                }
+            }
+            2 => run_inv!(2, dct_ii_2),
+            4 => run_inv!(4, dct_iii_4),
+            8 => run_inv!(8, dct_iii_8_lanes),
+            16 => run_inv!(16, dct_iii_16_lanes),
+            32 => run_inv!(32, dct_iii_32_lanes),
+            _ => super::column_pass_small_lanes::<F32x8, false>(m, rows, cols),
+        }
     }
 
     /// [`super::half_column_pass`] over AVX2 lanes, compiled with AVX2.
@@ -1186,6 +1250,185 @@ mod avx2 {
         } else {
             super::large_avx2::half_column_pass_large(m, rows, cols);
         }
+    }
+
+    /// 8x8 tiled AVX2 transpose for `rows x cols` matrices whose dimensions
+    /// are multiples of 8. Bit-identical to scalar transposition.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn transpose_tiled_8x8(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
+        use core::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
+
+        use crate::simd::avx2::F32x8;
+
+        let n = rows.saturating_mul(cols);
+        if src.len() < n || dst.len() < n || !rows.is_multiple_of(8) || !cols.is_multiple_of(8) {
+            return;
+        }
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        for r0 in (0..rows).step_by(8) {
+            for c0 in (0..cols).step_by(8) {
+                let base = r0 * cols + c0;
+                // SAFETY: `r0 + 7 < rows`, `c0 + 8 <= cols`, `src.len() >= rows * cols`,
+                // `dst.len() >= rows * cols`, and AVX2 is enabled on this fn.
+                #[allow(unsafe_code, reason = "proven in-bounds 8x8 AVX2 transpose")]
+                unsafe {
+                    let mut block = [
+                        F32x8(_mm256_loadu_ps(sp.add(base))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + cols))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + 2 * cols))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + 3 * cols))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + 4 * cols))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + 5 * cols))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + 6 * cols))),
+                        F32x8(_mm256_loadu_ps(sp.add(base + 7 * cols))),
+                    ];
+                    F32x8::transpose_8x8(&mut block);
+                    let dbase = c0 * rows + r0;
+                    _mm256_storeu_ps(dp.add(dbase), block[0].0);
+                    _mm256_storeu_ps(dp.add(dbase + rows), block[1].0);
+                    _mm256_storeu_ps(dp.add(dbase + 2 * rows), block[2].0);
+                    _mm256_storeu_ps(dp.add(dbase + 3 * rows), block[3].0);
+                    _mm256_storeu_ps(dp.add(dbase + 4 * rows), block[4].0);
+                    _mm256_storeu_ps(dp.add(dbase + 5 * rows), block[5].0);
+                    _mm256_storeu_ps(dp.add(dbase + 6 * rows), block[6].0);
+                    _mm256_storeu_ps(dp.add(dbase + 7 * rows), block[7].0);
+                }
+            }
+        }
+    }
+
+    /// In-register 8x8 normative `IDCT_2D` over AVX2 lanes: loads 8 rows,
+    /// runs `dct_iii_8_lanes` + `* sqrt(8)`, transposes in registers, runs
+    /// `dct_iii_8_lanes` + `* sqrt(8)`, and stores directly to `out`.
+    ///
+    /// Executes the exact same IEEE-754 operations in the exact same order as
+    /// `idct_2d_in_place` for `(8, 8)`, so every output float is bit-identical.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn idct_8x8_into(coeffs: &[f32], out: &mut [f32]) {
+        use crate::simd::F32Vec;
+        use crate::simd::avx2::F32x8;
+
+        let scale = F32x8::splat(8.0f32.sqrt());
+        let mut v = [
+            F32x8::load(&coeffs[0..]),
+            F32x8::load(&coeffs[8..]),
+            F32x8::load(&coeffs[16..]),
+            F32x8::load(&coeffs[24..]),
+            F32x8::load(&coeffs[32..]),
+            F32x8::load(&coeffs[40..]),
+            F32x8::load(&coeffs[48..]),
+            F32x8::load(&coeffs[56..]),
+        ];
+        super::dct_iii_8_lanes(&mut v);
+        for slot in &mut v {
+            *slot = *slot * scale;
+        }
+        F32x8::transpose_8x8(&mut v);
+        super::dct_iii_8_lanes(&mut v);
+        for (r, slot) in v.into_iter().enumerate() {
+            (slot * scale).store(&mut out[r * 8..]);
+        }
+    }
+
+    /// Fused AVX2 column-IDCT + in-register 8x8 tiled transpose from `src`
+    /// (`in_rows x in_cols`) directly into `dst` (`in_cols x in_rows`), for
+    /// `in_rows in {8, 16, 32}` and `in_cols` a multiple of 8. Bit-identical
+    /// to running `column_pass(src, in_rows, in_cols, false)` followed by
+    /// `transpose_into(src, dst, in_rows, in_cols)`.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn column_idct_transpose_into(
+        src: &[f32],
+        dst: &mut [f32],
+        in_rows: usize,
+        in_cols: usize,
+    ) {
+        use core::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
+
+        use crate::simd::F32Vec;
+        use crate::simd::avx2::F32x8;
+
+        let n = in_rows.saturating_mul(in_cols);
+        if src.len() < n
+            || dst.len() < n
+            || !in_cols.is_multiple_of(8)
+            || !matches!(in_rows, 8 | 16 | 32)
+        {
+            return;
+        }
+        let scale = F32x8::splat((in_rows as f32).sqrt());
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+
+        macro_rules! run_fused {
+            ($nr:literal, $inv:ident) => {{
+                for c0 in (0..in_cols).step_by(8) {
+                    let mut col = [F32x8::splat(0.0); $nr];
+                    // SAFETY: `src.len() >= in_rows * in_cols`, `r < $nr == in_rows`,
+                    // `c0 + 8 <= in_cols`, and AVX2 is enabled on this fn.
+                    #[allow(unsafe_code, reason = "proven in-bounds fused AVX2 column IDCT")]
+                    unsafe {
+                        for (r, slot) in col.iter_mut().enumerate() {
+                            *slot = F32x8(_mm256_loadu_ps(sp.add(r * in_cols + c0)));
+                        }
+                    }
+                    super::$inv(&mut col);
+                    for slot in &mut col {
+                        *slot = *slot * scale;
+                    }
+                    for r0 in (0..$nr).step_by(8) {
+                        let mut blk = [
+                            col[r0],
+                            col[r0 + 1],
+                            col[r0 + 2],
+                            col[r0 + 3],
+                            col[r0 + 4],
+                            col[r0 + 5],
+                            col[r0 + 6],
+                            col[r0 + 7],
+                        ];
+                        F32x8::transpose_8x8(&mut blk);
+                        #[allow(
+                            unsafe_code,
+                            reason = "proven in-bounds fused AVX2 transpose store"
+                        )]
+                        // SAFETY: `dst.len() >= in_cols * in_rows`, `c0 + i < in_cols`,
+                        // `r0 + 8 <= in_rows`.
+                        unsafe {
+                            for (i, row) in blk.into_iter().enumerate() {
+                                _mm256_storeu_ps(dp.add((c0 + i) * in_rows + r0), row.0);
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        match in_rows {
+            8 => run_fused!(8, dct_iii_8_lanes),
+            16 => run_fused!(16, dct_iii_16_lanes),
+            32 => run_fused!(32, dct_iii_32_lanes),
+            _ => {}
+        }
+    }
+
+    /// Fused AVX2 `IDCT_2D` for all `{8, 16, 32} x {8, 16, 32}` shapes.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn idct_2d_small_into(
+        coeffs: &[f32],
+        rows: usize,
+        cols: usize,
+        out: &mut [f32],
+        scratch: &mut [f32],
+    ) {
+        if cols > rows {
+            transpose_tiled_8x8(coeffs, scratch, rows, cols);
+            column_idct_transpose_into(scratch, out, cols, rows);
+        } else {
+            column_idct_transpose_into(coeffs, out, cols, rows);
+        }
+        column_pass_f32x8_small_inv(out, rows, cols);
     }
 }
 
@@ -1293,6 +1536,22 @@ pub fn dct_2d_into(
     dct_2d_in_place(out, scratch, rows, cols);
 }
 
+/// Constant sample produced by [`idct_2d_into`] on an 8x8 coefficient block
+/// whose AC entries are all `+0.0` and whose DC entry is `dc` (provided `dc`
+/// is finite and not `-0.0`).
+///
+/// Executes the exact same IEEE-754 operations in the exact same order as the
+/// two 8-point `dct_iii_8` passes plus `* sqrt(8)`, so filling all 64 output
+/// samples with this value is bit-identical to running full 8x8 `IDCT_2D`.
+#[must_use]
+#[inline(always)]
+pub fn idct_8x8_dc_only_sample(dc: f32) -> f32 {
+    let s = FRAC_1_SQRT_2;
+    let scale = 8.0f32.sqrt();
+    let pass1 = (((dc * s) * s) * s) * scale;
+    (((pass1 * s) * s) * s) * scale
+}
+
 /// `IDCT_2D` of 18181-1 I.7.3, into caller-provided buffers.
 ///
 /// `out[..rows * cols]` receives the `rows x cols` samples; `scratch` is
@@ -1310,8 +1569,37 @@ pub fn idct_2d_into(
         out.iter_mut().take(n).for_each(|s| *s = 0.0);
         return;
     }
-    out[..n].copy_from_slice(coeffs);
-    idct_2d_in_place(out, scratch, rows, cols);
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::cpu::has_avx2() {
+        if rows == 8 && cols == 8 {
+            // SAFETY: `has_avx2()` confirmed AVX2 support, and `coeffs.len() == 64`
+            // and `out.len() >= 64` were checked above.
+            #[allow(unsafe_code, reason = "in-register AVX2 8x8 IDCT verified by has_avx2")]
+            unsafe {
+                avx2::idct_8x8_into(coeffs, out);
+            }
+            return;
+        }
+        if matches!(rows, 8 | 16 | 32) && matches!(cols, 8 | 16 | 32) {
+            // SAFETY: `has_avx2()` confirmed AVX2 support, and `coeffs.len() == n`,
+            // `out.len() >= n`, and `scratch.len() >= n` were checked above.
+            #[allow(unsafe_code, reason = "fused AVX2 small 2D IDCT verified by has_avx2")]
+            unsafe {
+                avx2::idct_2d_small_into(coeffs, rows, cols, out, scratch);
+            }
+            return;
+        }
+    }
+    // Copy/transpose `coeffs` straight into `scratch` (avoiding the extra copy
+    // into `out` that `idct_2d_in_place` would overwrite immediately).
+    if cols > rows {
+        transpose_into(coeffs, scratch, rows, cols);
+    } else {
+        scratch[..n].copy_from_slice(coeffs);
+    }
+    column_pass(scratch, cols, rows, false);
+    transpose_into(scratch, out, cols, rows);
+    column_pass(out, rows, cols, false);
 }
 
 /// `DCT_2D` of 18181-1 I.7.3 on a row-major `rows x cols` sample matrix.
@@ -2891,5 +3179,77 @@ mod tests {
             }
         }
         assert_slice_close(&transpose(&t, 6, 4), &src, 0.0, "double transpose");
+    }
+
+    /// `idct_2d_into` (which uses the in-register AVX2 8x8 path and tiled 8x8
+    /// AVX2 transpose on AVX2 hosts) matches `idct_2d_in_place` bit for bit on
+    /// 8x8 and rectangular/larger Table I.1 shapes.
+    #[test]
+    fn idct_2d_into_matches_in_place_bitwise() {
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            #[allow(clippy::cast_precision_loss)]
+            let v = ((state >> 8) as f32 / 8_388_608.0) - 1.0;
+            v
+        };
+        for &(rows, cols) in &[
+            (8, 8),
+            (8, 16),
+            (16, 8),
+            (16, 16),
+            (8, 32),
+            (32, 8),
+            (16, 32),
+            (32, 16),
+            (32, 32),
+        ] {
+            let n = rows * cols;
+            let coeffs: Vec<f32> = (0..n).map(|_| next()).collect();
+            let mut expected = coeffs.clone();
+            let mut scratch_ref = vec![0.0f32; n];
+            idct_2d_in_place(&mut expected, &mut scratch_ref, rows, cols);
+
+            let mut actual = vec![0.0f32; n];
+            let mut scratch = vec![0.0f32; n];
+            idct_2d_into(&coeffs, rows, cols, &mut actual, &mut scratch);
+
+            for (i, (a, b)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "idct_2d_into {rows}x{cols} mismatch at {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idct_8x8_dc_only_sample_matches_idct_2d_bitwise() {
+        let mut coeffs = [0.0f32; 64];
+        let mut out = [0.0f32; 64];
+        let mut scratch = [0.0f32; 64];
+        for dc in [
+            0.0f32,
+            1.0,
+            -1.0,
+            0.123_456_7,
+            -0.987_654_3,
+            42.5,
+            1e-20,
+            -1e-20,
+            1e10,
+        ] {
+            coeffs[0] = dc;
+            idct_2d_into(&coeffs, 8, 8, &mut out, &mut scratch);
+            let fast = idct_8x8_dc_only_sample(dc);
+            for (i, &sample) in out.iter().enumerate() {
+                assert_eq!(
+                    fast.to_bits(),
+                    sample.to_bits(),
+                    "dc={dc} mismatch at {i}: {fast} vs {sample}"
+                );
+            }
+        }
     }
 }

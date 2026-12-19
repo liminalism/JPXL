@@ -83,6 +83,9 @@ impl ChannelSpec {
     }
 }
 
+/// Split-borrow of `(row y-2, row y-1, row y)` returned by [`Channel::row_window_3_mut`].
+pub(crate) type RowWindow3<'a> = (Option<&'a [i32]>, Option<&'a [i32]>, &'a mut [i32]);
+
 /// One channel of a modular image: a [`ChannelSpec`] plus its samples.
 ///
 /// Samples are stored in raster order, `width` per row.
@@ -166,6 +169,22 @@ impl Channel {
         &self.data
     }
 
+    /// All samples in raster order, mutably.
+    ///
+    /// Only the RCT's band splitter uses this: it needs the three channels as
+    /// three disjoint mutable slices at once, to hand one band of each to a
+    /// worker, which per-row borrowing cannot express.
+    pub(crate) fn samples_mut(&mut self) -> &mut [i32] {
+        &mut self.data
+    }
+
+    /// Consumes the channel and yields its samples in raster order, for frame
+    /// assembly.
+    #[must_use]
+    pub(crate) fn into_samples(self) -> Vec<i32> {
+        self.data
+    }
+
     /// `channel(x, y)` for in-bounds coordinates, `0` otherwise.
     ///
     /// Out-of-bounds reads never happen on the decoding path — H.3 guards every
@@ -206,6 +225,57 @@ impl Channel {
         {
             dest.copy_from_slice(src);
         }
+    }
+
+    /// The rows a raster decoder needs while writing row `y` in place.
+    ///
+    /// Returns `(above, current)`: row `y - 1` (absent on the first row) and
+    /// row `y` itself. This is the split-borrow form of [`Channel::row`] plus
+    /// a mutable row, so the H.3 prediction of a sample can read its
+    /// neighbours from the rows directly instead of gathering them through
+    /// [`Channel::get`] one coordinate at a time.
+    #[must_use]
+    pub(crate) fn row_window_mut(&mut self, y: u32) -> Option<(Option<&[i32]>, &mut [i32])> {
+        if y >= self.spec.height {
+            return None;
+        }
+        let width = self.spec.width as usize;
+        let start = (y as usize).checked_mul(width)?;
+        // Split *before* row `y`, so `rest` starts at it and `before` holds
+        // exactly the rows above.
+        let (before, rest) = self.data.split_at_mut(start);
+        let current = rest.get_mut(..width)?;
+        let above = if y > 0 {
+            before.get(start - width..start)
+        } else {
+            None
+        };
+        Some((above, current))
+    }
+
+    /// Three-row split borrow `(above2, above1, current)` for raster decoding
+    /// of row `y`, giving direct read slices to rows `y - 2` and `y - 1`
+    /// alongside a mutable slice to row `y` with zero per-pixel bounds checks.
+    #[must_use]
+    pub(crate) fn row_window_3_mut(&mut self, y: u32) -> Option<RowWindow3<'_>> {
+        if y >= self.spec.height {
+            return None;
+        }
+        let width = self.spec.width as usize;
+        let start = (y as usize).checked_mul(width)?;
+        let (before, rest) = self.data.split_at_mut(start);
+        let current = rest.get_mut(..width)?;
+        let above1 = if y > 0 {
+            before.get(start - width..start)
+        } else {
+            None
+        };
+        let above2 = if y > 1 {
+            before.get(start - 2 * width..start - width)
+        } else {
+            None
+        };
+        Some((above2, above1, current))
     }
 
     /// One row of samples, or an empty slice if `y` is out of range.
@@ -304,5 +374,36 @@ mod tests {
         assert!(ChannelSpec::new(0, 5).is_empty());
         assert!(ChannelSpec::new(5, 0).is_empty());
         assert!(!ChannelSpec::new(1, 1).is_empty());
+    }
+
+    #[test]
+    fn row_window_mut_reaches_the_final_row_and_its_neighbour() {
+        // 3x4, samples 0..12: the final row starts at 9 and its predecessor
+        // at 6. A split at `y * width + width` would run past the buffer.
+        let mut c = Channel::from_samples(ChannelSpec::new(3, 4), (0..12).collect()).expect("3x4");
+
+        let (above, row) = c.row_window_mut(0).expect("first row");
+        assert_eq!(above, None, "nothing above the first row");
+        assert_eq!(&*row, &[0, 1, 2]);
+
+        let (above, row) = c.row_window_mut(3).expect("final row");
+        assert_eq!(above, Some(&[6, 7, 8][..]), "the row above");
+        assert_eq!(&*row, &[9, 10, 11]);
+
+        {
+            let (_, row) = c.row_window_mut(3).expect("final row");
+            row[0] = -1;
+        }
+        assert_eq!(c.get(0, 3), -1, "writes land in the final row");
+
+        assert!(c.row_window_mut(4).is_none(), "past the bottom");
+    }
+
+    #[test]
+    fn row_window_mut_handles_a_single_sample() {
+        let mut c = Channel::from_samples(ChannelSpec::new(1, 1), vec![7]).expect("1x1");
+        let (above, row) = c.row_window_mut(0).expect("the only row");
+        assert_eq!(above, None);
+        assert_eq!(&*row, &[7]);
     }
 }

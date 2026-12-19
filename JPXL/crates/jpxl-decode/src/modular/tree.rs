@@ -87,6 +87,19 @@ pub const MAX_MUL_LOG: u32 = 30;
 /// The number of properties defined by Table H.4 before the per-channel ones.
 pub const NUM_STATIC_PROPERTIES: usize = 16;
 
+/// Most leaves [`MaTree::fast`] will compile.
+///
+/// The compiled form indexes nodes with a `u16` and lives in a fixed array, so
+/// the bound keeps it small: 512 leaves is 1023 nodes, still far inside the
+/// `u16` index range and enough for the deeper trees real streams use. Bigger
+/// trees keep the plain [`MaTree::traverse`].
+#[cfg(test)]
+const MAX_FAST_LEAVES: usize = 512;
+
+/// Most nodes a tree of [`MAX_FAST_LEAVES`] leaves can have: `2 * leaves - 1`.
+#[cfg(test)]
+const MAX_FAST_NODES: usize = 2 * MAX_FAST_LEAVES - 1;
+
 /// Bounds on MA tree shape, from the Annex M level table.
 ///
 /// Annex M caps "max_tree depth (H.4.2)" at 64 for level 5 and 2048 for level
@@ -249,6 +262,177 @@ impl MaTree {
     #[must_use]
     pub const fn depth(&self) -> u32 {
         self.depth
+    }
+
+    /// The leaf when the whole tree is a single leaf, which H.4.1 allows and
+    /// which makes every decision and every property dead.
+    ///
+    /// Crate-private: [`decode_channels`](super::decode_channels) uses it to
+    /// specialise the per-channel loop without growing the public API.
+    #[must_use]
+    pub(crate) fn sole_leaf(&self) -> Option<&Leaf> {
+        match self.nodes.as_slice() {
+            [TreeNode::Leaf(leaf)] => Some(leaf),
+            _ => None,
+        }
+    }
+
+    /// Compiles this tree into the flat branchless form of [`FastTree`], or
+    /// `None` when it is too big for the bounded stack scratch.
+    ///
+    /// Crate-private for the same reason as [`MaTree::sole_leaf`]: the
+    /// decoder uses it, the public API does not need it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn fast(&self) -> Option<FastTree> {
+        if self.num_leaves > MAX_FAST_LEAVES || self.nodes.len() > MAX_FAST_NODES {
+            return None;
+        }
+        let mut entries = [FastEntry {
+            property: 0,
+            value: 0,
+            left: 0,
+            right: 0,
+        }; MAX_FAST_NODES];
+        for (index, node) in self.nodes.iter().enumerate() {
+            let slot = entries.get_mut(index)?;
+            if let TreeNode::Decision {
+                property,
+                value,
+                left,
+                right,
+            } = node
+            {
+                *slot = FastEntry {
+                    property: *property,
+                    value: *value,
+                    left: u16::try_from(*left).ok()?,
+                    right: u16::try_from(*right).ok()?,
+                };
+            } else {
+                // A leaf: both branches stay at this node.
+                let here = u16::try_from(index).ok()?;
+                *slot = FastEntry {
+                    property: 0,
+                    value: 0,
+                    left: here,
+                    right: here,
+                };
+            }
+        }
+        Some(FastTree {
+            entries,
+            len: self.nodes.len(),
+        })
+    }
+
+    /// Builds the [`RootIndex`] for a channel, or `None` when the root does not
+    /// test one of the three properties the table can resolve.
+    ///
+    /// `channel_index` and `stream_index` are Table H.4 properties 0 and 1,
+    /// narrowed exactly as [`PropertyBuilder::compute`] narrows them.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn root_index(&self, channel_index: i32, stream_index: i32) -> Option<RootIndex> {
+        let TreeNode::Decision { property, .. } = self.nodes.first()? else {
+            return None;
+        };
+        let property = *property as usize;
+        if property != 0 && property != 1 && property != PROPERTY_MAX_ERROR {
+            return None;
+        }
+
+        let mut entries = [u32::MAX; ROOT_INDEX_ENTRIES];
+        let (low, high) = (ROOT_INDEX_LOW, ROOT_INDEX_HIGH);
+        let mut at = 0usize;
+        while at < ROOT_INDEX_ENTRIES {
+            let start = low.saturating_add(i32::try_from(at).unwrap_or(i32::MAX));
+            let mut index = 0usize;
+            let mut decisions = 0u32;
+            // The contiguous range of starting errors that takes exactly this
+            // path. A decision on max_error tightens one end: `> value` takes
+            // the left branch, so the left branch needs at least `value + 1`
+            // and the right branch at most `value`.
+            let (mut lo, mut hi) = (start, high);
+            // Where the prefix stops: a leaf, or the first decision the table
+            // cannot resolve (another property, or the depth cap).
+            let mut stop = u32::MAX;
+            loop {
+                match self.nodes.get(index) {
+                    Some(TreeNode::Leaf(_)) => {
+                        stop = u32::try_from(index).unwrap_or(u32::MAX);
+                        break;
+                    }
+                    Some(TreeNode::Decision {
+                        property,
+                        value,
+                        left,
+                        right,
+                    }) => {
+                        let property = *property as usize;
+                        let p = match property {
+                            PROPERTY_MAX_ERROR => start,
+                            0 => channel_index,
+                            1 => stream_index,
+                            _ => {
+                                stop = u32::try_from(index).unwrap_or(u32::MAX);
+                                break;
+                            }
+                        };
+                        if decisions >= ROOT_INDEX_MAX_DEPTH {
+                            // The fast walk can carry on from this decision.
+                            stop = u32::try_from(index).unwrap_or(u32::MAX);
+                            break;
+                        }
+                        if property == PROPERTY_MAX_ERROR {
+                            if p > *value {
+                                lo = lo.max(value.saturating_add(1));
+                            } else {
+                                hi = hi.min(*value);
+                            }
+                            if lo > hi {
+                                break;
+                            }
+                        }
+                        index = if p > *value { *left } else { *right };
+                        decisions += 1;
+                    }
+                    None => break,
+                }
+            }
+
+            let end = hi.max(start).min(high);
+            let last = usize::try_from(end - low).unwrap_or(ROOT_INDEX_ENTRIES - 1);
+            for entry in entries.iter_mut().take(last + 1).skip(at) {
+                *entry = stop;
+            }
+            at = last + 1;
+        }
+        // A table that never gets past the root would only cost a lookup per
+        // sample.
+        if entries.iter().all(|&entry| entry == u32::MAX || entry == 0) {
+            return None;
+        }
+        Some(RootIndex { entries })
+    }
+
+    /// The node `index` reaches for `max_error` before anything else has to be
+    /// looked at, or `None` for a miss.
+    ///
+    /// A leaf here lets the caller skip the property vector entirely; a
+    /// decision is where [`FastTree::traverse_from`] must start.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn root_index_node(&self, index: &RootIndex, max_error: i32) -> Option<usize> {
+        let offset = max_error.checked_sub(ROOT_INDEX_LOW)?;
+        let slot = usize::try_from(offset).ok()?;
+        let node = *index.entries.get(slot)?;
+        if node == u32::MAX {
+            return None;
+        }
+        let node = usize::try_from(node).ok()?;
+        self.nodes.get(node)?;
+        Some(node)
     }
 
     /// Which per-sample inputs a traversal of this tree, and its leaves'
@@ -477,6 +661,567 @@ impl MaTree {
     }
 }
 
+/// Entries of [`RootIndex`]: one per signed `max_error` in `-512..=511`.
+const ROOT_INDEX_ENTRIES: usize = 1024;
+
+/// First signed `max_error` the root index covers.
+const ROOT_INDEX_LOW: i32 = -512;
+
+/// Last signed `max_error` the root index covers.
+const ROOT_INDEX_HIGH: i32 = 511;
+
+/// Most decisions [`MaTree::root_index`] follows for one entry.
+const ROOT_INDEX_MAX_DEPTH: u32 = 16;
+
+/// Root decisions pre-resolved on properties 15, 0 and 1 alone.
+///
+/// Built by [`MaTree::root_index`] once per channel, on the stack, and consulted
+/// per sample by [`MaTree::root_index_node`]. An entry is the index of the node
+/// the leading decisions reach: a leaf when they end there, or the first
+/// decision they cannot resolve (another property, or the depth cap), where
+/// [`FastTree::traverse_from`] takes over. `u32::MAX` means no node was
+/// reached at all.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RootIndex {
+    entries: [u32; ROOT_INDEX_ENTRIES],
+}
+
+/// One node of the compiled tree [`FastTree`] walks.
+///
+/// A leaf points both branches at itself, so the traversal reads "both
+/// branches stay here" as the leaf test and needs no separate tag.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FastEntry {
+    property: u32,
+    value: i32,
+    left: u16,
+    right: u16,
+}
+
+/// A [`MaTree`] compiled to a flat array for branchless traversal.
+///
+/// Built by [`MaTree::fast`] for trees of at most [`MAX_FAST_LEAVES`] leaves
+/// and carried in a fixed-size array, so it costs no heap at all and can be a
+/// local of [`decode_channels`](super::decode_channels) rather than a
+/// per-sample allocation.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct FastTree {
+    entries: [FastEntry; MAX_FAST_NODES],
+    len: usize,
+}
+
+#[cfg(test)]
+impl FastTree {
+    /// `MA(properties)`, returning the leaf's node index.
+    ///
+    /// Each step reads the property, compares it with the threshold using the
+    /// spec's strict signed `>`, and selects the child with a mask instead of
+    /// a branch on the comparison, which is the one unpredictable branch per
+    /// decision in [`MaTree::traverse`]. Property indices past the end of
+    /// `properties` read as zero, exactly as `traverse` does. Construction
+    /// guarantees every index is in range and children point forward, so this
+    /// terminates in at most `len` steps and cannot fail.
+    pub(crate) fn traverse(&self, properties: &[i32]) -> usize {
+        self.traverse_from(0, properties)
+    }
+
+    /// [`FastTree::traverse`] starting at `start`, a node an earlier prefix
+    /// walk already reached.
+    pub(crate) fn traverse_from(&self, start: usize, properties: &[i32]) -> usize {
+        let mut index = start;
+        // Every step moves to a strictly larger index, so starting deeper can
+        // only shorten the walk; `len` is a safe bound for any start.
+        for _ in 0..self.len {
+            let Some(entry) = self.entries.get(index) else {
+                return index;
+            };
+            // A leaf points both children at itself, and a decision bypassed
+            // per channel points both at the node it resolved to, so this is
+            // the end of the walk and no property needs reading.
+            if entry.left == entry.right {
+                return entry.left as usize;
+            }
+            let property = properties
+                .get(entry.property as usize)
+                .copied()
+                .unwrap_or(0);
+            // All ones when the test is true, all zeros when it is false.
+            let take_left = 0usize.wrapping_sub(usize::from(u8::from(property > entry.value)));
+            index = (entry.left as usize & take_left) | (entry.right as usize & !take_left);
+        }
+        index
+    }
+
+    /// Rewrites every decision on property 0 or 1 whose outcome is fixed for
+    /// this channel into a direct pointer to the node it resolves to.
+    ///
+    /// Those two properties are constant over a channel, so such a decision is
+    /// pure overhead: it reads a value that never changes and branches the same
+    /// way for every sample. Walking in reverse index order means a child is
+    /// already resolved when its parent copies it, so whole chains collapse and
+    /// the nodes below the bypassed ones are never visited.
+    #[cfg(test)]
+    pub(crate) fn bypass_constants(&mut self, channel_index: i32, stream_index: i32) {
+        for index in (0..self.len).rev() {
+            let Some(entry) = self.entries.get(index).copied() else {
+                continue;
+            };
+            if entry.left == entry.right {
+                continue;
+            }
+            let constant = match entry.property {
+                0 => channel_index,
+                1 => stream_index,
+                _ => continue,
+            };
+            let child = if constant > entry.value {
+                entry.left
+            } else {
+                entry.right
+            };
+            let Some(target) = self.entries.get(child as usize).copied() else {
+                continue;
+            };
+            if let Some(slot) = self.entries.get_mut(index) {
+                *slot = target;
+            }
+        }
+    }
+}
+
+/// 16-entry lookup mapping a 4-bit tag back to [`Predictor`] with no branches.
+const PREDICTOR_BY_TAG: [Predictor; 16] = [
+    Predictor::Zero,
+    Predictor::West,
+    Predictor::North,
+    Predictor::AvgWn,
+    Predictor::Select,
+    Predictor::Gradient,
+    Predictor::SelfCorrecting,
+    Predictor::NorthEast,
+    Predictor::NorthWest,
+    Predictor::WestWest,
+    Predictor::AvgWnw,
+    Predictor::AvgNnw,
+    Predictor::AvgNne,
+    Predictor::AvgAll,
+    Predictor::Zero,
+    Predictor::Zero,
+];
+
+/// One node of a channel-specialized, BFS-compacted [`CompactTree`], packed
+/// into 8 bytes so shift addressing applies and the pruned tree fits in L1d.
+///
+/// Every decision node (`prop >= 0`) places its right child immediately after
+/// `left` (`right == left + 1`), so a step is `left + usize::from(prop <= value)`.
+/// `prop == -1` encodes an inline simple leaf (`multiplier == 1, offset == 0`):
+/// `left` holds `ctx as u16`, `value & 0xFF` holds `cluster`, and
+/// `(value >> 8) & 0xF` holds `predictor as u8`.
+/// `prop < -1` marks a general leaf at `(!prop - 1) as usize` inside `leaves`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+struct CompactNode {
+    value: i32,
+    left: u16,
+    prop: i16,
+}
+
+/// A leaf in [`CompactTree`] with its post-clustering index pre-resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactLeaf {
+    pub(crate) leaf: Leaf,
+    pub(crate) cluster: u8,
+}
+
+impl CompactLeaf {
+    #[inline(always)]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "predictor tag is masked with `& 0xF` into PREDICTOR_BY_TAG[16]"
+    )]
+    fn from_inline(node: CompactNode) -> Self {
+        let v = node.value.cast_unsigned();
+        let cluster = (v & 0xFF) as u8;
+        let predictor = PREDICTOR_BY_TAG[((v >> 8) & 0xF) as usize];
+        Self {
+            leaf: Leaf {
+                ctx: usize::from(node.left),
+                predictor,
+                offset: 0,
+                multiplier: 1,
+            },
+            cluster,
+        }
+    }
+}
+
+/// Channel-specialized, BFS-compacted MA tree for one `(channel_index, stream_index)`.
+///
+/// Built once per channel by pruning all decisions on the channel constants
+/// (properties 0 and 1) and out-of-range properties (which H.4.1 defines as 0),
+/// packing the reachable subtree into 8-byte nodes padded to a power of two,
+/// inlining simple leaves directly in the node, and computing exact per-channel
+/// property usage masks.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactTree {
+    /// Power-of-two length node array for zero-bounds-check masked indexing.
+    nodes: Vec<CompactNode>,
+    /// Power-of-two length side table for general leaves (`multiplier != 1` or
+    /// `offset != 0` or `ctx > u16::MAX`).
+    leaves: Vec<CompactLeaf>,
+    /// Bitmask of static properties `0..16` tested by any reachable decision.
+    pub(crate) static_prop_mask: u16,
+    /// Bitmask of previous-channel properties `16..32` tested by any reachable decision.
+    pub(crate) prev_prop_mask: u16,
+    /// True if any reachable leaf uses `SelfCorrecting` or any reachable
+    /// decision tests property 15 (`max_error`).
+    pub(crate) needs_weighted: bool,
+    /// Number of previous channels (starting from `previous[0]`) referenced by
+    /// reachable decisions (`0` when no property >= 16 is tested).
+    pub(crate) prev_channels_needed: usize,
+    /// True when every decision node tests a property `< 32`, allowing
+    /// [`Self::traverse_from_fixed32`] to index `&[i32; 32]` without bounds
+    /// checks.
+    pub(crate) fits_fixed32: bool,
+    /// Optional 1024-entry table (2 KiB) pre-resolving leading decisions on
+    /// property 15 (`max_error` in `-512..=511`) directly to a node index in
+    /// `self.nodes`.
+    root_max_err: Option<[u16; ROOT_INDEX_ENTRIES]>,
+}
+
+impl CompactTree {
+    /// Compiles `tree` for a single channel. Returns `None` only if the pruned
+    /// tree exceeds `u16` node indices or `i16` leaf/property indices.
+    #[must_use]
+    pub(crate) fn compile(
+        tree: &MaTree,
+        channel_index: i32,
+        stream_index: i32,
+        num_properties: usize,
+        clusters: Option<&[u8]>,
+    ) -> Option<Self> {
+        let resolve = |mut orig: usize| -> Option<usize> {
+            for _ in 0..=tree.nodes.len() {
+                match tree.nodes.get(orig)? {
+                    TreeNode::Leaf(_) => return Some(orig),
+                    TreeNode::Decision {
+                        property,
+                        value,
+                        left,
+                        right,
+                    } => {
+                        let p = *property as usize;
+                        let fixed = if p == 0 {
+                            Some(channel_index)
+                        } else if p == 1 {
+                            Some(stream_index)
+                        } else if p >= num_properties {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        if let Some(v) = fixed {
+                            orig = if v > *value { *left } else { *right };
+                        } else {
+                            return Some(orig);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let root_orig = resolve(0)?;
+        let mut nodes: Vec<CompactNode> = Vec::with_capacity(64);
+        let mut leaves: Vec<CompactLeaf> = Vec::with_capacity(32);
+        let mut queue: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let mut static_prop_mask = 0u16;
+        let mut prev_prop_mask = 0u16;
+        let mut needs_weighted = false;
+        let mut prev_channels_needed = 0usize;
+
+        nodes.push(CompactNode {
+            value: 0,
+            left: 0,
+            prop: 0,
+        });
+        queue.push((root_orig, 0));
+
+        let mut head = 0usize;
+        while head < queue.len() {
+            let &(orig_idx, out_idx) = queue.get(head)?;
+            head += 1;
+            match tree.nodes.get(orig_idx)? {
+                TreeNode::Leaf(leaf) => {
+                    let cluster = match clusters {
+                        Some(c) => *c.get(leaf.ctx)?,
+                        None => 0,
+                    };
+                    if leaf.predictor == Predictor::SelfCorrecting {
+                        needs_weighted = true;
+                    }
+                    if leaf.multiplier == 1
+                        && leaf.offset == 0
+                        && let Ok(ctx_u16) = u16::try_from(leaf.ctx)
+                    {
+                        let packed = i32::from(cluster) | (i32::from(leaf.predictor as u8) << 8);
+                        *nodes.get_mut(out_idx)? = CompactNode {
+                            value: packed,
+                            left: ctx_u16,
+                            prop: -1,
+                        };
+                    } else {
+                        let leaf_idx = i16::try_from(leaves.len()).ok()?;
+                        let prop_tag = leaf_idx.checked_add(1).map(|v| !v)?;
+                        leaves.push(CompactLeaf {
+                            leaf: *leaf,
+                            cluster,
+                        });
+                        *nodes.get_mut(out_idx)? = CompactNode {
+                            value: 0,
+                            left: 0,
+                            prop: prop_tag,
+                        };
+                    }
+                }
+                TreeNode::Decision {
+                    property,
+                    value,
+                    left,
+                    right,
+                } => {
+                    let p = *property as usize;
+                    let prop_i16 = i16::try_from(p).ok()?;
+                    if p < NUM_STATIC_PROPERTIES {
+                        static_prop_mask |= 1u16 << p;
+                        if p == PROPERTY_MAX_ERROR {
+                            needs_weighted = true;
+                        }
+                    } else {
+                        let rel = p - NUM_STATIC_PROPERTIES;
+                        if rel < 16 {
+                            prev_prop_mask |= 1u16 << rel;
+                        }
+                        let prev_idx = rel / 4 + 1;
+                        prev_channels_needed = prev_channels_needed.max(prev_idx);
+                    }
+                    let left_orig = resolve(*left)?;
+                    let right_orig = resolve(*right)?;
+                    let left_out = u16::try_from(nodes.len()).ok()?;
+                    let _right_out = u16::try_from(nodes.len().checked_add(1)?).ok()?;
+                    nodes.push(CompactNode {
+                        value: 0,
+                        left: 0,
+                        prop: 0,
+                    });
+                    nodes.push(CompactNode {
+                        value: 0,
+                        left: 0,
+                        prop: 0,
+                    });
+                    *nodes.get_mut(out_idx)? = CompactNode {
+                        value: *value,
+                        left: left_out,
+                        prop: prop_i16,
+                    };
+                    queue.push((left_orig, usize::from(left_out)));
+                    queue.push((right_orig, usize::from(left_out) + 1));
+                }
+            }
+        }
+
+        // If the pruned root tests `max_error` (property 15), build a compact
+        // 2 KiB lookup table for `max_error in -512..=511`.
+        const MAX_ERR_PROP: i16 = 15;
+        debug_assert_eq!(MAX_ERR_PROP as usize, PROPERTY_MAX_ERROR);
+        let root_max_err = if nodes.first().is_some_and(|n| n.prop == MAX_ERR_PROP) {
+            let mut tbl = [0u16; ROOT_INDEX_ENTRIES];
+            let (low, high) = (ROOT_INDEX_LOW, ROOT_INDEX_HIGH);
+            let mut at = 0usize;
+            while at < ROOT_INDEX_ENTRIES {
+                let start = low + i32::try_from(at).unwrap_or(0);
+                let mut cur = 0usize;
+                let (mut lo, mut hi) = (start, high);
+                let mut steps = 0u32;
+                while steps < ROOT_INDEX_MAX_DEPTH {
+                    let Some(&node) = nodes.get(cur) else {
+                        break;
+                    };
+                    if node.prop != MAX_ERR_PROP {
+                        break;
+                    }
+                    if start > node.value {
+                        lo = lo.max(node.value.saturating_add(1));
+                        cur = usize::from(node.left);
+                    } else {
+                        hi = hi.min(node.value);
+                        cur = usize::from(node.left) + 1;
+                    }
+                    if lo > hi {
+                        break;
+                    }
+                    steps += 1;
+                }
+                let stop = u16::try_from(cur).unwrap_or(0);
+                let end = hi.max(start).min(high);
+                let last = usize::try_from(end - low).unwrap_or(ROOT_INDEX_ENTRIES - 1);
+                for slot in tbl.iter_mut().take(last + 1).skip(at) {
+                    *slot = stop;
+                }
+                at = last + 1;
+            }
+            Some(tbl)
+        } else {
+            None
+        };
+
+        let fits_fixed32 = nodes.iter().all(|n| n.prop < 32);
+
+        // Pad `nodes` and `leaves` to powers of two so hot traversal can mask
+        // indices with `& (len - 1)` instead of per-level bounds checks.
+        let padded_nodes = nodes.len().next_power_of_two();
+        nodes.resize(
+            padded_nodes,
+            CompactNode {
+                value: 0,
+                left: 0,
+                prop: -1,
+            },
+        );
+        let dummy_leaf = CompactLeaf {
+            leaf: Leaf {
+                ctx: 0,
+                predictor: Predictor::Zero,
+                offset: 0,
+                multiplier: 1,
+            },
+            cluster: 0,
+        };
+        let padded_leaves = leaves.len().max(1).next_power_of_two();
+        leaves.resize(padded_leaves, dummy_leaf);
+
+        Some(Self {
+            nodes,
+            leaves,
+            static_prop_mask,
+            prev_prop_mask,
+            needs_weighted,
+            prev_channels_needed,
+            fits_fixed32,
+            root_max_err,
+        })
+    }
+
+    #[inline(always)]
+    fn decode_leaf(&self, node: CompactNode) -> CompactLeaf {
+        if node.prop == -1 {
+            CompactLeaf::from_inline(node)
+        } else {
+            let idx = (!node.prop).cast_unsigned() as usize - 1;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "leaves.len() is a non-zero power of two and idx is masked by len - 1"
+            )]
+            self.leaves[idx & (self.leaves.len() - 1)]
+        }
+    }
+
+    /// If constant-pruning collapsed the entire channel to a single leaf,
+    /// returns it directly.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn sole_leaf(&self) -> Option<CompactLeaf> {
+        let root = *self.nodes.first()?;
+        if root.prop < 0 {
+            Some(self.decode_leaf(root))
+        } else {
+            None
+        }
+    }
+
+    /// Resolves leading `max_error` decisions in one L1 load, returning either
+    /// an already-resolved leaf (`Ok(leaf)`) or the starting node index for
+    /// [`Self::traverse_from`] (`Err(start_node)`).
+    #[inline(always)]
+    pub(crate) fn lookup_root(&self, max_error: i32) -> core::result::Result<CompactLeaf, usize> {
+        let start = if let Some(tbl) = &self.root_max_err {
+            let slot = max_error.wrapping_sub(ROOT_INDEX_LOW).cast_unsigned() as usize;
+            if let Some(&idx) = tbl.get(slot) {
+                usize::from(idx)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "nodes.len() is a non-zero power of two and start is masked by len - 1"
+        )]
+        let node = self.nodes[start & (self.nodes.len() - 1)];
+        if node.prop < 0 {
+            return Ok(self.decode_leaf(node));
+        }
+        Err(start)
+    }
+
+    /// Branchless 8-byte-node walk from `start` until a leaf is reached.
+    #[inline(always)]
+    pub(crate) fn traverse_from(&self, start: usize, properties: &[i32]) -> Option<CompactLeaf> {
+        let nodes = self.nodes.as_slice();
+        let node_mask = nodes.len() - 1;
+        let mut idx = start;
+        loop {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "nodes.len() is a non-zero power of two and idx is masked by node_mask"
+            )]
+            let node = nodes[idx & node_mask];
+            if node.prop < 0 {
+                return Some(self.decode_leaf(node));
+            }
+            let p = properties
+                .get(node.prop.cast_unsigned() as usize)
+                .copied()
+                .unwrap_or(0);
+            idx = usize::from(node.left) + usize::from(p <= node.value);
+        }
+    }
+
+    /// Specialized zero-bounds-check walk for `fits_fixed32 == true` trees
+    /// reading from a stack `[i32; 32]` property buffer.
+    #[inline(always)]
+    pub(crate) fn traverse_from_fixed32(
+        &self,
+        start: usize,
+        properties: &[i32; 32],
+    ) -> CompactLeaf {
+        debug_assert!(self.fits_fixed32);
+        let nodes = self.nodes.as_slice();
+        let node_mask = nodes.len() - 1;
+        let mut idx = start;
+        loop {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "nodes.len() is a non-zero power of two and idx is masked by node_mask"
+            )]
+            let node = nodes[idx & node_mask];
+            if node.prop < 0 {
+                return self.decode_leaf(node);
+            }
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "index is masked with `& 31` into a 32-element array"
+            )]
+            let p = properties[(node.prop.cast_unsigned() as usize) & 31];
+            idx = usize::from(node.left) + usize::from(p <= node.value);
+        }
+    }
+}
+
 /// Computes the property vector of Table H.4 for one channel.
 ///
 /// The set of "previous channel" properties is fixed for a whole channel, so
@@ -547,6 +1292,15 @@ impl PropertyBuilder {
         self
     }
 
+    /// Properties 0 and 1 as [`PropertyBuilder::compute`] fills them, for
+    /// [`MaTree::root_index`]. Reading them touches no sample.
+    #[must_use]
+    pub(crate) fn root_key(&self) -> (i32, i32) {
+        // The same expression `compute` uses for property 0, so the two cannot
+        // disagree.
+        (narrow_to_i32(self.channel_index as i64), self.stream_index)
+    }
+
     /// Length of the property vector this builder produces.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -558,6 +1312,96 @@ impl PropertyBuilder {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Earlier channels with identical dimensions and shifts, in the H.4.1
+    /// iteration order (descending index).
+    #[must_use]
+    pub(crate) fn previous_channels(&self) -> &[usize] {
+        &self.previous
+    }
+
+    /// `GetProperties(i, x, y)` of H.4.1, reusing `prev_prop9` (`w + n - nw`
+    /// from `(x - 1, y)`) instead of re-gathering the left pixel's neighbours.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors PropertyBuilder::compute plus rolling prev_prop9 and channel cap"
+    )]
+    pub(crate) fn compute_with_prev_prop9(
+        &mut self,
+        earlier: &[Channel],
+        x: u32,
+        y: u32,
+        nb: &Neighbours,
+        max_error: i32,
+        prev_prop9: i64,
+        prev_channels_needed: usize,
+    ) -> &[i32] {
+        let west_gradient_error = if !self.usage.west_gradient_error {
+            0
+        } else if x > 0 {
+            nb.w - prev_prop9
+        } else {
+            nb.w
+        };
+
+        let statics = [
+            self.channel_index as i64,
+            i64::from(self.stream_index),
+            i64::from(y),
+            i64::from(x),
+            nb.n.abs(),
+            nb.w.abs(),
+            nb.n,
+            nb.w,
+            west_gradient_error,
+            nb.w + nb.n - nb.nw,
+            nb.w - nb.nw,
+            nb.nw - nb.n,
+            nb.n - nb.ne,
+            nb.n - nb.nn,
+            nb.w - nb.ww,
+            i64::from(max_error),
+        ];
+        for (slot, value) in self.values.iter_mut().zip(statics.iter()) {
+            *slot = narrow_to_i32(*value);
+        }
+
+        if prev_channels_needed == 0 || !self.usage.previous_channels {
+            return &self.values;
+        }
+        let mut k = NUM_STATIC_PROPERTIES;
+        for &j in self.previous.iter().take(prev_channels_needed) {
+            let Some(other) = earlier.get(j) else {
+                continue;
+            };
+            let rc = i64::from(other.get(x, y));
+            let rw = if x > 0 {
+                i64::from(other.get(x - 1, y))
+            } else {
+                0
+            };
+            let rn = if y > 0 {
+                i64::from(other.get(x, y - 1))
+            } else {
+                rw
+            };
+            let rnw = if x > 0 && y > 0 {
+                i64::from(other.get(x - 1, y - 1))
+            } else {
+                rw
+            };
+            let rg = Neighbours::gradient(rw, rn, rnw);
+            for value in [rc.abs(), rc, (rc - rg).abs(), rc - rg] {
+                if let Some(slot) = self.values.get_mut(k) {
+                    *slot = narrow_to_i32(value);
+                }
+                k += 1;
+            }
+        }
+
+        &self.values
     }
 
     /// `GetProperties(i, x, y)` of H.4.1.
@@ -978,6 +1822,299 @@ mod tests {
         let nb = Neighbours::gather(&channels[0], 0, 1);
         let props = pb.compute(&[], &channels[0], 0, 1, &nb, 0);
         assert_eq!(props[8], props[7], "x == 0 -> property 8 is just W");
+    }
+
+    #[test]
+    fn fast_traversal_agrees_with_traverse() {
+        // (property, threshold) pairs with negative and zero thresholds, and a
+        // property past the end of the vector so the missing-property rule is
+        // covered too.
+        let decisions = [(3u32, 10i32), (0, -1), (15, i32::MIN), (99, 0), (7, -100)];
+        for (r0, t0) in decisions {
+            for (r1, t1) in decisions {
+                // A root decision, one decision child, one leaf child: the
+                // leaf at depth 1 and the leaves below the decision at depth 2
+                // exercise both even and odd depths.
+                let tree = MaTree::finish(
+                    vec![
+                        TreeNode::Decision {
+                            property: r0,
+                            value: t0,
+                            left: 1,
+                            right: 2,
+                        },
+                        TreeNode::Decision {
+                            property: r1,
+                            value: t1,
+                            left: 3,
+                            right: 4,
+                        },
+                        leaf(0),
+                        leaf(1),
+                        leaf(2),
+                    ],
+                    3,
+                    TreeLimits::default(),
+                )
+                .expect("valid five-node tree");
+                let fast = tree.fast().expect("five nodes fit the fast form");
+
+                for value in [i32::MIN, -101, -100, -1, 0, 1, 9, 10, 11, i32::MAX] {
+                    for len in [0usize, 1, 8, 16] {
+                        // Property 99 is absent from every one of these, so
+                        // the missing-property rule reads it as zero.
+                        let props = vec![value; len];
+                        let expected = tree.traverse(&props).expect("valid tree").ctx;
+                        let index = fast.traverse(&props);
+                        let node = tree.nodes().get(index).expect("in range");
+                        let TreeNode::Leaf(found) = node else {
+                            panic!("fast traversal stopped on a decision at {index}");
+                        };
+                        assert_eq!(found.ctx, expected, "props {props:?} at ({r0}>{t0})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn root_index_agrees_with_traverse_on_the_properties_it_resolves() {
+        // Root on max_error, then on channel, then on stream, then a leaf; and
+        // a root on a property the index cannot resolve.
+        let tree = MaTree::finish(
+            vec![
+                TreeNode::Decision {
+                    property: 15,
+                    value: 3,
+                    left: 1,
+                    right: 2,
+                },
+                TreeNode::Decision {
+                    property: 0,
+                    value: 5,
+                    left: 3,
+                    right: 4,
+                },
+                TreeNode::Decision {
+                    property: 1,
+                    value: -1,
+                    left: 5,
+                    right: 6,
+                },
+                leaf(0),
+                leaf(1),
+                leaf(2),
+                leaf(3),
+            ],
+            4,
+            TreeLimits::default(),
+        )
+        .expect("valid");
+
+        let index = tree.root_index(5, 0).expect("root tests max_error");
+        let fast = tree.fast().expect("small tree");
+        for max_error in [-512i32, -1, 0, 3, 4, 511] {
+            let mut props = vec![0i32; NUM_STATIC_PROPERTIES];
+            props[0] = 5;
+            props[15] = max_error;
+            let expected = tree.traverse(&props).expect("valid").ctx;
+            // A leaf prefix answers directly; a decision prefix resumes the
+            // compiled walk; anything else is a miss.
+            let found = tree.root_index_node(&index, max_error).and_then(|node| {
+                match tree.nodes().get(node)? {
+                    TreeNode::Leaf(leaf) => Some(leaf.ctx),
+                    TreeNode::Decision { .. } => {
+                        let next = fast.traverse_from(node, &props);
+                        match tree.nodes().get(next)? {
+                            TreeNode::Leaf(leaf) => Some(leaf.ctx),
+                            _ => None,
+                        }
+                    }
+                }
+            });
+            assert_eq!(found, Some(expected), "max_error {max_error}");
+        }
+        // Out of the table's range, the index declines to answer.
+        assert!(tree.root_index_node(&index, -513).is_none());
+        assert!(tree.root_index_node(&index, 512).is_none());
+
+        // A root that tests another property is not eligible.
+        let other = MaTree::finish(
+            vec![
+                TreeNode::Decision {
+                    property: 7,
+                    value: 0,
+                    left: 1,
+                    right: 2,
+                },
+                leaf(0),
+                leaf(1),
+            ],
+            2,
+            TreeLimits::default(),
+        )
+        .expect("valid");
+        assert!(other.root_index(0, 0).is_none());
+    }
+
+    #[test]
+    fn root_index_stops_on_an_unresolvable_property_and_on_depth() {
+        // Root on max_error, then on property 9: the second entry is a miss.
+        let tree = MaTree::finish(
+            vec![
+                TreeNode::Decision {
+                    property: 15,
+                    value: 0,
+                    left: 1,
+                    right: 2,
+                },
+                TreeNode::Decision {
+                    property: 9,
+                    value: 0,
+                    left: 3,
+                    right: 4,
+                },
+                leaf(0),
+                leaf(1),
+                leaf(2),
+            ],
+            3,
+            TreeLimits::default(),
+        )
+        .expect("valid");
+        let index = tree.root_index(0, 0).expect("root tests max_error");
+        assert_eq!(
+            tree.root_index_node(&index, 1),
+            Some(1),
+            "stopped on property 9's decision"
+        );
+        assert_eq!(
+            tree.root_index_node(&index, 0),
+            Some(2),
+            "the right branch is a leaf"
+        );
+
+        // A chain of 20 decisions on max_error is deeper than the table caps,
+        // so entries stop at a decision and the walk must start there.
+        let mut nodes = Vec::new();
+        for i in 0..20 {
+            nodes.push(TreeNode::Decision {
+                property: 15,
+                value: 0,
+                left: 2 * i + 1,
+                right: 2 * i + 2,
+            });
+            nodes.push(leaf(i));
+        }
+        nodes.push(leaf(20));
+        let deep = MaTree::finish(nodes, 21, TreeLimits::default()).expect("valid comb");
+        let index = deep.root_index(0, 0).expect("root tests max_error");
+        let node = deep
+            .root_index_node(&index, -1)
+            .expect("the prefix stops at a decision");
+        assert!(
+            matches!(deep.nodes().get(node), Some(TreeNode::Decision { .. })),
+            "the depth cap leaves a decision, not a leaf"
+        );
+        let fast = deep.fast().expect("small comb");
+        let mut props = vec![0i32; NUM_STATIC_PROPERTIES];
+        props[15] = -1;
+        let expected = deep.traverse(&props).expect("valid").ctx;
+        let found = deep
+            .nodes()
+            .get(fast.traverse_from(node, &props))
+            .expect("in range");
+        let TreeNode::Leaf(found) = found else {
+            panic!("walk from the prefix did not reach a leaf");
+        };
+        assert_eq!(found.ctx, expected, "resuming from the prefix is exact");
+    }
+
+    #[test]
+    fn constant_bypass_agrees_with_traverse() {
+        // Root on channel, then on stream, then on W: the first two are
+        // constant per channel and must collapse to the same leaf the scalar
+        // walk picks, for every channel/stream pair and every W.
+        let tree = MaTree::finish(
+            vec![
+                TreeNode::Decision {
+                    property: 0,
+                    value: 2,
+                    left: 1,
+                    right: 2,
+                },
+                TreeNode::Decision {
+                    property: 1,
+                    value: 0,
+                    left: 3,
+                    right: 4,
+                },
+                TreeNode::Decision {
+                    property: 1,
+                    value: 0,
+                    left: 5,
+                    right: 6,
+                },
+                leaf(0),
+                leaf(1),
+                leaf(2),
+                leaf(3),
+            ],
+            4,
+            TreeLimits::default(),
+        )
+        .expect("valid");
+
+        for channel in [-1i32, 2, 3] {
+            for stream in [-1i32, 0, 1] {
+                let mut fast = tree.fast().expect("small tree");
+                fast.bypass_constants(channel, stream);
+                for w in [-1i32, 0, 1] {
+                    let mut props = vec![0i32; NUM_STATIC_PROPERTIES];
+                    props[0] = channel;
+                    props[1] = stream;
+                    props[7] = w;
+                    let expected = tree.traverse(&props).expect("valid").ctx;
+                    let index = fast.traverse(&props);
+                    let node = tree.nodes().get(index).expect("in range");
+                    let TreeNode::Leaf(found) = node else {
+                        panic!("bypassed walk stopped on a decision at {index}");
+                    };
+                    assert_eq!(
+                        found.ctx, expected,
+                        "channel {channel} stream {stream} W {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_traversal_is_bounded_by_the_stack_scratch() {
+        // A comb: decision 2i goes left to leaf 2i+1 and right to decision
+        // 2i+2, which is a valid full binary tree for any leaf count.
+        let comb = |leaves: usize| -> MaTree {
+            let mut nodes = Vec::new();
+            for i in 0..leaves.saturating_sub(1) {
+                nodes.push(TreeNode::Decision {
+                    property: 0,
+                    value: 0,
+                    left: 2 * i + 1,
+                    right: 2 * i + 2,
+                });
+                nodes.push(leaf(i));
+            }
+            nodes.push(leaf(leaves.saturating_sub(1)));
+            MaTree::finish(nodes, leaves, TreeLimits::default()).expect("valid comb")
+        };
+        assert!(
+            comb(MAX_FAST_LEAVES).fast().is_some(),
+            "the largest compiled"
+        );
+        assert!(
+            comb(MAX_FAST_LEAVES + 1).fast().is_none(),
+            "one leaf more keeps the plain traversal"
+        );
     }
 
     #[test]

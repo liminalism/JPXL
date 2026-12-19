@@ -46,7 +46,7 @@
 //! and [`SigmaField`] is the shape it should deliver.
 
 use crate::frame::error::{FrameError, Result};
-use crate::frame::gaborish::{PlaneDims, interior_pixel, sample_direct, sample_mirrored};
+use crate::frame::gaborish::{PlaneDims, interior_pixel, mirror1d};
 use crate::frame::restoration::EpfParams;
 
 /// Side of the block grid that `sigma`, `Sharpness` and the J.4.3 border
@@ -224,7 +224,7 @@ impl EpfStep {
     /// at least this far inside the frame never mirrors a read; see
     /// [`interior_pixel`], and `margins_cover_every_read_of_every_step`
     /// for the proof against the read pattern.
-    fn read_margin(self) -> usize {
+    pub(crate) fn read_margin(self) -> usize {
         match self {
             // ±2 taps, ±1 cross around each tap.
             Self::Step0 => 3,
@@ -463,28 +463,50 @@ struct StepCtx<'a> {
     input: [&'a [f32]; 3],
     /// J.4.2 `sample()`: the buffer distances are measured on.
     guide: [&'a [f32]; 3],
+    /// First frame column stored in `input` and `guide` (`0` for full-width planes).
+    in_x0: usize,
+    /// First frame row stored in `input` and `guide` (`0` for full-frame planes).
+    in_y0: usize,
+    /// Row stride (columns) of `input` and `guide` (`dims.width` for full-width planes).
+    in_w: usize,
+    /// Number of frame rows stored in `input` and `guide` (`dims.height` for full-frame planes).
+    in_h: usize,
+    /// First frame column written into `out` (`0` for full-width planes).
+    out_x0: usize,
+    /// Row stride (columns) of `out` (`dims.width` for full-width planes).
+    out_w: usize,
     dims: PlaneDims,
     params: &'a EpfParams,
     step: EpfStep,
 }
 
 impl StepCtx<'_> {
+    #[inline(always)]
+    fn sample_window(&self, plane: &[f32], x: i64, y: i64, interior: bool) -> f32 {
+        let (mx, my) = if interior {
+            (
+                usize::try_from(x).unwrap_or(0),
+                usize::try_from(y).unwrap_or(0),
+            )
+        } else {
+            (mirror1d(x, self.dims.width), mirror1d(y, self.dims.height))
+        };
+        let ly = my.saturating_sub(self.in_y0);
+        let lx = mx.saturating_sub(self.in_x0);
+        plane
+            .get(ly.saturating_mul(self.in_w).saturating_add(lx))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
     fn guide_at(&self, c: usize, x: i64, y: i64, interior: bool) -> f32 {
         let plane: &[f32] = self.guide.get(c).copied().unwrap_or_default();
-        if interior {
-            sample_direct(plane, self.dims, x, y)
-        } else {
-            sample_mirrored(plane, self.dims, x, y)
-        }
+        self.sample_window(plane, x, y, interior)
     }
 
     fn input_at(&self, c: usize, x: i64, y: i64, interior: bool) -> f32 {
         let plane: &[f32] = self.input.get(c).copied().unwrap_or_default();
-        if interior {
-            sample_direct(plane, self.dims, x, y)
-        } else {
-            sample_mirrored(plane, self.dims, x, y)
-        }
+        self.sample_window(plane, x, y, interior)
     }
 
     fn channel_scale(&self, c: usize) -> f32 {
@@ -638,6 +660,12 @@ pub(crate) fn epf_step_into_with_workers(
     let ctx = StepCtx {
         input,
         guide,
+        in_x0: 0,
+        in_y0: 0,
+        in_w: dims.width,
+        in_h: dims.height,
+        out_x0: 0,
+        out_w: dims.width,
         dims,
         params,
         step,
@@ -675,6 +703,56 @@ pub(crate) fn epf_step_into_with_workers(
     Ok(())
 }
 
+/// Reusable per-worker row-distance cache for [`epf_step_rows_windowed_with_scratch`],
+/// avoiding per-strip heap allocations on Steps 1 and 2.
+#[derive(Default)]
+pub(crate) struct EpfScratch {
+    prev_dist_d: Vec<f32>,
+    prev_d_valid: Vec<u8>,
+}
+
+/// Filters a 2D tile `out_cols x out_rows` from a 2D windowed input buffer
+/// whose origin is `(in_x0, in_y0)` and dimensions `(in_w, in_h)`, reusing
+/// caller-provided [`EpfScratch`].
+///
+/// Caller must ensure every mirrored tap coordinate read by `step` (margin
+/// `step.read_margin()`) for `(x, y)` in `out_cols x out_rows` lies inside
+/// `(in_x0..in_x0 + in_w) x (in_y0..in_y0 + in_h)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D windowed EPF tile carries input and output window geometry plus scratch"
+)]
+pub(crate) fn epf_step_tile_windowed_with_scratch(
+    step: EpfStep,
+    input: [&[f32]; 3],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
+    in_h: usize,
+    out: [&mut [f32]; 3],
+    dims: PlaneDims,
+    params: &EpfParams,
+    sigma: &SigmaField<'_>,
+    out_cols: std::ops::Range<usize>,
+    out_rows: std::ops::Range<usize>,
+    scratch: &mut EpfScratch,
+) {
+    let ctx = StepCtx {
+        input,
+        guide: input,
+        in_x0,
+        in_y0,
+        in_w,
+        in_h,
+        out_x0: out_cols.start,
+        out_w: out_cols.len(),
+        dims,
+        params,
+        step,
+    };
+    epf_step_rows_with_scratch(&ctx, sigma, step.kernel(), out_rows, out, scratch);
+}
+
 /// Filters one band of rows, writing into the band's slices.
 ///
 /// Reads use absolute frame coordinates; `out` holds exactly this band's
@@ -693,16 +771,29 @@ fn epf_step_rows(
     band: std::ops::Range<usize>,
     out: [&mut [f32]; 3],
 ) {
+    let mut scratch = EpfScratch::default();
+    epf_step_rows_with_scratch(ctx, sigma, kernel, band, out, &mut scratch);
+}
+
+fn epf_step_rows_with_scratch(
+    ctx: &StepCtx,
+    sigma: &SigmaField,
+    kernel: &[(i64, i64)],
+    band: std::ops::Range<usize>,
+    out: [&mut [f32]; 3],
+    scratch: &mut EpfScratch,
+) {
     #[cfg(target_arch = "x86_64")]
     if jpxl_core::cpu::has_fma() {
         // SAFETY: `epf_step_rows_fma` only requires AVX2+FMA, which
         // `has_fma` has just confirmed.
         #[allow(unsafe_code)]
         unsafe {
-            epf_step_rows_fma(ctx, sigma, kernel, band, out);
+            epf_step_rows_fma(ctx, sigma, kernel, band, out, scratch);
         }
         return;
     }
+    let _ = scratch;
     epf_step_rows_impl(ctx, sigma, kernel, band, out);
 }
 
@@ -718,11 +809,12 @@ fn epf_step_rows_fma(
     kernel: &[(i64, i64)],
     band: std::ops::Range<usize>,
     out: [&mut [f32]; 3],
+    scratch: &mut EpfScratch,
 ) {
     match ctx.step {
-        EpfStep::Step0 => epf_step_rows_avx2::<0>(ctx, sigma, kernel, band, out),
-        EpfStep::Step1 => epf_step_rows_avx2::<1>(ctx, sigma, kernel, band, out),
-        EpfStep::Step2 => epf_step_rows_avx2::<2>(ctx, sigma, kernel, band, out),
+        EpfStep::Step0 => epf_step_rows_avx2::<0>(ctx, sigma, kernel, band, out, scratch),
+        EpfStep::Step1 => epf_step_rows_avx2::<1>(ctx, sigma, kernel, band, out, scratch),
+        EpfStep::Step2 => epf_step_rows_avx2::<2>(ctx, sigma, kernel, band, out, scratch),
     }
 }
 
@@ -747,28 +839,29 @@ fn epf_step_rows_avx2<const STEP: u8>(
     kernel: &[(i64, i64)],
     band: std::ops::Range<usize>,
     mut out: [&mut [f32]; 3],
+    scratch: &mut EpfScratch,
 ) {
     use core::arch::x86_64::{
-        _CMP_EQ_OQ, _mm256_add_ps, _mm256_andnot_ps, _mm256_blendv_ps, _mm256_cmp_ps,
-        _mm256_div_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_mul_ps,
-        _mm256_set1_ps, _mm256_setr_ps, _mm256_storeu_ps, _mm256_sub_ps,
+        _CMP_EQ_OQ, _mm_extract_ps, _mm256_add_ps, _mm256_alignr_epi8, _mm256_andnot_ps,
+        _mm256_blendv_ps, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_cmp_ps, _mm256_div_ps,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_mul_ps,
+        _mm256_permute2f128_ps, _mm256_set1_ps, _mm256_setr_ps, _mm256_storeu_ps, _mm256_sub_ps,
     };
 
     let dims = ctx.dims;
     let w = dims.width;
     let h = dims.height;
-    let plane_len = dims.len();
-    let band_needed = band.len().saturating_mul(w);
-    // Self-contained buffer length check so every pointer offset below is
-    // proven in bounds regardless of caller.
-    let valid_buffers = ctx.input.iter().all(|p| p.len() == plane_len)
-        && ctx.guide.iter().all(|p| p.len() == plane_len)
-        && out.iter().all(|p| p.len() >= band_needed);
-    if !valid_buffers || !EPF_BORDER_SAD_AT_REFERENCE_PIXEL {
-        epf_step_rows_lanes(ctx, sigma, kernel, band, out);
-        return;
-    }
-
+    let in_x0 = ctx.in_x0;
+    let in_y0 = ctx.in_y0;
+    let in_w = ctx.in_w;
+    let in_h = ctx.in_h;
+    let out_x0 = ctx.out_x0;
+    let out_w = ctx.out_w;
+    let out_end_x = out_x0.saturating_add(out_w);
+    let in_end_x = in_x0.saturating_add(in_w);
+    let in_end_y = in_y0.saturating_add(in_h);
+    let win_len = in_h.saturating_mul(in_w);
+    let band_needed = band.len().saturating_mul(out_w);
     let step = match STEP {
         0 => EpfStep::Step0,
         1 => EpfStep::Step1,
@@ -779,6 +872,26 @@ fn epf_step_rows_avx2<const STEP: u8>(
         1 => 2,
         _ => 1,
     };
+    // Self-contained buffer length check so every pointer offset below is
+    // proven in bounds regardless of caller.
+    let interior_start = band.start.max(margin);
+    let interior_end = band.end.min(h.saturating_sub(margin));
+    let window_covers_interior = interior_start >= interior_end
+        || (interior_start >= in_y0.saturating_add(margin)
+            && interior_end.saturating_add(margin) <= in_end_y);
+    let valid_buffers = window_covers_interior
+        && ctx.input.iter().all(|p| p.len() >= win_len)
+        && ctx.guide.iter().all(|p| p.len() >= win_len)
+        && out.iter().all(|p| p.len() >= band_needed);
+    if !valid_buffers || !EPF_BORDER_SAD_AT_REFERENCE_PIXEL {
+        if out_x0 == 0 && out_w == w && in_x0 == 0 && in_w == w {
+            epf_step_rows_lanes(ctx, sigma, kernel, band, out);
+        } else {
+            epf_step_rows_impl(ctx, sigma, kernel, band, out);
+        }
+        return;
+    }
+
     let step_taps: &[(isize, isize)] = match STEP {
         0 => &[
             (-1, 0),
@@ -815,17 +928,44 @@ fn epf_step_rows_avx2<const STEP: u8>(
     let i2_base = ctx.input[2].as_ptr();
 
     let w_lim = w.saturating_sub(margin);
+    let in_x_min = in_x0.saturating_add(margin);
+    let in_x_lim = in_end_x.saturating_sub(margin);
     let h_lim = h.saturating_sub(margin);
+    // Exact numerator of `epf_inv_sigma` hoisted out of the per-block loop.
+    let step_num = step.step_multiplier(ctx.params) * 4.0 * (1.0 - 0.5f32.sqrt());
+    let mut last_sigma_bits = u32::MAX;
+    let mut last_neg_inv_sigma = zero;
+    let mut last_neg_inv_finite = false;
 
+    // Vertical distance cache for STEP == 1 and STEP == 2: `dist(x, y, 0, -1)`
+    // is bit-identical to `dist(x, y - 1, 0, +1)` computed on the previous row.
+    let valid_blocks = out_w.div_ceil(BLOCK_DIM) + 1;
+    if STEP == 1 || STEP == 2 {
+        if scratch.prev_dist_d.len() < out_w {
+            scratch.prev_dist_d.resize(out_w, 0.0f32);
+        }
+        if scratch.prev_d_valid.len() < valid_blocks {
+            scratch.prev_d_valid.resize(valid_blocks, 0);
+        }
+        scratch.prev_d_valid[..valid_blocks].fill(0);
+    }
+    let prev_dist_d = &mut scratch.prev_dist_d;
+    let prev_d_valid = &mut scratch.prev_d_valid;
+
+    let aligned_x0 = out_x0.div_ceil(LANES) * LANES;
     for (rel_y, y) in band.enumerate() {
         let row_interior = y >= margin && y < h_lim;
         if !row_interior {
-            for x in 0..w {
+            for x in out_x0..out_end_x {
                 filter_pixel(ctx, sigma, kernel, x, y, rel_y, &mut out);
+            }
+            if STEP == 1 || STEP == 2 {
+                prev_d_valid[..valid_blocks].fill(0);
             }
             continue;
         }
 
+        let ly = y - in_y0;
         let by = y / BLOCK_DIM;
         let row_on_edge = matches!(y % BLOCK_DIM, 0 | 7);
         let pm = if row_on_edge {
@@ -833,27 +973,42 @@ fn epf_step_rows_avx2<const STEP: u8>(
         } else {
             pm_inner_row
         };
-        let out_row_off = rel_y * w;
+        let out_row_off = rel_y * out_w;
+        let mut have_prev_r = false;
+        let mut prev_dist_r_last = 0.0f32;
 
-        let mut x0 = 0usize;
-        while x0 < w {
-            let end = x0.saturating_add(LANES).min(w);
-            if end - x0 != LANES || x0 < margin || end > w_lim {
+        let prefix_end = aligned_x0.min(out_end_x);
+        for x in out_x0..prefix_end {
+            filter_pixel(ctx, sigma, kernel, x, y, rel_y, &mut out);
+        }
+        let mut x0 = prefix_end;
+        while x0 < out_end_x {
+            let end = x0.saturating_add(LANES).min(out_end_x);
+            let rx = x0 - out_x0;
+            let rbx = rx / BLOCK_DIM;
+            if end - x0 != LANES || x0 < margin || end > w_lim || x0 < in_x_min || end > in_x_lim {
                 for x in x0..end {
                     filter_pixel(ctx, sigma, kernel, x, y, rel_y, &mut out);
+                }
+                if STEP == 1 || STEP == 2 {
+                    have_prev_r = false;
+                    if let Some(slot) = prev_d_valid.get_mut(rbx) {
+                        *slot = 0;
+                    }
                 }
                 x0 = end;
                 continue;
             }
 
+            let lx = x0 - in_x0;
             let bx = x0 / BLOCK_DIM;
             if sigma.skip_sigma_at(bx, by) < EPF_SIGMA_SKIP_THRESHOLD {
-                // SAFETY: `y < h`, `x0 + 8 <= w`, `rel_y * w + x0 + 8 <= out[c].len()`,
+                // SAFETY: `ly < in_h`, `lx + 8 <= in_w`, `out_row_off + rx + 8 <= out[c].len()`,
                 // and host AVX2+FMA is verified by the caller.
                 #[allow(unsafe_code, reason = "proven in-bounds by interior margin checks")]
                 unsafe {
-                    let src_off = y * w + x0;
-                    let dst_off = out_row_off + x0;
+                    let src_off = ly * in_w + lx;
+                    let dst_off = out_row_off + rx;
                     _mm256_storeu_ps(
                         out[0].as_mut_ptr().add(dst_off),
                         _mm256_loadu_ps(i0_base.add(src_off)),
@@ -867,135 +1022,441 @@ fn epf_step_rows_avx2<const STEP: u8>(
                         _mm256_loadu_ps(i2_base.add(src_off)),
                     );
                 }
+                if STEP == 1 || STEP == 2 {
+                    have_prev_r = false;
+                    if let Some(slot) = prev_d_valid.get_mut(rbx) {
+                        *slot = 0;
+                    }
+                }
                 x0 = end;
                 continue;
             }
 
-            let inv_sigma = epf_inv_sigma(sigma.sigma_at(bx, by), step, ctx.params);
-            let neg_inv_sigma = _mm256_set1_ps(-inv_sigma);
+            let s_val = sigma.sigma_at(bx, by);
+            let s_bits = s_val.to_bits();
+            let (neg_inv_sigma, neg_inv_finite) = if s_bits == last_sigma_bits {
+                (last_neg_inv_sigma, last_neg_inv_finite)
+            } else {
+                let scalar_v = -(step_num / s_val);
+                let v = _mm256_set1_ps(scalar_v);
+                let fin = scalar_v.is_finite();
+                last_sigma_bits = s_bits;
+                last_neg_inv_sigma = v;
+                last_neg_inv_finite = fin;
+                (v, fin)
+            };
 
             // SAFETY: For every tap `(cx, cy)` and cross offset `(ix, iy)`:
             // `|cx + ix| <= margin` and `|cy + iy| <= margin`. Since
-            // `margin <= y < h - margin` and `margin <= x0` with
-            // `x0 + 8 <= w - margin`, every `(y + dy) * w + (x0 + dx)` load
-            // of 8 floats lies strictly inside `0..plane_len`, and
-            // `out_row_off + x0 + 8 <= out[c].len()`.
+            // `margin <= ly < in_h - margin` and `margin <= lx` with
+            // `lx + 8 <= in_w - margin`, every `(ly + dy) * in_w + (lx + dx)`
+            // load of 8 floats lies strictly inside `0..win_len`, and
+            // `out_row_off + rx + 8 <= out[c].len()`.
             #[allow(unsafe_code, reason = "proven in-bounds by interior margin checks")]
             unsafe {
-                let centre_off = y * w + x0;
-                // Tap (0, 0): distance is identically 0, weight is 1.0.
-                // `+ 0.0` normalizes `-0.0` to `+0.0`, matching `mul_add(1.0, 0.0)`.
-                let mut sum_w = one;
-                let mut sum0 = _mm256_add_ps(_mm256_loadu_ps(i0_base.add(centre_off)), zero);
-                let mut sum1 = _mm256_add_ps(_mm256_loadu_ps(i1_base.add(centre_off)), zero);
-                let mut sum2 = _mm256_add_ps(_mm256_loadu_ps(i2_base.add(centre_off)), zero);
+                let centre_off = ly * in_w + lx;
+                let dst_off = out_row_off + rx;
 
                 if STEP == 2 {
+                    // Half-distance symmetry for Step 2:
+                    // `dist_l(x, y) == dist_r(x - 1, y)` and `dist_u(x, y) == dist_d(x, y - 1)`
+                    // bit-identically (exact same 3-channel FMA order).
+                    let m1_off = (ly - 1) * in_w + lx;
+                    let p1_off = (ly + 1) * in_w + lx;
+
                     let r0 = _mm256_loadu_ps(g0_base.add(centre_off));
                     let r1 = _mm256_loadu_ps(g1_base.add(centre_off));
                     let r2 = _mm256_loadu_ps(g2_base.add(centre_off));
 
-                    for &(cx, cy) in step_taps {
-                        let ty = y.wrapping_add_signed(cy);
-                        let tx = x0.wrapping_add_signed(cx);
-                        let tap_off = ty * w + tx;
+                    let dr0 = _mm256_andnot_ps(
+                        sign_mask,
+                        _mm256_sub_ps(r0, _mm256_loadu_ps(g0_base.add(centre_off + 1))),
+                    );
+                    let mut dist_r = _mm256_fmadd_ps(dr0, scale0, zero);
+                    let dr1 = _mm256_andnot_ps(
+                        sign_mask,
+                        _mm256_sub_ps(r1, _mm256_loadu_ps(g1_base.add(centre_off + 1))),
+                    );
+                    dist_r = _mm256_fmadd_ps(dr1, scale1, dist_r);
+                    let dr2 = _mm256_andnot_ps(
+                        sign_mask,
+                        _mm256_sub_ps(r2, _mm256_loadu_ps(g2_base.add(centre_off + 1))),
+                    );
+                    dist_r = _mm256_fmadd_ps(dr2, scale2, dist_r);
 
-                        let d0 = _mm256_andnot_ps(
-                            sign_mask,
-                            _mm256_sub_ps(r0, _mm256_loadu_ps(g0_base.add(tap_off))),
-                        );
-                        let mut dist = _mm256_fmadd_ps(d0, scale0, zero);
-                        let d1 = _mm256_andnot_ps(
-                            sign_mask,
-                            _mm256_sub_ps(r1, _mm256_loadu_ps(g1_base.add(tap_off))),
-                        );
-                        dist = _mm256_fmadd_ps(d1, scale1, dist);
-                        let d2 = _mm256_andnot_ps(
-                            sign_mask,
-                            _mm256_sub_ps(r2, _mm256_loadu_ps(g2_base.add(tap_off))),
-                        );
-                        dist = _mm256_fmadd_ps(d2, scale2, dist);
+                    let dd0 = _mm256_andnot_ps(
+                        sign_mask,
+                        _mm256_sub_ps(r0, _mm256_loadu_ps(g0_base.add(p1_off))),
+                    );
+                    let mut dist_d = _mm256_fmadd_ps(dd0, scale0, zero);
+                    let dd1 = _mm256_andnot_ps(
+                        sign_mask,
+                        _mm256_sub_ps(r1, _mm256_loadu_ps(g1_base.add(p1_off))),
+                    );
+                    dist_d = _mm256_fmadd_ps(dd1, scale1, dist_d);
+                    let dd2 = _mm256_andnot_ps(
+                        sign_mask,
+                        _mm256_sub_ps(r2, _mm256_loadu_ps(g2_base.add(p1_off))),
+                    );
+                    dist_d = _mm256_fmadd_ps(dd2, scale2, dist_d);
 
-                        let scaled = _mm256_mul_ps(pm, dist);
-                        let w_raw = _mm256_fmadd_ps(scaled, neg_inv_sigma, one);
-                        let w_pos = _mm256_max_ps(w_raw, zero);
-                        let is_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(scaled, zero);
-                        let weight = _mm256_blendv_ps(w_pos, one, is_zero);
+                    let reuse_up = prev_d_valid.get(rbx).copied().unwrap_or(0) != 0;
+                    let dist_u = if reuse_up {
+                        _mm256_loadu_ps(prev_dist_d.as_ptr().add(rx))
+                    } else {
+                        let du0 = _mm256_andnot_ps(
+                            sign_mask,
+                            _mm256_sub_ps(r0, _mm256_loadu_ps(g0_base.add(m1_off))),
+                        );
+                        let mut du = _mm256_fmadd_ps(du0, scale0, zero);
+                        let du1 = _mm256_andnot_ps(
+                            sign_mask,
+                            _mm256_sub_ps(r1, _mm256_loadu_ps(g1_base.add(m1_off))),
+                        );
+                        du = _mm256_fmadd_ps(du1, scale1, du);
+                        let du2 = _mm256_andnot_ps(
+                            sign_mask,
+                            _mm256_sub_ps(r2, _mm256_loadu_ps(g2_base.add(m1_off))),
+                        );
+                        _mm256_fmadd_ps(du2, scale2, du)
+                    };
 
-                        sum_w = _mm256_add_ps(sum_w, weight);
-                        sum0 = _mm256_fmadd_ps(_mm256_loadu_ps(i0_base.add(tap_off)), weight, sum0);
-                        sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(i1_base.add(tap_off)), weight, sum1);
-                        sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(i2_base.add(tap_off)), weight, sum2);
+                    _mm256_storeu_ps(prev_dist_d.as_mut_ptr().add(rx), dist_d);
+                    if let Some(slot) = prev_d_valid.get_mut(rbx) {
+                        *slot = 1;
+                    }
+
+                    let left_seed = if have_prev_r {
+                        prev_dist_r_last
+                    } else {
+                        ctx.distance(
+                            i64::try_from(x0).unwrap_or(0),
+                            i64::try_from(y).unwrap_or(0),
+                            -1,
+                            0,
+                            true,
+                        )
+                    };
+                    let prev_v = _mm256_set1_ps(left_seed);
+                    let shifted_lo = _mm256_permute2f128_ps::<0x02>(dist_r, prev_v);
+                    let dist_l = _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+                        _mm256_castps_si256(dist_r),
+                        _mm256_castps_si256(shifted_lo),
+                    ));
+                    prev_dist_r_last = f32::from_bits(
+                        _mm_extract_ps::<3>(_mm256_extractf128_ps::<1>(dist_r)).cast_unsigned(),
+                    );
+                    have_prev_r = true;
+
+                    let sl = _mm256_mul_ps(pm, dist_l);
+                    let sr = _mm256_mul_ps(pm, dist_r);
+                    let su = _mm256_mul_ps(pm, dist_u);
+                    let sd = _mm256_mul_ps(pm, dist_d);
+                    let (wl, wr, wu, wd) = if neg_inv_finite {
+                        (
+                            _mm256_max_ps(_mm256_fmadd_ps(sl, neg_inv_sigma, one), zero),
+                            _mm256_max_ps(_mm256_fmadd_ps(sr, neg_inv_sigma, one), zero),
+                            _mm256_max_ps(_mm256_fmadd_ps(su, neg_inv_sigma, one), zero),
+                            _mm256_max_ps(_mm256_fmadd_ps(sd, neg_inv_sigma, one), zero),
+                        )
+                    } else {
+                        (
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(sl, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(sl, zero),
+                            ),
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(sr, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(sr, zero),
+                            ),
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(su, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(su, zero),
+                            ),
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(sd, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(sd, zero),
+                            ),
+                        )
+                    };
+
+                    let sum_w = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(one, wl), wr), wu),
+                        wd,
+                    );
+
+                    let i_bases = [i0_base, i1_base, i2_base];
+                    for c in 0..3 {
+                        let ib = i_bases[c];
+                        let mut sum = _mm256_add_ps(_mm256_loadu_ps(ib.add(centre_off)), zero);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(centre_off - 1)), wl, sum);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(centre_off + 1)), wr, sum);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(m1_off)), wu, sum);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(p1_off)), wd, sum);
+                        _mm256_storeu_ps(
+                            out[c].as_mut_ptr().add(dst_off),
+                            _mm256_div_ps(sum, sum_w),
+                        );
+                    }
+                } else if STEP == 1 {
+                    // Half-distance symmetry for Step 1:
+                    // - `dist_l(x, y) == dist_r(x - 1, y)` bit-identically (exact same 15 FMA order)
+                    // - `dist_u(x, y) == dist_d(x, y - 1)` bit-identically (exact same 15 FMA order)
+                    let mut dist_r = zero;
+                    let mut dist_d = zero;
+
+                    let m1_off = (ly - 1) * in_w + lx;
+                    let p1_off = (ly + 1) * in_w + lx;
+                    let p2_off = (ly + 2) * in_w + lx;
+                    let reuse_up = prev_d_valid.get(rbx).copied().unwrap_or(0) != 0;
+
+                    let dist_u = if reuse_up {
+                        for (g_base, scale) in
+                            [(g0_base, scale0), (g1_base, scale1), (g2_base, scale2)]
+                        {
+                            let c0 = _mm256_loadu_ps(g_base.add(centre_off));
+                            let cl = _mm256_loadu_ps(g_base.add(centre_off - 1));
+                            let cr = _mm256_loadu_ps(g_base.add(centre_off + 1));
+                            let cu = _mm256_loadu_ps(g_base.add(m1_off));
+                            let cd = _mm256_loadu_ps(g_base.add(p1_off));
+                            let cur = _mm256_loadu_ps(g_base.add(m1_off + 1));
+                            let cdr = _mm256_loadu_ps(g_base.add(p1_off + 1));
+                            let crr = _mm256_loadu_ps(g_base.add(centre_off + 2));
+
+                            // Tap (1, 0): (0,0), (-1,0), (1,0), (0,-1), (0,1)
+                            let dr0 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(c0, cr));
+                            dist_r = _mm256_fmadd_ps(dr0, scale, dist_r);
+                            let dr1 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cl, c0));
+                            dist_r = _mm256_fmadd_ps(dr1, scale, dist_r);
+                            let dr2 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cr, crr));
+                            dist_r = _mm256_fmadd_ps(dr2, scale, dist_r);
+                            let dr3 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cu, cur));
+                            dist_r = _mm256_fmadd_ps(dr3, scale, dist_r);
+                            let dr4 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cd, cdr));
+                            dist_r = _mm256_fmadd_ps(dr4, scale, dist_r);
+
+                            let cdl = _mm256_loadu_ps(g_base.add(p1_off - 1));
+                            let cdd = _mm256_loadu_ps(g_base.add(p2_off));
+
+                            // Tap (0, 1): (0,0), (-1,0), (1,0), (0,-1), (0,1)
+                            let dd0 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(c0, cd));
+                            dist_d = _mm256_fmadd_ps(dd0, scale, dist_d);
+                            let dd1 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cl, cdl));
+                            dist_d = _mm256_fmadd_ps(dd1, scale, dist_d);
+                            let dd2 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cr, cdr));
+                            dist_d = _mm256_fmadd_ps(dd2, scale, dist_d);
+                            let dd3 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cu, c0));
+                            dist_d = _mm256_fmadd_ps(dd3, scale, dist_d);
+                            let dd4 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cd, cdd));
+                            dist_d = _mm256_fmadd_ps(dd4, scale, dist_d);
+                        }
+                        _mm256_loadu_ps(prev_dist_d.as_ptr().add(rx))
+                    } else {
+                        let m2_off = (ly - 2) * in_w + lx;
+                        let mut dist_u_acc = zero;
+                        for (g_base, scale) in
+                            [(g0_base, scale0), (g1_base, scale1), (g2_base, scale2)]
+                        {
+                            let c0 = _mm256_loadu_ps(g_base.add(centre_off));
+                            let cl = _mm256_loadu_ps(g_base.add(centre_off - 1));
+                            let cr = _mm256_loadu_ps(g_base.add(centre_off + 1));
+                            let cu = _mm256_loadu_ps(g_base.add(m1_off));
+                            let cd = _mm256_loadu_ps(g_base.add(p1_off));
+                            let cur = _mm256_loadu_ps(g_base.add(m1_off + 1));
+                            let cdr = _mm256_loadu_ps(g_base.add(p1_off + 1));
+                            let crr = _mm256_loadu_ps(g_base.add(centre_off + 2));
+
+                            // Tap (1, 0): (0,0), (-1,0), (1,0), (0,-1), (0,1)
+                            let dr0 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(c0, cr));
+                            dist_r = _mm256_fmadd_ps(dr0, scale, dist_r);
+                            let dr1 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cl, c0));
+                            dist_r = _mm256_fmadd_ps(dr1, scale, dist_r);
+                            let dr2 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cr, crr));
+                            dist_r = _mm256_fmadd_ps(dr2, scale, dist_r);
+                            let dr3 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cu, cur));
+                            dist_r = _mm256_fmadd_ps(dr3, scale, dist_r);
+                            let dr4 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cd, cdr));
+                            dist_r = _mm256_fmadd_ps(dr4, scale, dist_r);
+
+                            let cul = _mm256_loadu_ps(g_base.add(m1_off - 1));
+                            let cuu = _mm256_loadu_ps(g_base.add(m2_off));
+                            let d_c0_cu = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(c0, cu));
+                            let d_c0_cd = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(c0, cd));
+
+                            // Tap (0, -1): (0,0), (-1,0), (1,0), (0,-1), (0,1)
+                            dist_u_acc = _mm256_fmadd_ps(d_c0_cu, scale, dist_u_acc);
+                            let du1 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cl, cul));
+                            dist_u_acc = _mm256_fmadd_ps(du1, scale, dist_u_acc);
+                            let du2 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cr, cur));
+                            dist_u_acc = _mm256_fmadd_ps(du2, scale, dist_u_acc);
+                            let du3 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cu, cuu));
+                            dist_u_acc = _mm256_fmadd_ps(du3, scale, dist_u_acc);
+                            dist_u_acc = _mm256_fmadd_ps(d_c0_cd, scale, dist_u_acc);
+
+                            let cdl = _mm256_loadu_ps(g_base.add(p1_off - 1));
+                            let cdd = _mm256_loadu_ps(g_base.add(p2_off));
+
+                            // Tap (0, 1): (0,0), (-1,0), (1,0), (0,-1), (0,1)
+                            dist_d = _mm256_fmadd_ps(d_c0_cd, scale, dist_d);
+                            let dd1 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cl, cdl));
+                            dist_d = _mm256_fmadd_ps(dd1, scale, dist_d);
+                            let dd2 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cr, cdr));
+                            dist_d = _mm256_fmadd_ps(dd2, scale, dist_d);
+                            dist_d = _mm256_fmadd_ps(d_c0_cu, scale, dist_d);
+                            let dd4 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(cd, cdd));
+                            dist_d = _mm256_fmadd_ps(dd4, scale, dist_d);
+                        }
+                        dist_u_acc
+                    };
+
+                    _mm256_storeu_ps(prev_dist_d.as_mut_ptr().add(rx), dist_d);
+                    if let Some(slot) = prev_d_valid.get_mut(rbx) {
+                        *slot = 1;
+                    }
+
+                    // Shift `[prev_dist_r_last, dist_r[0..7]]` into `dist_l`.
+                    let left_seed = if have_prev_r {
+                        prev_dist_r_last
+                    } else {
+                        ctx.distance(
+                            i64::try_from(x0).unwrap_or(0),
+                            i64::try_from(y).unwrap_or(0),
+                            -1,
+                            0,
+                            true,
+                        )
+                    };
+                    let prev_v = _mm256_set1_ps(left_seed);
+                    let shifted_lo = _mm256_permute2f128_ps::<0x02>(dist_r, prev_v);
+                    let dist_l = _mm256_castsi256_ps(_mm256_alignr_epi8::<12>(
+                        _mm256_castps_si256(dist_r),
+                        _mm256_castps_si256(shifted_lo),
+                    ));
+                    prev_dist_r_last = f32::from_bits(
+                        _mm_extract_ps::<3>(_mm256_extractf128_ps::<1>(dist_r)).cast_unsigned(),
+                    );
+                    have_prev_r = true;
+
+                    let sl = _mm256_mul_ps(pm, dist_l);
+                    let sr = _mm256_mul_ps(pm, dist_r);
+                    let su = _mm256_mul_ps(pm, dist_u);
+                    let sd = _mm256_mul_ps(pm, dist_d);
+                    let (wl, wr, wu, wd) = if neg_inv_finite {
+                        (
+                            _mm256_max_ps(_mm256_fmadd_ps(sl, neg_inv_sigma, one), zero),
+                            _mm256_max_ps(_mm256_fmadd_ps(sr, neg_inv_sigma, one), zero),
+                            _mm256_max_ps(_mm256_fmadd_ps(su, neg_inv_sigma, one), zero),
+                            _mm256_max_ps(_mm256_fmadd_ps(sd, neg_inv_sigma, one), zero),
+                        )
+                    } else {
+                        (
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(sl, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(sl, zero),
+                            ),
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(sr, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(sr, zero),
+                            ),
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(su, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(su, zero),
+                            ),
+                            _mm256_blendv_ps(
+                                _mm256_max_ps(_mm256_fmadd_ps(sd, neg_inv_sigma, one), zero),
+                                one,
+                                _mm256_cmp_ps::<_CMP_EQ_OQ>(sd, zero),
+                            ),
+                        )
+                    };
+
+                    let sum_w = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(one, wl), wr), wu),
+                        wd,
+                    );
+
+                    let i_bases = [i0_base, i1_base, i2_base];
+                    for c in 0..3 {
+                        let ib = i_bases[c];
+                        let mut sum = _mm256_add_ps(_mm256_loadu_ps(ib.add(centre_off)), zero);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(centre_off - 1)), wl, sum);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(centre_off + 1)), wr, sum);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(m1_off)), wu, sum);
+                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(ib.add(p1_off)), wd, sum);
+                        _mm256_storeu_ps(
+                            out[c].as_mut_ptr().add(dst_off),
+                            _mm256_div_ps(sum, sum_w),
+                        );
                     }
                 } else {
-                    // Preload the 5-pixel reference cross once per block row for all 3 channels.
-                    let up_off = (y - 1) * w + x0;
-                    let dn_off = (y + 1) * w + x0;
-                    let r0 = [
-                        _mm256_loadu_ps(g0_base.add(centre_off)),
-                        _mm256_loadu_ps(g0_base.add(centre_off - 1)),
-                        _mm256_loadu_ps(g0_base.add(centre_off + 1)),
-                        _mm256_loadu_ps(g0_base.add(up_off)),
-                        _mm256_loadu_ps(g0_base.add(dn_off)),
-                    ];
-                    let r1 = [
-                        _mm256_loadu_ps(g1_base.add(centre_off)),
-                        _mm256_loadu_ps(g1_base.add(centre_off - 1)),
-                        _mm256_loadu_ps(g1_base.add(centre_off + 1)),
-                        _mm256_loadu_ps(g1_base.add(up_off)),
-                        _mm256_loadu_ps(g1_base.add(dn_off)),
-                    ];
-                    let r2 = [
-                        _mm256_loadu_ps(g2_base.add(centre_off)),
-                        _mm256_loadu_ps(g2_base.add(centre_off - 1)),
-                        _mm256_loadu_ps(g2_base.add(centre_off + 1)),
-                        _mm256_loadu_ps(g2_base.add(up_off)),
-                        _mm256_loadu_ps(g2_base.add(dn_off)),
-                    ];
+                    // STEP == 0 (12 taps): accumulate each tap inline without
+                    // keeping 15 reference YMMs live across taps.
+                    let mut sum_w = one;
+                    let mut sum0 = _mm256_add_ps(_mm256_loadu_ps(i0_base.add(centre_off)), zero);
+                    let mut sum1 = _mm256_add_ps(_mm256_loadu_ps(i1_base.add(centre_off)), zero);
+                    let mut sum2 = _mm256_add_ps(_mm256_loadu_ps(i2_base.add(centre_off)), zero);
+                    let up_off = (ly - 1) * in_w + lx;
+                    let dn_off = (ly + 1) * in_w + lx;
 
                     for &(cx, cy) in step_taps {
-                        let ty = y.wrapping_add_signed(cy);
-                        let tx = x0.wrapping_add_signed(cx);
-                        let t_mid = ty * w + tx;
-                        let t_up = (ty - 1) * w + tx;
-                        let t_dn = (ty + 1) * w + tx;
+                        let ty = ly.wrapping_add_signed(cy);
+                        let tx = lx.wrapping_add_signed(cx);
+                        let t_mid = ty * in_w + tx;
+                        let t_up = (ty - 1) * in_w + tx;
+                        let t_dn = (ty + 1) * in_w + tx;
 
-                        // Exact CROSS_COORDS order: (0,0), (-1,0), (1,0), (0,-1), (0,1).
                         let mut dist = zero;
-                        let acc_cross = |base: *const f32,
-                                         refs: [core::arch::x86_64::__m256; 5],
-                                         scale: core::arch::x86_64::__m256,
-                                         mut d: core::arch::x86_64::__m256|
-                         -> core::arch::x86_64::__m256 {
+                        for (base, scale) in
+                            [(g0_base, scale0), (g1_base, scale1), (g2_base, scale2)]
+                        {
                             let d0 = _mm256_andnot_ps(
                                 sign_mask,
-                                _mm256_sub_ps(refs[0], _mm256_loadu_ps(base.add(t_mid))),
+                                _mm256_sub_ps(
+                                    _mm256_loadu_ps(base.add(centre_off)),
+                                    _mm256_loadu_ps(base.add(t_mid)),
+                                ),
                             );
-                            d = _mm256_fmadd_ps(d0, scale, d);
+                            dist = _mm256_fmadd_ps(d0, scale, dist);
                             let d1 = _mm256_andnot_ps(
                                 sign_mask,
-                                _mm256_sub_ps(refs[1], _mm256_loadu_ps(base.add(t_mid - 1))),
+                                _mm256_sub_ps(
+                                    _mm256_loadu_ps(base.add(centre_off - 1)),
+                                    _mm256_loadu_ps(base.add(t_mid - 1)),
+                                ),
                             );
-                            d = _mm256_fmadd_ps(d1, scale, d);
+                            dist = _mm256_fmadd_ps(d1, scale, dist);
                             let d2 = _mm256_andnot_ps(
                                 sign_mask,
-                                _mm256_sub_ps(refs[2], _mm256_loadu_ps(base.add(t_mid + 1))),
+                                _mm256_sub_ps(
+                                    _mm256_loadu_ps(base.add(centre_off + 1)),
+                                    _mm256_loadu_ps(base.add(t_mid + 1)),
+                                ),
                             );
-                            d = _mm256_fmadd_ps(d2, scale, d);
+                            dist = _mm256_fmadd_ps(d2, scale, dist);
                             let d3 = _mm256_andnot_ps(
                                 sign_mask,
-                                _mm256_sub_ps(refs[3], _mm256_loadu_ps(base.add(t_up))),
+                                _mm256_sub_ps(
+                                    _mm256_loadu_ps(base.add(up_off)),
+                                    _mm256_loadu_ps(base.add(t_up)),
+                                ),
                             );
-                            d = _mm256_fmadd_ps(d3, scale, d);
+                            dist = _mm256_fmadd_ps(d3, scale, dist);
                             let d4 = _mm256_andnot_ps(
                                 sign_mask,
-                                _mm256_sub_ps(refs[4], _mm256_loadu_ps(base.add(t_dn))),
+                                _mm256_sub_ps(
+                                    _mm256_loadu_ps(base.add(dn_off)),
+                                    _mm256_loadu_ps(base.add(t_dn)),
+                                ),
                             );
-                            _mm256_fmadd_ps(d4, scale, d)
-                        };
-                        dist = acc_cross(g0_base, r0, scale0, dist);
-                        dist = acc_cross(g1_base, r1, scale1, dist);
-                        dist = acc_cross(g2_base, r2, scale2, dist);
+                            dist = _mm256_fmadd_ps(d4, scale, dist);
+                        }
 
                         let scaled = _mm256_mul_ps(pm, dist);
                         let w_raw = _mm256_fmadd_ps(scaled, neg_inv_sigma, one);
@@ -1008,12 +1469,11 @@ fn epf_step_rows_avx2<const STEP: u8>(
                         sum1 = _mm256_fmadd_ps(_mm256_loadu_ps(i1_base.add(t_mid)), weight, sum1);
                         sum2 = _mm256_fmadd_ps(_mm256_loadu_ps(i2_base.add(t_mid)), weight, sum2);
                     }
-                }
 
-                let dst_off = out_row_off + x0;
-                _mm256_storeu_ps(out[0].as_mut_ptr().add(dst_off), _mm256_div_ps(sum0, sum_w));
-                _mm256_storeu_ps(out[1].as_mut_ptr().add(dst_off), _mm256_div_ps(sum1, sum_w));
-                _mm256_storeu_ps(out[2].as_mut_ptr().add(dst_off), _mm256_div_ps(sum2, sum_w));
+                    _mm256_storeu_ps(out[0].as_mut_ptr().add(dst_off), _mm256_div_ps(sum0, sum_w));
+                    _mm256_storeu_ps(out[1].as_mut_ptr().add(dst_off), _mm256_div_ps(sum1, sum_w));
+                    _mm256_storeu_ps(out[2].as_mut_ptr().add(dst_off), _mm256_div_ps(sum2, sum_w));
+                }
             }
 
             x0 = end;
@@ -1100,7 +1560,10 @@ fn filter_block_row(
 
     if sigma.skip_sigma_at(bx, by) < EPF_SIGMA_SKIP_THRESHOLD {
         // J.4.3: the step's output is its input on this block.
-        let at = y.saturating_mul(w).saturating_add(x0);
+        let at = y
+            .saturating_sub(ctx.in_y0)
+            .saturating_mul(w)
+            .saturating_add(x0);
         for c in 0..3 {
             let src = ctx.input.get(c).and_then(|p| lanes_at(p, at));
             let dst = out
@@ -1126,9 +1589,13 @@ fn filter_block_row(
         }
     });
     let scales: [f32; 3] = std::array::from_fn(|c| ctx.channel_scale(c));
-    // Plane offset of (x0 + dx, y + dy); the interior test keeps it in range.
+    // Window-relative plane offset of (x0 + dx, y + dy); the interior test keeps it in range.
+    let in_y0_i = i64::try_from(ctx.in_y0).ok();
     let offset = |dx: i64, dy: i64| -> Option<usize> {
-        let row = i64::try_from(y).ok()?.checked_add(dy)?;
+        let row = i64::try_from(y)
+            .ok()?
+            .checked_add(dy)?
+            .checked_sub(in_y0_i?)?;
         let col = i64::try_from(x0).ok()?.checked_add(dx)?;
         let at = row.checked_mul(i64::try_from(w).ok()?)?.checked_add(col)?;
         usize::try_from(at).ok()
@@ -1249,8 +1716,9 @@ fn epf_step_rows_impl(
     band: std::ops::Range<usize>,
     mut out: [&mut [f32]; 3],
 ) {
+    let x_end = ctx.out_x0.saturating_add(ctx.out_w);
     for (rel_y, y) in band.enumerate() {
-        for x in 0..ctx.dims.width {
+        for x in ctx.out_x0..x_end {
             filter_pixel(ctx, sigma, kernel, x, y, rel_y, &mut out);
         }
     }
@@ -1271,14 +1739,19 @@ fn filter_pixel(
 ) {
     let dims = ctx.dims;
     let margin = ctx.step.read_margin();
-    let idx = rel_y.saturating_mul(dims.width).saturating_add(x);
+    let idx = rel_y
+        .saturating_mul(ctx.out_w)
+        .saturating_add(x.saturating_sub(ctx.out_x0));
     let (bx, by) = (x / BLOCK_DIM, y / BLOCK_DIM);
     let interior = interior_pixel(x, y, dims, margin);
 
     if sigma.skip_sigma_at(bx, by) < EPF_SIGMA_SKIP_THRESHOLD {
         // J.4.3: the step's output is its input on this block.
         for c in 0..3 {
-            let input_idx = y.saturating_mul(dims.width).saturating_add(x);
+            let input_idx = y
+                .saturating_sub(ctx.in_y0)
+                .saturating_mul(ctx.in_w)
+                .saturating_add(x.saturating_sub(ctx.in_x0));
             let v = ctx.input.get(c).and_then(|p| p.get(input_idx)).copied();
             if let (Some(v), Some(slot)) = (v, out.get_mut(c).and_then(|p| p.get_mut(idx))) {
                 *slot = v;
@@ -1729,6 +2202,12 @@ mod tests {
             let ctx = StepCtx {
                 input: refs,
                 guide: refs,
+                in_x0: 0,
+                in_y0: 0,
+                in_w: dims.width,
+                in_h: dims.height,
+                out_x0: 0,
+                out_w: dims.width,
                 dims,
                 params: &params,
                 step,
@@ -1813,6 +2292,12 @@ mod tests {
             let ctx = StepCtx {
                 input: refs,
                 guide: refs,
+                in_x0: 0,
+                in_y0: 0,
+                in_w: dims.width,
+                in_h: dims.height,
+                out_x0: 0,
+                out_w: dims.width,
                 dims,
                 params: &params,
                 step,

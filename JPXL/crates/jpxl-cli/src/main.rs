@@ -609,6 +609,117 @@ fn cmd_decode(args: &[String]) -> u8 {
         None => jpxl::Decoder::new(),
     };
 
+    let resolved_format = format.or_else(|| image_io::RasterFormat::from_path(output).ok());
+    if !want_preview
+        && frame_index.is_none()
+        && tone_mapping.is_none()
+        && resolved_format == Some(image_io::RasterFormat::Ppm)
+    {
+        struct AsyncPpmWriter {
+            tx_full: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+            rx_empty: std::sync::mpsc::Receiver<Vec<u8>>,
+            handle: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+        }
+        impl AsyncPpmWriter {
+            fn start(path: &Path, width: u32, height: u32) -> std::io::Result<Self> {
+                let mut file = std::fs::File::create(path)?;
+                let header = format!("P6\n{width} {height}\n255\n");
+                file.write_all(header.as_bytes())?;
+                let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+                let (tx_empty, rx_empty) = std::sync::mpsc::channel::<Vec<u8>>();
+                let handle = std::thread::spawn(move || -> std::io::Result<()> {
+                    while let Ok(buf) = rx_full.recv() {
+                        file.write_all(&buf)?;
+                        let _ = tx_empty.send(buf);
+                    }
+                    Ok(())
+                });
+                Ok(Self {
+                    tx_full: Some(tx_full),
+                    rx_empty,
+                    handle: Some(handle),
+                })
+            }
+            fn write_chunk_owned(&mut self, data: &mut Vec<u8>) -> std::io::Result<()> {
+                let recycled = self.rx_empty.try_recv().unwrap_or_default();
+                let full = std::mem::replace(data, recycled);
+                if let Some(tx) = &self.tx_full
+                    && tx.send(full).is_err()
+                {
+                    return self.finish();
+                }
+                Ok(())
+            }
+            fn finish(&mut self) -> std::io::Result<()> {
+                self.tx_full.take();
+                if let Some(handle) = self.handle.take() {
+                    return match handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::other("PPM writer thread panicked")),
+                    };
+                }
+                Ok(())
+            }
+        }
+        impl Drop for AsyncPpmWriter {
+            fn drop(&mut self) {
+                let _ = self.finish();
+            }
+        }
+
+        let mut async_writer: Option<AsyncPpmWriter> = None;
+        let streamed = decoder.try_decode_rgb8_bands_reusing(
+            &bytes,
+            |width, height, y0, rows, rgb| -> std::io::Result<()> {
+                if output == "-" {
+                    let mut stdout = std::io::stdout().lock();
+                    if y0 == 0 {
+                        writeln!(stdout, "P6\n{width} {height}\n255")?;
+                    }
+                    stdout.write_all(rgb)?;
+                    if y0.saturating_add(rows) >= height {
+                        stdout.flush()?;
+                    }
+                } else {
+                    let writer = match async_writer.as_mut() {
+                        Some(w) => w,
+                        None => async_writer.insert(AsyncPpmWriter::start(
+                            Path::new(output),
+                            width,
+                            height,
+                        )?),
+                    };
+                    writer.write_chunk_owned(rgb)?;
+                }
+                Ok(())
+            },
+        );
+        let finish_res = async_writer.as_mut().map_or(Ok(()), AsyncPpmWriter::finish);
+        match (streamed, finish_res) {
+            (Ok(Ok(jpxl::StreamRgb8Outcome::Streamed { width, height })), Ok(())) => {
+                let status =
+                    format!("{output}: {width}x{height}, 3 colour channel(s), 8 bits per sample");
+                status_line(output, &status);
+                return EXIT_OK;
+            }
+            (Ok(Ok(jpxl::StreamRgb8Outcome::Streamed { .. })), Err(err)) | (Ok(Err(err)), _) => {
+                fail(&format!("{output}: {err}"));
+                return EXIT_ERROR;
+            }
+            (Ok(Ok(jpxl::StreamRgb8Outcome::Fallback)), _) => {}
+            (Err(jpxl::Error::Decode(jpxl::DecodeError::MultipleFrames)), _) => {
+                fail(&format!(
+                    "{input}: image contains multiple displayed frames; pass `--frame <N>` or `--all-frames <dir>`"
+                ));
+                return EXIT_ERROR;
+            }
+            (Err(err), _) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        }
+    }
+
     let image = if want_preview {
         match decoder.decode_preview(&bytes) {
             Ok(Some(image)) => image,
@@ -680,6 +791,32 @@ fn cmd_decode(args: &[String]) -> u8 {
             return EXIT_ERROR;
         }
     };
+    let plan = match image_io::plan_stream_output(&bytes, &image, format, background) {
+        Ok(plan) => plan,
+        Err(error) => {
+            fail(&error);
+            return EXIT_ERROR;
+        }
+    };
+    let status = format!(
+        "{output}: {}x{}, {} colour channel(s), {} bits per sample",
+        image.width,
+        image.height,
+        image.num_colour_channels,
+        image.colour_bits_per_sample()
+    );
+    if let Some(plan) = plan {
+        return match write_streamed(output, |file| image_io::write_ppm_stream(plan, file)) {
+            Ok(()) => {
+                status_line(output, &status);
+                EXIT_OK
+            }
+            Err(err) => {
+                fail(&format!("{output}: {err}"));
+                EXIT_ERROR
+            }
+        };
+    }
     let raster = match image_io::encode_output(&bytes, &image, format, background) {
         Ok(raster) => raster,
         Err(error) => {
@@ -690,16 +827,7 @@ fn cmd_decode(args: &[String]) -> u8 {
 
     match write_path(output, &raster) {
         Ok(()) => {
-            status_line(
-                output,
-                &format!(
-                    "{output}: {}x{}, {} colour channel(s), {} bits per sample",
-                    image.width,
-                    image.height,
-                    image.num_colour_channels,
-                    image.colour_bits_per_sample()
-                ),
-            );
+            status_line(output, &status);
             EXIT_OK
         }
         Err(err) => {
@@ -3873,12 +4001,23 @@ fn read_path(path: &str) -> std::io::Result<Vec<u8>> {
 
 /// Write a file, or stdout when `path` is `-`.
 fn write_path(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    write_streamed(path, |out| out.write_all(bytes))
+}
+
+/// Write a file, or stdout when `path` is `-`, letting `fill` stream the body
+/// through a borrowed writer so the frame is never materialised whole.
+/// Stdout is flushed exactly like [`write_path`].
+fn write_streamed(
+    path: &str,
+    fill: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if path == "-" {
         let mut stdout = std::io::stdout().lock();
-        stdout.write_all(bytes)?;
+        fill(&mut stdout)?;
         stdout.flush()
     } else {
-        std::fs::write(Path::new(path), bytes)
+        let mut file = std::fs::File::create(Path::new(path))?;
+        fill(&mut file)
     }
 }
 

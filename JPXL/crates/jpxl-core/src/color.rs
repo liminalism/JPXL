@@ -877,6 +877,159 @@ pub fn linear_to_srgb_u8_slice(linear: &[f32], out: &mut [u8]) {
     }
 }
 
+/// Scalar 8-bit quantization matching `jpxl-decode`'s `quantize_sample(v, 255.0)`.
+#[inline(always)]
+fn quantize_srgb_255(v: f32) -> u8 {
+    let scaled = (v * 255.0).round();
+    if scaled.is_finite() {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into [0.0, 255.0] before narrowing"
+        )]
+        let q = scaled.clamp(0.0, 255.0) as u8;
+        q
+    } else {
+        0
+    }
+}
+
+/// One bin of [`SrgbFastU8Table`]: packs threshold and base code point into 8
+/// contiguous bytes so each lookup is a single L1 cache-line load.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SrgbFastBin {
+    thresh: f32,
+    q: u8,
+}
+
+/// Lookup table whose thresholds match `quantize_srgb_255(linear_to_srgb_fast(v))`
+/// bit-for-bit across every `f32` value.
+struct SrgbFastU8Table {
+    bins: [SrgbFastBin; SRGB_U8_BINS],
+    /// Exact flip thresholds for the linear toe `0 < v <= 0.003_130_8`
+    /// (`q` in `0..=10`), eliminating `f32::round()` libcalls on shadow pixels.
+    toe_thresholds: [f32; 11],
+}
+
+static SRGB_FAST_U8_TABLE: OnceLock<SrgbFastU8Table> = OnceLock::new();
+
+fn srgb_fast_u8_table() -> &'static SrgbFastU8Table {
+    SRGB_FAST_U8_TABLE.get_or_init(|| {
+        let toe_end_bits = 0.003_130_8f32.to_bits();
+        let one_bits = 1.0f32.to_bits();
+
+        // Exact flip points for the linear toe `(0.0, 0.003_130_8]` (`q = 0..=10`).
+        let mut toe_thresholds = [f32::INFINITY; 11];
+        for (q, slot) in toe_thresholds.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation, reason = "q < 11 fits in u8")]
+            let q_u8 = q as u8;
+            let mut lo = 0u32;
+            let mut hi = toe_end_bits + 1;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if quantize_srgb_255(12.92 * f32::from_bits(mid)) > q_u8 {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if lo <= toe_end_bits {
+                *slot = f32::from_bits(lo);
+            }
+        }
+
+        // Exact flip points of `quantize_srgb_255(linear_to_srgb_fast(v))` on
+        // `(0.003_130_8, 1.0)` via binary search over IEEE-754 bit patterns.
+        let mut thresholds = [f32::INFINITY; 256];
+        for (q, slot) in thresholds.iter_mut().take(255).enumerate() {
+            #[allow(clippy::cast_possible_truncation, reason = "q < 255 fits in u8")]
+            let q_u8 = q as u8;
+            let mut lo = toe_end_bits + 1;
+            let mut hi = one_bits;
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if quantize_srgb_255(linear_to_srgb_fast(f32::from_bits(mid))) > q_u8 {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            *slot = f32::from_bits(lo);
+        }
+
+        let mut bins = [SrgbFastBin {
+            thresh: f32::INFINITY,
+            q: 0,
+        }; SRGB_U8_BINS];
+        for idx in 0..SRGB_U8_BINS {
+            #[allow(clippy::cast_possible_truncation, reason = "idx < 1152 fits in u32")]
+            let base = SRGB_U8_BASE_BITS + ((idx as u32) << 16);
+            let lo_bits = base.max(toe_end_bits + 1);
+            let hi_bits = (base + 0xffff).max(lo_bits);
+            let q_min = quantize_srgb_255(linear_to_srgb_fast(f32::from_bits(lo_bits)));
+            let q_max = quantize_srgb_255(linear_to_srgb_fast(f32::from_bits(hi_bits)));
+            debug_assert!(
+                q_max <= q_min.saturating_add(1),
+                "sRGB fast u8 bin {idx} spans more than one step: {q_min}..={q_max}"
+            );
+            if let Some(slot) = bins.get_mut(idx) {
+                slot.q = q_min;
+                slot.thresh = thresholds
+                    .get(usize::from(q_min))
+                    .copied()
+                    .unwrap_or(f32::INFINITY);
+            }
+        }
+
+        SrgbFastU8Table {
+            bins,
+            toe_thresholds,
+        }
+    })
+}
+
+/// Scalar lookup matching `quantize_srgb_255(linear_to_srgb_fast(v))` bit-for-bit,
+/// with zero `f32::round()` calls even in the linear toe.
+#[inline(always)]
+fn linear_to_srgb_fast_u8_with_table(v: f32, table: &SrgbFastU8Table) -> u8 {
+    if v <= 0.003_130_8 {
+        if v <= 0.0 {
+            return 0;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0 < v <= 0.003_130_8 so 3294.0 * v is in (0, 10.32)"
+        )]
+        let q = (3294.0 * v) as u8;
+        let thresh = table
+            .toe_thresholds
+            .get(usize::from(q))
+            .copied()
+            .unwrap_or(f32::INFINITY);
+        return q + u8::from(v >= thresh);
+    }
+    if v < 1.0 {
+        let idx = ((v.to_bits().wrapping_sub(SRGB_U8_BASE_BITS)) >> 16) as usize;
+        if let Some(bin) = table.bins.get(idx) {
+            return bin.q + u8::from(v >= bin.thresh);
+        }
+    }
+    if v.is_finite() && v >= 1.0 {
+        return 255;
+    }
+    0
+}
+
+/// Converts one linear-sRGB `f32` value to 8-bit sRGB `u8`, bit-identical to
+/// `quantize_sample(linear_to_srgb_fast(v), 255.0)`.
+#[must_use]
+#[inline(always)]
+pub fn linear_to_srgb_fast_u8(v: f32) -> u8 {
+    quantize_srgb_255(linear_to_srgb_fast(v))
+}
+
 // ---------------------------------------------------------------------------
 // ITU-R BT.2100 HDR transfer functions (PQ and HLG)
 // ---------------------------------------------------------------------------
@@ -1297,6 +1450,304 @@ impl OpsinInverse {
             *xp = r;
             *yp = g;
             *bp = bb;
+        }
+    }
+
+    /// Fused L.2.2 XYB -> linear sRGB -> sRGB OETF -> 8-bit quantization ->
+    /// packed RGB8 output.
+    ///
+    /// Reads `n = x.len().min(y.len()).min(b.len()).min(out.len() / 3)` pixels
+    /// and writes `3 * n` interleaved `[R, G, B]` bytes into `out`, bit-identical
+    /// to running [`Self::convert`], [`linear_to_srgb_fast`], and rounding to
+    /// `0..=255` with non-finite values mapped to `0`.
+    pub fn xyb_to_srgb_u8_interleaved(&self, x: &[f32], y: &[f32], b: &[f32], out: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_fma() {
+            // SAFETY: `xyb_to_srgb_u8_interleaved_fma` only requires AVX2+FMA,
+            // which `has_fma` has just confirmed.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.xyb_to_srgb_u8_interleaved_fma(x, y, b, out);
+            }
+            return;
+        }
+        self.xyb_to_srgb_u8_interleaved_scalar(x, y, b, out);
+    }
+
+    /// Scalar reference for [`Self::xyb_to_srgb_u8_interleaved`].
+    pub fn xyb_to_srgb_u8_interleaved_scalar(
+        &self,
+        x: &[f32],
+        y: &[f32],
+        b: &[f32],
+        out: &mut [u8],
+    ) {
+        let n = x.len().min(y.len()).min(b.len()).min(out.len() / 3);
+        let (xs, ys, bs) = (
+            x.get(..n).unwrap_or_default(),
+            y.get(..n).unwrap_or_default(),
+            b.get(..n).unwrap_or_default(),
+        );
+        let dst = out.get_mut(..n * 3).unwrap_or_default();
+        for (((&xv, &yv), &bv), rgb) in xs
+            .iter()
+            .zip(ys.iter())
+            .zip(bs.iter())
+            .zip(dst.chunks_exact_mut(3))
+        {
+            let [r, g, bb] = self.convert([xv, yv, bv]);
+            rgb.copy_from_slice(&[
+                linear_to_srgb_fast_u8(r),
+                linear_to_srgb_fast_u8(g),
+                linear_to_srgb_fast_u8(bb),
+            ]);
+        }
+    }
+
+    /// AVX2+FMA 8-wide fused XYB -> linear sRGB -> exact 8-bit sRGB -> packed
+    /// RGB8 kernel, bit-identical to [`Self::xyb_to_srgb_u8_interleaved_scalar`].
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(
+        unsafe_code,
+        reason = "AVX2+FMA intrinsics and proven-in-bounds slice pointers"
+    )]
+    unsafe fn xyb_to_srgb_u8_interleaved_fma(
+        &self,
+        x: &[f32],
+        y: &[f32],
+        b: &[f32],
+        out: &mut [u8],
+    ) {
+        use core::arch::x86_64::{
+            _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+            _mm_cvtsi128_si64, _mm_extract_epi32, _mm_storeu_si128, _mm256_add_ps, _mm256_and_ps,
+            _mm256_andnot_ps, _mm256_blendv_ps, _mm256_castsi256_si128, _mm256_cmp_ps,
+            _mm256_cvtps_epi32, _mm256_extracti128_si256, _mm256_fmadd_ps, _mm256_loadu_ps,
+            _mm256_max_ps, _mm256_min_ps, _mm256_movemask_ps, _mm256_mul_ps, _mm256_packus_epi16,
+            _mm256_packus_epi32, _mm256_round_ps, _mm256_set1_ps, _mm256_setr_epi8,
+            _mm256_shuffle_epi8, _mm256_sqrt_ps, _mm256_storeu_ps, _mm256_sub_ps,
+        };
+
+        let n = x.len().min(y.len()).min(b.len()).min(out.len() / 3);
+        let table = srgb_fast_u8_table();
+
+        let root0 = _mm256_set1_ps(self.bias_cbrt[0]);
+        let root1 = _mm256_set1_ps(self.bias_cbrt[1]);
+        let root2 = _mm256_set1_ps(self.bias_cbrt[2]);
+        let bias0 = _mm256_set1_ps(self.bias[0]);
+        let bias1 = _mm256_set1_ps(self.bias[1]);
+        let bias2 = _mm256_set1_ps(self.bias[2]);
+        let itscale = _mm256_set1_ps(self.itscale);
+
+        let m00 = _mm256_set1_ps(self.matrix[0]);
+        let m01 = _mm256_set1_ps(self.matrix[1]);
+        let m02 = _mm256_set1_ps(self.matrix[2]);
+        let m10 = _mm256_set1_ps(self.matrix[3]);
+        let m11 = _mm256_set1_ps(self.matrix[4]);
+        let m12 = _mm256_set1_ps(self.matrix[5]);
+        let m20 = _mm256_set1_ps(self.matrix[6]);
+        let m21 = _mm256_set1_ps(self.matrix[7]);
+        let m22 = _mm256_set1_ps(self.matrix[8]);
+
+        let zero = _mm256_set1_ps(0.0);
+        let one = _mm256_set1_ps(1.0);
+        let inf_v = _mm256_set1_ps(f32::INFINITY);
+        let toe_thresh = _mm256_set1_ps(0.003_130_8);
+        let toe_scale = _mm256_set1_ps(255.0 * 12.92);
+        let sign_mask = _mm256_set1_ps(-0.0);
+        // Degree-6 Chebyshev polynomial for `255 * (1.055 * u^(5/3) - 0.055)` on
+        // `u = x^(1/4) in [0.0031308^0.25, 1.0]`: max error < 0.00055 out of 255.
+        // Any lane with `|y - round(y)| < 0.4985` is guaranteed > 2.7x away from
+        // every rounding boundary and matches `linear_to_srgb_fast_u8` bitwise.
+        let c6 = _mm256_set1_ps(15.742_249);
+        let c5 = _mm256_set1_ps(-75.033_15);
+        let c4 = _mm256_set1_ps(158.355_58);
+        let c3 = _mm256_set1_ps(-210.446_41);
+        let c2 = _mm256_set1_ps(345.416_02);
+        let c1 = _mm256_set1_ps(36.199_356);
+        let c0 = _mm256_set1_ps(-15.233_448);
+        let safe_lim = _mm256_set1_ps(0.498_5);
+        let shuf_rgb = _mm256_setr_epi8(
+            0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, -1, -1, -1, -1, 0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7,
+            11, -1, -1, -1, -1,
+        );
+
+        let xp = x.as_ptr();
+        let yp = y.as_ptr();
+        let bp = b.as_ptr();
+        let dstp = out.as_mut_ptr();
+        let mut r_arr = [0.0f32; 8];
+        let mut g_arr = [0.0f32; 8];
+        let mut b_arr = [0.0f32; 8];
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n <= x.len(), y.len(), b.len()` and
+            // `3 * i + 24 <= 3 * n <= out.len()`. The two-vector store writes
+            // 28 bytes only when `i + 10 <= n` (`3 * i + 28 <= 3 * n`).
+            unsafe {
+                let xv = _mm256_loadu_ps(xp.add(i));
+                let yv = _mm256_loadu_ps(yp.add(i));
+                let bv = _mm256_loadu_ps(bp.add(i));
+
+                let d0 = _mm256_sub_ps(_mm256_add_ps(yv, xv), root0);
+                let d1 = _mm256_sub_ps(_mm256_sub_ps(yv, xv), root1);
+                let d2 = _mm256_sub_ps(bv, root2);
+
+                let l_mix = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(d0, d0), d0), bias0),
+                    itscale,
+                );
+                let m_mix = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(d1, d1), d1), bias1),
+                    itscale,
+                );
+                let s_mix = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(d2, d2), d2), bias2),
+                    itscale,
+                );
+
+                // Exact scalar `mul_add` accumulation order from `OpsinInverse::convert`.
+                let r = _mm256_fmadd_ps(
+                    m02,
+                    s_mix,
+                    _mm256_fmadd_ps(m01, m_mix, _mm256_fmadd_ps(m00, l_mix, zero)),
+                );
+                let g = _mm256_fmadd_ps(
+                    m12,
+                    s_mix,
+                    _mm256_fmadd_ps(m11, m_mix, _mm256_fmadd_ps(m10, l_mix, zero)),
+                );
+                let bl = _mm256_fmadd_ps(
+                    m22,
+                    s_mix,
+                    _mm256_fmadd_ps(m21, m_mix, _mm256_fmadd_ps(m20, l_mix, zero)),
+                );
+
+                // Clamp to [0, 1] (`vmaxps(NaN, 0) = 0`, matching `linear_to_srgb_fast_u8(NaN) = 0`).
+                let cr = _mm256_min_ps(_mm256_max_ps(r, zero), one);
+                let cg = _mm256_min_ps(_mm256_max_ps(g, zero), one);
+                let cb = _mm256_min_ps(_mm256_max_ps(bl, zero), one);
+
+                let ur = _mm256_sqrt_ps(_mm256_sqrt_ps(cr));
+                let ug = _mm256_sqrt_ps(_mm256_sqrt_ps(cg));
+                let ub = _mm256_sqrt_ps(_mm256_sqrt_ps(cb));
+
+                // Interleaved degree-6 Horner across R, G, B to saturate FMA ports.
+                let pr = _mm256_fmadd_ps(c6, ur, c5);
+                let pg = _mm256_fmadd_ps(c6, ug, c5);
+                let pb = _mm256_fmadd_ps(c6, ub, c5);
+                let pr = _mm256_fmadd_ps(pr, ur, c4);
+                let pg = _mm256_fmadd_ps(pg, ug, c4);
+                let pb = _mm256_fmadd_ps(pb, ub, c4);
+                let pr = _mm256_fmadd_ps(pr, ur, c3);
+                let pg = _mm256_fmadd_ps(pg, ug, c3);
+                let pb = _mm256_fmadd_ps(pb, ub, c3);
+                let pr = _mm256_fmadd_ps(pr, ur, c2);
+                let pg = _mm256_fmadd_ps(pg, ug, c2);
+                let pb = _mm256_fmadd_ps(pb, ub, c2);
+                let pr = _mm256_fmadd_ps(pr, ur, c1);
+                let pg = _mm256_fmadd_ps(pg, ug, c1);
+                let pb = _mm256_fmadd_ps(pb, ub, c1);
+                let pr = _mm256_fmadd_ps(pr, ur, c0);
+                let pg = _mm256_fmadd_ps(pg, ug, c0);
+                let pb = _mm256_fmadd_ps(pb, ub, c0);
+
+                let yr = _mm256_blendv_ps(
+                    _mm256_mul_ps(cr, toe_scale),
+                    pr,
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(cr, toe_thresh),
+                );
+                let yg = _mm256_blendv_ps(
+                    _mm256_mul_ps(cg, toe_scale),
+                    pg,
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(cg, toe_thresh),
+                );
+                let yb = _mm256_blendv_ps(
+                    _mm256_mul_ps(cb, toe_scale),
+                    pb,
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(cb, toe_thresh),
+                );
+
+                let qr = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(yr);
+                let qg = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(yg);
+                let qb = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(yb);
+
+                let safe_r = _mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, _mm256_sub_ps(yr, qr)),
+                    safe_lim,
+                );
+                let safe_g = _mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, _mm256_sub_ps(yg, qg)),
+                    safe_lim,
+                );
+                let safe_b = _mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, _mm256_sub_ps(yb, qb)),
+                    safe_lim,
+                );
+                // `+Inf` must map to `0` (not `255`), matching `linear_to_srgb_fast_u8`;
+                // route any lane with `+Inf` (or trailing `NaN`) through the scalar fixup.
+                let no_pos_inf =
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_max_ps(_mm256_max_ps(r, g), bl), inf_v);
+                let all_safe = _mm256_movemask_ps(_mm256_and_ps(
+                    _mm256_and_ps(safe_r, safe_g),
+                    _mm256_and_ps(safe_b, no_pos_inf),
+                ));
+
+                let ri = _mm256_cvtps_epi32(qr);
+                let gi = _mm256_cvtps_epi32(qg);
+                let bi = _mm256_cvtps_epi32(qb);
+
+                let rg16 = _mm256_packus_epi32(ri, gi);
+                let bb16 = _mm256_packus_epi32(bi, bi);
+                let rgb8 = _mm256_packus_epi16(rg16, bb16);
+                let packed = _mm256_shuffle_epi8(rgb8, shuf_rgb);
+                let lo128 = _mm256_castsi256_si128(packed);
+                let hi128 = _mm256_extracti128_si256::<1>(packed);
+
+                let p = dstp.add(i * 3);
+                if i + 10 <= n {
+                    _mm_storeu_si128(p.cast(), lo128);
+                    _mm_storeu_si128(p.add(12).cast(), hi128);
+                } else {
+                    _mm_storeu_si128(p.cast(), lo128);
+                    core::ptr::write_unaligned(p.add(12).cast::<i64>(), _mm_cvtsi128_si64(hi128));
+                    core::ptr::write_unaligned(
+                        p.add(20).cast::<i32>(),
+                        _mm_extract_epi32::<2>(hi128),
+                    );
+                }
+
+                // Cold fixup (~7% of 8-pixel chunks): resolve only the individual
+                // pixel(s) where any channel landed within 0.0015 of a half-integer.
+                if all_safe != 0xFF {
+                    _mm256_storeu_ps(r_arr.as_mut_ptr(), r);
+                    _mm256_storeu_ps(g_arr.as_mut_ptr(), g);
+                    _mm256_storeu_ps(b_arr.as_mut_ptr(), bl);
+                    let mut bad = (!all_safe) & 0xFF;
+                    while bad != 0 {
+                        let k = bad.trailing_zeros() as usize;
+                        bad &= bad - 1;
+                        *p.add(k * 3) =
+                            linear_to_srgb_fast_u8_with_table(*r_arr.get_unchecked(k), table);
+                        *p.add(k * 3 + 1) =
+                            linear_to_srgb_fast_u8_with_table(*g_arr.get_unchecked(k), table);
+                        *p.add(k * 3 + 2) =
+                            linear_to_srgb_fast_u8_with_table(*b_arr.get_unchecked(k), table);
+                    }
+                }
+            }
+            i += 8;
+        }
+        if i < n
+            && let (Some(xr), Some(yr), Some(br), Some(or)) = (
+                x.get(i..n),
+                y.get(i..n),
+                b.get(i..n),
+                out.get_mut(i * 3..n * 3),
+            )
+        {
+            self.xyb_to_srgb_u8_interleaved_scalar(xr, yr, br, or);
         }
     }
 }
@@ -1926,6 +2377,81 @@ mod tests {
                         (a - b).abs() < 1e-5,
                         "{name} round-trip {rgb:?} -> {back:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xyb_to_srgb_u8_interleaved_matches_scalar_bitwise() {
+        let mut mat = [0.0f32; 9];
+        for (r, row) in OPSIN_ABSORBANCE_INVERSE_MATRIX.iter().enumerate() {
+            for (c, &v) in row.iter().enumerate() {
+                if let Some(slot) = mat.get_mut(r * 3 + c) {
+                    *slot = v;
+                }
+            }
+        }
+        let opsin = OpsinInverse::new(mat, [-0.003_793_073_4; 3], NOMINAL_INTENSITY_TARGET);
+        let mut state = 0x1357_9bdfu32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            #[allow(clippy::cast_precision_loss)]
+            let r = (state >> 8) as f32 / 16_777_216.0;
+            r
+        };
+        let n = 8 * 512 + 5;
+        let mut x: Vec<f32> = (0..n).map(|_| (next() - 0.5) * 0.16).collect();
+        let mut y: Vec<f32> = (0..n).map(|_| next() * 1.15 - 0.08).collect();
+        let mut b: Vec<f32> = (0..n).map(|_| next() * 1.15 - 0.08).collect();
+        // Inject edge values: 0, negatives, out-of-gamut >1, NaN, +/-Inf, toe boundary.
+        if let (Some(x0), Some(y0), Some(b0)) = (x.first_mut(), y.first_mut(), b.first_mut()) {
+            *x0 = 0.0;
+            *y0 = 0.0;
+            *b0 = 0.0;
+        }
+        if let Some(slot) = x.get_mut(1) {
+            *slot = f32::NAN;
+        }
+        if let Some(slot) = y.get_mut(2) {
+            *slot = f32::INFINITY;
+        }
+        if let Some(slot) = b.get_mut(3) {
+            *slot = f32::NEG_INFINITY;
+        }
+        if let Some(slot) = y.get_mut(4) {
+            *slot = 1.5;
+        }
+        if let Some(slot) = b.get_mut(5) {
+            *slot = -0.5;
+        }
+        if let (Some(y6), Some(b6)) = (y.get_mut(6), b.get_mut(6)) {
+            *y6 = 0.01;
+            *b6 = 0.01;
+        }
+
+        let mut fast = vec![0u8; n * 3];
+        let mut scalar = vec![0u8; n * 3];
+        opsin.xyb_to_srgb_u8_interleaved(&x, &y, &b, &mut fast);
+        opsin.xyb_to_srgb_u8_interleaved_scalar(&x, &y, &b, &mut scalar);
+        assert_eq!(fast, scalar);
+
+        // Exhaustive check around every sRGB threshold flip point.
+        let table = srgb_fast_u8_table();
+        for (idx, bin) in table.bins.iter().enumerate() {
+            let t = bin.thresh;
+            if t.is_finite() {
+                let bits = t.to_bits();
+                for delta in -8i32..=8 {
+                    let v = f32::from_bits(bits.wrapping_add_signed(delta));
+                    let expected = linear_to_srgb_fast_u8(v);
+                    if v > 0.003_130_8 && v < 1.0 {
+                        let bidx = ((v.to_bits() - SRGB_U8_BASE_BITS) >> 16) as usize;
+                        if bidx == idx {
+                            let got = bin.q + u8::from(v >= t);
+                            assert_eq!(got, expected, "bin {idx} v={v:e} ({bits:#x})");
+                        }
+                    }
                 }
             }
         }

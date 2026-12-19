@@ -109,17 +109,30 @@ impl HybridUintConfig {
     /// [`EntropyError::Malformed`](crate::EntropyError::Malformed) if the
     /// clause invariants `n < 32` or `result < (1 << 32)` are violated, which
     /// only a malformed stream can cause.
+    #[inline(always)]
     pub fn read_uint(&self, reader: &mut BitReader<'_>, token: u32) -> Result<u32> {
-        if token < self.split() {
+        let split = self.split();
+        if token < split {
             return Ok(token);
         }
+        self.read_uint_above_split(reader, token, split)
+    }
 
+    /// The non-literal half of [`read_uint`](Self::read_uint), split out so the
+    /// inlined hot path stays small: the common case is a literal token that
+    /// returns immediately.
+    fn read_uint_above_split(
+        &self,
+        reader: &mut BitReader<'_>,
+        token: u32,
+        split: u32,
+    ) -> Result<u32> {
         let in_token = self.msb_in_token + self.lsb_in_token;
         // `split_exponent >= in_token` is an invariant of the type, so this
         // subtraction cannot wrap.
         let base = self.split_exponent - in_token;
         let n = base
-            .checked_add((token - self.split()) >> in_token)
+            .checked_add((token - split) >> in_token)
             .ok_or_else(|| malformed!("C.3.3: extra-bit count overflows"))?;
         if n >= 32 {
             return Err(malformed!(
@@ -171,5 +184,28 @@ mod tests {
             assert_eq!(cfg.read_uint(&mut r, token).expect("literal"), token);
         }
         assert_eq!(r.total_bits_read(), 0, "literals must read no extra bits");
+    }
+
+    /// The non-literal half is still checked: an extra-bit count of 32 or more
+    /// is rejected before any bits are read, exactly as before the split.
+    #[test]
+    fn extra_bit_counts_at_or_above_32_are_rejected() {
+        let cfg = HybridUintConfig {
+            split_exponent: 1,
+            msb_in_token: 0,
+            lsb_in_token: 0,
+        };
+        let mut r = BitReader::new(&[0xFF; 8]);
+        // n = 1 + (token - 2): token 33 gives exactly 32, token 40 gives 39.
+        for token in [33u32, 40] {
+            let err = cfg
+                .read_uint(&mut r, token)
+                .expect_err("n >= 32 is rejected");
+            assert!(
+                err.to_string().contains("n < 32"),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(r.total_bits_read(), 0, "the check precedes any read");
     }
 }

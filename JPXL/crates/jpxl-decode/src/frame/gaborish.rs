@@ -321,51 +321,160 @@ fn gaborish_rows(
     kernel: &GaborKernel,
     band: std::ops::Range<usize>,
 ) {
-    // J.3's taps reach exactly one sample from the reference pixel. The band
-    // splits into the interior rect (direct reads, AVX2-dispatched) and the
-    // border (mirrored reads); the two cover the band exactly once.
+    gaborish_rows_windowed(input, 0, dims.height, output, dims, kernel, band);
+}
+
+/// Filters frame rows `band` using `input` holding frame rows
+/// `in_y0 .. in_y0 + in_h`, writing `band.len()` rows into `output`.
+///
+/// Every mirrored row coordinate `mirror1d(y + dy, dims.height)` for `y in band`
+/// and `dy in -1..=1` must fall within `in_y0 .. in_y0 + in_h`.
+pub(crate) fn gaborish_rows_windowed(
+    input: &[f32],
+    in_y0: usize,
+    in_h: usize,
+    output: &mut [f32],
+    dims: PlaneDims,
+    kernel: &GaborKernel,
+    band: std::ops::Range<usize>,
+) {
+    gaborish_tile_windowed(
+        input,
+        0,
+        in_y0,
+        dims.width,
+        in_h,
+        output,
+        dims,
+        kernel,
+        0..dims.width,
+        band,
+    );
+}
+
+/// Filters a 2D tile `out_cols x out_rows` using `input` holding the 2D window
+/// `(in_x0 .. in_x0 + in_w) x (in_y0 .. in_y0 + in_h)` (row stride `in_w`),
+/// writing `out_rows.len() x out_cols.len()` samples (row stride
+/// `out_cols.len()`) into `output`.
+///
+/// Every mirrored tap coordinate `mirror1d(x + dx, dims.width)` and
+/// `mirror1d(y + dy, dims.height)` for `(x, y)` in `out_cols x out_rows` and
+/// `dx, dy in -1..=1` must fall inside the input window.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D windowed tile carries input and output window geometry alongside kernel"
+)]
+pub(crate) fn gaborish_tile_windowed(
+    input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
+    in_h: usize,
+    output: &mut [f32],
+    dims: PlaneDims,
+    kernel: &GaborKernel,
+    out_cols: std::ops::Range<usize>,
+    out_rows: std::ops::Range<usize>,
+) {
     let (rect_rows, rect_cols) = interior_rect(dims, 1);
-    let inner = rect_rows.start.max(band.start)..rect_rows.end.min(band.end);
-    // The clamps keep every range inside the band even for degenerate
-    // geometries (empty interior, single-row bands); `y - band.start` below
-    // can never underflow because every loop range starts at or above it.
-    for y in band.start..inner.start.min(band.end) {
-        gaborish_mirrored_row(input, output, dims, kernel, band.start, y);
-    }
-    if rect_cols.is_empty() {
-        for y in inner.clone() {
-            gaborish_mirrored_row(input, output, dims, kernel, band.start, y);
-        }
-    } else {
-        for y in inner.clone() {
-            let rel_y = y - band.start;
-            for x in 0..rect_cols.start {
-                store_mirrored_pixel(input, output, dims, kernel, x, y, rel_y);
-            }
-            for x in rect_cols.end..dims.width {
-                store_mirrored_pixel(input, output, dims, kernel, x, y, rel_y);
-            }
-        }
-        let rel_start = inner.start.saturating_sub(band.start);
-        let rel_end = inner.end.saturating_sub(band.start);
-        gaborish_interior_rect(
+    let inner_rows = rect_rows.start.max(out_rows.start)..rect_rows.end.min(out_rows.end);
+    let inner_cols = rect_cols.start.max(out_cols.start)..rect_cols.end.min(out_cols.end);
+    let out_x0 = out_cols.start;
+    let out_w = out_cols.len();
+
+    for y in out_rows.start..inner_rows.start.min(out_rows.end) {
+        gaborish_mirrored_row_tile(
             input,
+            in_x0,
+            in_y0,
+            in_w,
             output,
+            out_x0,
+            out_w,
             dims,
             kernel,
-            band.start,
-            rel_start..rel_end,
-            rect_cols,
+            out_rows.start,
+            out_cols.clone(),
+            y,
         );
     }
-    for y in inner.end.max(band.start)..band.end {
-        gaborish_mirrored_row(input, output, dims, kernel, band.start, y);
+    if inner_cols.is_empty() {
+        for y in inner_rows.clone() {
+            gaborish_mirrored_row_tile(
+                input,
+                in_x0,
+                in_y0,
+                in_w,
+                output,
+                out_x0,
+                out_w,
+                dims,
+                kernel,
+                out_rows.start,
+                out_cols.clone(),
+                y,
+            );
+        }
+    } else {
+        for y in inner_rows.clone() {
+            let rel_y = y - out_rows.start;
+            for x in out_cols.start..inner_cols.start {
+                store_mirrored_pixel_tile(
+                    input, in_x0, in_y0, in_w, output, out_x0, out_w, dims, kernel, x, y, rel_y,
+                );
+            }
+            for x in inner_cols.end..out_cols.end {
+                store_mirrored_pixel_tile(
+                    input, in_x0, in_y0, in_w, output, out_x0, out_w, dims, kernel, x, y, rel_y,
+                );
+            }
+        }
+        let rel_start = inner_rows.start.saturating_sub(out_rows.start);
+        let rel_end = inner_rows.end.saturating_sub(out_rows.start);
+        gaborish_interior_rect(
+            input,
+            in_x0,
+            in_y0,
+            in_w,
+            in_h,
+            output,
+            out_x0,
+            out_w,
+            kernel,
+            out_rows.start,
+            rel_start..rel_end,
+            inner_cols,
+        );
+    }
+    for y in inner_rows.end.max(out_rows.start)..out_rows.end {
+        gaborish_mirrored_row_tile(
+            input,
+            in_x0,
+            in_y0,
+            in_w,
+            output,
+            out_x0,
+            out_w,
+            dims,
+            kernel,
+            out_rows.start,
+            out_cols.clone(),
+            y,
+        );
     }
 }
 
-/// One J.3 pixel through the mirror, for border pixels.
-fn gaborish_mirrored_pixel(
+/// One J.3 pixel through the mirror, for border pixels, reading from a 2D window
+/// whose origin is `(in_x0, in_y0)` and row stride is `in_w`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D windowed mirrored tap carries input origin and stride"
+)]
+fn gaborish_mirrored_pixel_tile(
     input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
     dims: PlaneDims,
     kernel: &GaborKernel,
     x: usize,
@@ -374,61 +483,95 @@ fn gaborish_mirrored_pixel(
     let (xi, yi) = (as_i64(x), as_i64(y));
     let mut acc = 0.0f32;
     for dy in -1i64..=1 {
+        let my = mirror1d(yi + dy, dims.height);
+        let row_off = my.saturating_sub(in_y0).saturating_mul(in_w);
         for dx in -1i64..=1 {
+            let mx = mirror1d(xi + dx, dims.width);
             let w = kernel.weight_at(dx, dy);
-            acc = w.mul_add(sample_mirrored(input, dims, xi + dx, yi + dy), acc);
+            let s = input
+                .get(row_off + mx.saturating_sub(in_x0))
+                .copied()
+                .unwrap_or(0.0);
+            acc = w.mul_add(s, acc);
         }
     }
     acc
 }
 
-/// Filters one band row through the mirror into the band's slice.
-///
-/// `y` is absolute; `band_start` translates it to the band slice.
-fn gaborish_mirrored_row(
+/// Filters one tile row through the mirror into the tile's output slice.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D windowed mirrored row carries input/output window origins and strides"
+)]
+fn gaborish_mirrored_row_tile(
     input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
     output: &mut [f32],
+    out_x0: usize,
+    out_w: usize,
     dims: PlaneDims,
     kernel: &GaborKernel,
     band_start: usize,
+    out_cols: std::ops::Range<usize>,
     y: usize,
 ) {
     let rel_y = y - band_start;
-    for x in 0..dims.width {
-        store_mirrored_pixel(input, output, dims, kernel, x, y, rel_y);
+    for x in out_cols {
+        store_mirrored_pixel_tile(
+            input, in_x0, in_y0, in_w, output, out_x0, out_w, dims, kernel, x, y, rel_y,
+        );
     }
 }
 
-/// Filters one border pixel through the mirror into the band's slice.
-fn store_mirrored_pixel(
+/// Filters one border pixel through the mirror into the tile's output slice.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D windowed mirrored store carries input/output origins and strides"
+)]
+fn store_mirrored_pixel_tile(
     input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
     output: &mut [f32],
+    out_x0: usize,
+    out_w: usize,
     dims: PlaneDims,
     kernel: &GaborKernel,
     x: usize,
     y: usize,
     rel_y: usize,
 ) {
-    let v = gaborish_mirrored_pixel(input, dims, kernel, x, y);
-    if let Some(slot) = output.get_mut(rel_y.saturating_mul(dims.width).saturating_add(x)) {
+    let v = gaborish_mirrored_pixel_tile(input, in_x0, in_y0, in_w, dims, kernel, x, y);
+    if let Some(slot) = output.get_mut(
+        rel_y
+            .saturating_mul(out_w)
+            .saturating_add(x.saturating_sub(out_x0)),
+    ) {
         *slot = v;
     }
 }
 
 /// Filters an interior rectangle with direct reads.
 ///
-/// `rel_rows` is relative to the band slice `output`; `cols` is absolute.
+/// `rel_rows` is relative to the output slice (`band_start`); `cols` is absolute.
 /// Every tap of every covered pixel lands in bounds (see
 /// `margin_one_covers_all_nine_j3_taps`), so the reads skip the mirror.
-/// Dispatched to an AVX2+FMA build where the host supports it; the builds
-/// are bit-identical — same IEEE operations in the same lane order, and
-/// `mul_add` is a single rounding whether the hardware fuses it or the
-/// baseline's `fmaf` libcall emulates it — and
-/// `interior_rect_avx2_matches_scalar_bitwise` pins that.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D windowed interior rect carries input and output origins/strides"
+)]
 fn gaborish_interior_rect(
     input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
+    in_h: usize,
     output: &mut [f32],
-    dims: PlaneDims,
+    out_x0: usize,
+    out_w: usize,
     kernel: &GaborKernel,
     band_start: usize,
     rel_rows: std::ops::Range<usize>,
@@ -436,50 +579,63 @@ fn gaborish_interior_rect(
 ) {
     #[cfg(target_arch = "x86_64")]
     if jpxl_core::cpu::has_fma() {
-        // SAFETY: `gaborish_interior_rect_avx2` only requires AVX2+FMA,
-        // which `has_fma` has just confirmed.
-        #[allow(unsafe_code)]
-        unsafe {
-            gaborish_interior_rect_avx2(input, output, dims, kernel, band_start, rel_rows, cols);
+        let in_end_y = in_y0.saturating_add(in_h);
+        let in_end_x = in_x0.saturating_add(in_w);
+        let rows_ok = rel_rows.is_empty()
+            || cols.is_empty()
+            || (band_start + rel_rows.start > in_y0
+                && band_start + rel_rows.end < in_end_y
+                && cols.start > in_x0
+                && cols.end < in_end_x
+                && cols.start >= out_x0
+                && cols.end <= out_x0.saturating_add(out_w)
+                && input.len() >= in_h.saturating_mul(in_w)
+                && output.len() >= rel_rows.end.saturating_mul(out_w));
+        if rows_ok {
+            // SAFETY: `gaborish_interior_rect_avx2` only requires AVX2+FMA
+            // (confirmed above) and in-bounds input/output windows (checked above).
+            #[allow(unsafe_code)]
+            unsafe {
+                gaborish_interior_rect_avx2(
+                    input, in_x0, in_y0, in_w, output, out_x0, out_w, kernel, band_start, rel_rows,
+                    cols,
+                );
+            }
+            return;
         }
-        return;
     }
-    gaborish_interior_rect_impl(input, output, dims, kernel, band_start, rel_rows, cols);
+    gaborish_interior_rect_impl(
+        input, in_x0, in_y0, in_w, output, out_x0, out_w, kernel, band_start, rel_rows, cols,
+    );
 }
 
-/// [`gaborish_interior_rect`] for AVX2+FMA hosts: eight pixels per step.
-///
-/// Each lane computes the scalar tap order exactly (`vfmaddps` is one
-/// rounding per lane, like `mul_add`), so lanes match the scalar impl bit
-/// for bit; the tail (columns past the last full group of eight) runs the
-/// shared scalar stencil. Auto-vectorization was tried first and refused —
-/// the bounds-checked loads do not version — so this spells the eight-wide
-/// loop explicitly.
+/// [`gaborish_interior_rect`] for AVX2+FMA hosts: 2x2 unrolled 16x2 pixels per
+/// step with exact scalar tap order.
 ///
 /// # Safety
 ///
-/// The caller must guarantee all of the following, which
-/// [`gaborish_rows`] establishes through [`interior_rect`] (see
-/// `interior_rect_matches_the_predicate` and
-/// `margin_one_covers_all_nine_j3_taps`):
-///
-/// - the host supports AVX2+FMA (see [`jpxl_core::cpu::has_fma`]);
-/// - `cols` holds interior columns only, so `x - 1` and `x + 7` are valid
-///   row offsets for every eight-wide step starting in `cols`;
-/// - `band_start + rel_y` is an interior row for every `rel_y` in
-///   `rel_rows`, so the rows above and below exist;
-/// - `output` is the band slice, so `rel_y * width + x + 7` is in bounds
-///   for every step.
+/// The caller must guarantee AVX2+FMA support and that every tap `(x + dx - in_x0,
+/// band_start + rel_y + dy - in_y0)` for `dx, dy in -1..=1` lies inside
+/// `0..in_w x 0..in_h`, and every output `(x - out_x0, rel_y)` lies inside
+/// `0..out_w x 0..rel_rows.end`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors gaborish_interior_rect with 2D windowed origins and strides"
+)]
 #[allow(
     unsafe_code,
     reason = "intrinsics and pointer loads; see the Safety section"
 )]
 unsafe fn gaborish_interior_rect_avx2(
     input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
     output: &mut [f32],
-    dims: PlaneDims,
+    out_x0: usize,
+    out_w: usize,
     kernel: &GaborKernel,
     band_start: usize,
     rel_rows: std::ops::Range<usize>,
@@ -487,42 +643,209 @@ unsafe fn gaborish_interior_rect_avx2(
 ) {
     use core::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
 
-    let w = dims.width;
     let centre = _mm256_set1_ps(kernel.centre);
     let edge = _mm256_set1_ps(kernel.edge);
     let corner = _mm256_set1_ps(kernel.corner);
     let zero = _mm256_set1_ps(0.0);
-    // Last start column with a full eight-wide group inside `cols`; the
-    // max() folds the fewer-than-eight case into an empty vector loop.
-    let end8 = cols.end.saturating_sub(8).max(cols.start);
-    for rel_y in rel_rows {
-        let y = band_start + rel_y;
+    let in_ptr = input.as_ptr();
+    let out_ptr = output.as_mut_ptr();
+
+    let mut rel_y = rel_rows.start;
+    while rel_y + 2 <= rel_rows.end {
+        let y = band_start + rel_y - in_y0;
+        // SAFETY: both `rel_y` and `rel_y + 1` lie in `rel_rows`, so rows
+        // `y - 1..=y + 2` lie strictly inside `0..in_h` by the Safety contract.
+        #[allow(unsafe_code, reason = "proven in-bounds by the Safety contract")]
+        let (r0, r1, r2, r3) = unsafe {
+            (
+                in_ptr.add((y - 1) * in_w),
+                in_ptr.add(y * in_w),
+                in_ptr.add((y + 1) * in_w),
+                in_ptr.add((y + 2) * in_w),
+            )
+        };
+        let mut x = cols.start;
+        while x + 16 <= cols.end {
+            let lx = x - in_x0;
+            let rx = x - out_x0;
+            // SAFETY: `lx - 1..=lx + 16` stay within `0..in_w` and `rx + 16 <= out_w`.
+            #[allow(unsafe_code, reason = "proven in-bounds by the Safety contract")]
+            unsafe {
+                let r0_a0 = _mm256_loadu_ps(r0.add(lx - 1));
+                let r0_a1 = _mm256_loadu_ps(r0.add(lx));
+                let r0_a2 = _mm256_loadu_ps(r0.add(lx + 1));
+                let r0_b0 = _mm256_loadu_ps(r0.add(lx + 7));
+                let r0_b1 = _mm256_loadu_ps(r0.add(lx + 8));
+                let r0_b2 = _mm256_loadu_ps(r0.add(lx + 9));
+
+                let mut ay0 = _mm256_fmadd_ps(corner, r0_a0, zero);
+                let mut by0 = _mm256_fmadd_ps(corner, r0_b0, zero);
+                ay0 = _mm256_fmadd_ps(edge, r0_a1, ay0);
+                by0 = _mm256_fmadd_ps(edge, r0_b1, by0);
+                ay0 = _mm256_fmadd_ps(corner, r0_a2, ay0);
+                by0 = _mm256_fmadd_ps(corner, r0_b2, by0);
+
+                let r1_a0 = _mm256_loadu_ps(r1.add(lx - 1));
+                let r1_a1 = _mm256_loadu_ps(r1.add(lx));
+                let r1_a2 = _mm256_loadu_ps(r1.add(lx + 1));
+                let r1_b0 = _mm256_loadu_ps(r1.add(lx + 7));
+                let r1_b1 = _mm256_loadu_ps(r1.add(lx + 8));
+                let r1_b2 = _mm256_loadu_ps(r1.add(lx + 9));
+
+                ay0 = _mm256_fmadd_ps(edge, r1_a0, ay0);
+                by0 = _mm256_fmadd_ps(edge, r1_b0, by0);
+                let mut ay1 = _mm256_fmadd_ps(corner, r1_a0, zero);
+                let mut by1 = _mm256_fmadd_ps(corner, r1_b0, zero);
+                ay0 = _mm256_fmadd_ps(centre, r1_a1, ay0);
+                by0 = _mm256_fmadd_ps(centre, r1_b1, by0);
+                ay1 = _mm256_fmadd_ps(edge, r1_a1, ay1);
+                by1 = _mm256_fmadd_ps(edge, r1_b1, by1);
+                ay0 = _mm256_fmadd_ps(edge, r1_a2, ay0);
+                by0 = _mm256_fmadd_ps(edge, r1_b2, by0);
+                ay1 = _mm256_fmadd_ps(corner, r1_a2, ay1);
+                by1 = _mm256_fmadd_ps(corner, r1_b2, by1);
+
+                let r2_a0 = _mm256_loadu_ps(r2.add(lx - 1));
+                let r2_a1 = _mm256_loadu_ps(r2.add(lx));
+                let r2_a2 = _mm256_loadu_ps(r2.add(lx + 1));
+                let r2_b0 = _mm256_loadu_ps(r2.add(lx + 7));
+                let r2_b1 = _mm256_loadu_ps(r2.add(lx + 8));
+                let r2_b2 = _mm256_loadu_ps(r2.add(lx + 9));
+
+                ay0 = _mm256_fmadd_ps(corner, r2_a0, ay0);
+                by0 = _mm256_fmadd_ps(corner, r2_b0, by0);
+                ay1 = _mm256_fmadd_ps(edge, r2_a0, ay1);
+                by1 = _mm256_fmadd_ps(edge, r2_b0, by1);
+                ay0 = _mm256_fmadd_ps(edge, r2_a1, ay0);
+                by0 = _mm256_fmadd_ps(edge, r2_b1, by0);
+                ay1 = _mm256_fmadd_ps(centre, r2_a1, ay1);
+                by1 = _mm256_fmadd_ps(centre, r2_b1, by1);
+                ay0 = _mm256_fmadd_ps(corner, r2_a2, ay0);
+                by0 = _mm256_fmadd_ps(corner, r2_b2, by0);
+                ay1 = _mm256_fmadd_ps(edge, r2_a2, ay1);
+                by1 = _mm256_fmadd_ps(edge, r2_b2, by1);
+
+                _mm256_storeu_ps(out_ptr.add(rel_y * out_w + rx), ay0);
+                _mm256_storeu_ps(out_ptr.add(rel_y * out_w + rx + 8), by0);
+
+                let r3_a0 = _mm256_loadu_ps(r3.add(lx - 1));
+                let r3_a1 = _mm256_loadu_ps(r3.add(lx));
+                let r3_a2 = _mm256_loadu_ps(r3.add(lx + 1));
+                let r3_b0 = _mm256_loadu_ps(r3.add(lx + 7));
+                let r3_b1 = _mm256_loadu_ps(r3.add(lx + 8));
+                let r3_b2 = _mm256_loadu_ps(r3.add(lx + 9));
+
+                ay1 = _mm256_fmadd_ps(corner, r3_a0, ay1);
+                by1 = _mm256_fmadd_ps(corner, r3_b0, by1);
+                ay1 = _mm256_fmadd_ps(edge, r3_a1, ay1);
+                by1 = _mm256_fmadd_ps(edge, r3_b1, by1);
+                ay1 = _mm256_fmadd_ps(corner, r3_a2, ay1);
+                by1 = _mm256_fmadd_ps(corner, r3_b2, by1);
+
+                _mm256_storeu_ps(out_ptr.add((rel_y + 1) * out_w + rx), ay1);
+                _mm256_storeu_ps(out_ptr.add((rel_y + 1) * out_w + rx + 8), by1);
+            }
+            x += 16;
+        }
+        while x + 8 <= cols.end {
+            let lx = x - in_x0;
+            let rx = x - out_x0;
+            // SAFETY: `lx - 1..=lx + 8` stay within `0..in_w` and `rx + 8 <= out_w`.
+            #[allow(unsafe_code, reason = "proven in-bounds by the Safety contract")]
+            unsafe {
+                let r0_0 = _mm256_loadu_ps(r0.add(lx - 1));
+                let r0_1 = _mm256_loadu_ps(r0.add(lx));
+                let r0_2 = _mm256_loadu_ps(r0.add(lx + 1));
+                let r1_0 = _mm256_loadu_ps(r1.add(lx - 1));
+                let r1_1 = _mm256_loadu_ps(r1.add(lx));
+                let r1_2 = _mm256_loadu_ps(r1.add(lx + 1));
+                let r2_0 = _mm256_loadu_ps(r2.add(lx - 1));
+                let r2_1 = _mm256_loadu_ps(r2.add(lx));
+                let r2_2 = _mm256_loadu_ps(r2.add(lx + 1));
+                let r3_0 = _mm256_loadu_ps(r3.add(lx - 1));
+                let r3_1 = _mm256_loadu_ps(r3.add(lx));
+                let r3_2 = _mm256_loadu_ps(r3.add(lx + 1));
+
+                let mut a0 = _mm256_fmadd_ps(corner, r0_0, zero);
+                let mut a1 = _mm256_fmadd_ps(corner, r1_0, zero);
+                a0 = _mm256_fmadd_ps(edge, r0_1, a0);
+                a1 = _mm256_fmadd_ps(edge, r1_1, a1);
+                a0 = _mm256_fmadd_ps(corner, r0_2, a0);
+                a1 = _mm256_fmadd_ps(corner, r1_2, a1);
+                a0 = _mm256_fmadd_ps(edge, r1_0, a0);
+                a1 = _mm256_fmadd_ps(edge, r2_0, a1);
+                a0 = _mm256_fmadd_ps(centre, r1_1, a0);
+                a1 = _mm256_fmadd_ps(centre, r2_1, a1);
+                a0 = _mm256_fmadd_ps(edge, r1_2, a0);
+                a1 = _mm256_fmadd_ps(edge, r2_2, a1);
+                a0 = _mm256_fmadd_ps(corner, r2_0, a0);
+                a1 = _mm256_fmadd_ps(corner, r3_0, a1);
+                a0 = _mm256_fmadd_ps(edge, r2_1, a0);
+                a1 = _mm256_fmadd_ps(edge, r3_1, a1);
+                a0 = _mm256_fmadd_ps(corner, r2_2, a0);
+                a1 = _mm256_fmadd_ps(corner, r3_2, a1);
+                _mm256_storeu_ps(out_ptr.add(rel_y * out_w + rx), a0);
+                _mm256_storeu_ps(out_ptr.add((rel_y + 1) * out_w + rx), a1);
+            }
+            x += 8;
+        }
+        if x < cols.end {
+            for ry in rel_y..rel_y + 2 {
+                let yy = band_start + ry - in_y0;
+                let (Some(r0s), Some(r1s), Some(r2s)) = (
+                    input.get((yy - 1) * in_w..yy * in_w),
+                    input.get(yy * in_w..(yy + 1) * in_w),
+                    input.get((yy + 1) * in_w..(yy + 2) * in_w),
+                ) else {
+                    continue;
+                };
+                for tx in x..cols.end {
+                    let v = gaborish_stencil_1d(
+                        r0s,
+                        r1s,
+                        r2s,
+                        tx - in_x0,
+                        kernel.centre,
+                        kernel.edge,
+                        kernel.corner,
+                    );
+                    if let Some(slot) = output.get_mut(ry * out_w + (tx - out_x0)) {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+        rel_y += 2;
+    }
+
+    while rel_y < rel_rows.end {
+        let y = band_start + rel_y - in_y0;
         // SAFETY: interior rows by the contract; the arithmetic stays inside
         // `input` exactly as the scalar row windows do.
         #[allow(unsafe_code, reason = "proven in-bounds by the Safety contract")]
         let (r0, r1, r2) = unsafe {
             (
-                input.as_ptr().add((y - 1) * w),
-                input.as_ptr().add(y * w),
-                input.as_ptr().add((y + 1) * w),
+                in_ptr.add((y - 1) * in_w),
+                in_ptr.add(y * in_w),
+                in_ptr.add((y + 1) * in_w),
             )
         };
         let mut x = cols.start;
-        while x < end8 {
-            // SAFETY: `x - 1` through `x + 7` are valid row offsets and
-            // `rel_y * w + x` a valid output slot, by the contract.
+        while x + 8 <= cols.end {
+            let lx = x - in_x0;
+            let rx = x - out_x0;
+            // SAFETY: `lx - 1..=lx + 8` stay within `0..in_w` and `rx + 8 <= out_w`.
             #[allow(unsafe_code, reason = "proven in-bounds by the Safety contract")]
             unsafe {
-                let t00 = _mm256_loadu_ps(r0.add(x - 1));
-                let t01 = _mm256_loadu_ps(r0.add(x));
-                let t02 = _mm256_loadu_ps(r0.add(x + 1));
-                let t10 = _mm256_loadu_ps(r1.add(x - 1));
-                let t11 = _mm256_loadu_ps(r1.add(x));
-                let t12 = _mm256_loadu_ps(r1.add(x + 1));
-                let t20 = _mm256_loadu_ps(r2.add(x - 1));
-                let t21 = _mm256_loadu_ps(r2.add(x));
-                let t22 = _mm256_loadu_ps(r2.add(x + 1));
-                // The scalar tap order, tap for tap.
+                let t00 = _mm256_loadu_ps(r0.add(lx - 1));
+                let t01 = _mm256_loadu_ps(r0.add(lx));
+                let t02 = _mm256_loadu_ps(r0.add(lx + 1));
+                let t10 = _mm256_loadu_ps(r1.add(lx - 1));
+                let t11 = _mm256_loadu_ps(r1.add(lx));
+                let t12 = _mm256_loadu_ps(r1.add(lx + 1));
+                let t20 = _mm256_loadu_ps(r2.add(lx - 1));
+                let t21 = _mm256_loadu_ps(r2.add(lx));
+                let t22 = _mm256_loadu_ps(r2.add(lx + 1));
                 let mut acc = _mm256_fmadd_ps(corner, t00, zero);
                 acc = _mm256_fmadd_ps(edge, t01, acc);
                 acc = _mm256_fmadd_ps(corner, t02, acc);
@@ -532,34 +855,35 @@ unsafe fn gaborish_interior_rect_avx2(
                 acc = _mm256_fmadd_ps(corner, t20, acc);
                 acc = _mm256_fmadd_ps(edge, t21, acc);
                 acc = _mm256_fmadd_ps(corner, t22, acc);
-                _mm256_storeu_ps(output.as_mut_ptr().add(rel_y * w + x), acc);
+                _mm256_storeu_ps(out_ptr.add(rel_y * out_w + rx), acc);
             }
             x += 8;
         }
-        // Tail columns past the last full group: the shared scalar stencil.
         if x < cols.end {
             let (Some(r0s), Some(r1s), Some(r2s)) = (
-                input.get((y - 1) * w..y * w),
-                input.get(y * w..(y + 1) * w),
-                input.get((y + 1) * w..(y + 2) * w),
+                input.get((y - 1) * in_w..y * in_w),
+                input.get(y * in_w..(y + 1) * in_w),
+                input.get((y + 1) * in_w..(y + 2) * in_w),
             ) else {
+                rel_y += 1;
                 continue;
             };
-            for x in x..cols.end {
+            for tx in x..cols.end {
                 let v = gaborish_stencil_1d(
                     r0s,
                     r1s,
                     r2s,
-                    x,
+                    tx - in_x0,
                     kernel.centre,
                     kernel.edge,
                     kernel.corner,
                 );
-                if let Some(slot) = output.get_mut(rel_y * w + x) {
+                if let Some(slot) = output.get_mut(rel_y * out_w + (tx - out_x0)) {
                     *slot = v;
                 }
             }
         }
+        rel_y += 1;
     }
 }
 
@@ -599,33 +923,43 @@ fn gaborish_stencil_1d(
 /// lock-step oracle for `gaborish_interior_rect_avx2` (see
 /// `interior_rect_avx2_matches_scalar_bitwise`). Runs wherever the dispatch
 /// falls back: non-x86_64 hosts and hosts without AVX2+FMA.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors gaborish_interior_rect with windowed input origin"
+)]
 fn gaborish_interior_rect_impl(
     input: &[f32],
+    in_x0: usize,
+    in_y0: usize,
+    in_w: usize,
     output: &mut [f32],
-    dims: PlaneDims,
+    out_x0: usize,
+    out_w: usize,
     kernel: &GaborKernel,
     band_start: usize,
     rel_rows: std::ops::Range<usize>,
     cols: std::ops::Range<usize>,
 ) {
-    // One-dimensional index math throughout: the tap rows are sliced once
-    // per output row and the shared stencil reads forward from them. All
-    // indices are in bounds by rect construction
-    // (`margin_one_covers_all_nine_j3_taps`); the `.get()` chains only make
-    // that total.
-    let w = dims.width;
     for rel_y in rel_rows {
-        let y = band_start + rel_y;
+        let y = band_start + rel_y - in_y0;
         let (Some(r0), Some(r1), Some(r2)) = (
-            input.get((y - 1) * w..y * w),
-            input.get(y * w..(y + 1) * w),
-            input.get((y + 1) * w..(y + 2) * w),
+            input.get((y - 1) * in_w..y * in_w),
+            input.get(y * in_w..(y + 1) * in_w),
+            input.get((y + 1) * in_w..(y + 2) * in_w),
         ) else {
             continue;
         };
         for x in cols.clone() {
-            let v = gaborish_stencil_1d(r0, r1, r2, x, kernel.centre, kernel.edge, kernel.corner);
-            if let Some(slot) = output.get_mut(rel_y * w + x) {
+            let v = gaborish_stencil_1d(
+                r0,
+                r1,
+                r2,
+                x - in_x0,
+                kernel.centre,
+                kernel.edge,
+                kernel.corner,
+            );
+            if let Some(slot) = output.get_mut(rel_y * out_w + (x - out_x0)) {
                 *slot = v;
             }
         }
@@ -882,14 +1216,31 @@ mod tests {
                 let mut scalar = vec![0.0f32; dims.len()];
                 gaborish_interior_rect(
                     &input,
+                    0,
+                    0,
+                    dims.width,
+                    dims.height,
                     &mut dispatched,
-                    dims,
+                    0,
+                    dims.width,
                     &k,
                     0,
                     rows.clone(),
                     cols.clone(),
                 );
-                gaborish_interior_rect_impl(&input, &mut scalar, dims, &k, 0, rows, cols);
+                gaborish_interior_rect_impl(
+                    &input,
+                    0,
+                    0,
+                    dims.width,
+                    &mut scalar,
+                    0,
+                    dims.width,
+                    &k,
+                    0,
+                    rows,
+                    cols,
+                );
                 for (i, (a, b)) in dispatched.iter().zip(scalar.iter()).enumerate() {
                     assert_eq!(a.to_bits(), b.to_bits(), "{width}x{height} sample {i}");
                 }

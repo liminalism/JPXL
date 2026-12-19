@@ -469,7 +469,7 @@ pub mod avx2 {
 
     /// Eight `f32` lanes in one AVX register. See the module contract.
     #[derive(Clone, Copy)]
-    pub struct F32x8(__m256);
+    pub struct F32x8(pub(crate) __m256);
 
     impl F32x8 {
         /// Per-lane cube root, bit-identical to
@@ -627,6 +627,56 @@ pub mod avx2 {
                     _mm256_add_epi32(k_i, _mm256_set1_epi32(127)),
                 )));
                 Some(pow2_k * exp2_f)
+            }
+        }
+
+        /// In-register 8x8 matrix transpose of eight `F32x8` rows.
+        ///
+        /// Pure bit permutation (no arithmetic), so it is bit-identical to
+        /// scalar transposition for every `f32` value including `-0.0` and NaN.
+        #[inline(always)]
+        pub fn transpose_8x8(rows: &mut [Self; 8]) {
+            use core::arch::x86_64::{
+                _mm256_permute2f128_ps, _mm256_shuffle_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps,
+            };
+            // SAFETY: module contract (AVX2 host, AVX2-enabled caller); register
+            // shuffles only.
+            unsafe {
+                let r0 = rows[0].0;
+                let r1 = rows[1].0;
+                let r2 = rows[2].0;
+                let r3 = rows[3].0;
+                let r4 = rows[4].0;
+                let r5 = rows[5].0;
+                let r6 = rows[6].0;
+                let r7 = rows[7].0;
+
+                let t0 = _mm256_unpacklo_ps(r0, r1);
+                let t1 = _mm256_unpackhi_ps(r0, r1);
+                let t2 = _mm256_unpacklo_ps(r2, r3);
+                let t3 = _mm256_unpackhi_ps(r2, r3);
+                let t4 = _mm256_unpacklo_ps(r4, r5);
+                let t5 = _mm256_unpackhi_ps(r4, r5);
+                let t6 = _mm256_unpacklo_ps(r6, r7);
+                let t7 = _mm256_unpackhi_ps(r6, r7);
+
+                let s0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+                let s1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+                let s2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+                let s3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+                let s4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+                let s5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+                let s6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+                let s7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+
+                rows[0] = Self(_mm256_permute2f128_ps::<0x20>(s0, s4));
+                rows[1] = Self(_mm256_permute2f128_ps::<0x20>(s1, s5));
+                rows[2] = Self(_mm256_permute2f128_ps::<0x20>(s2, s6));
+                rows[3] = Self(_mm256_permute2f128_ps::<0x20>(s3, s7));
+                rows[4] = Self(_mm256_permute2f128_ps::<0x31>(s0, s4));
+                rows[5] = Self(_mm256_permute2f128_ps::<0x31>(s1, s5));
+                rows[6] = Self(_mm256_permute2f128_ps::<0x31>(s2, s6));
+                rows[7] = Self(_mm256_permute2f128_ps::<0x31>(s3, s7));
             }
         }
     }

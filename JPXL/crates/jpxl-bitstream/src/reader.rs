@@ -47,6 +47,7 @@ impl<'a> BitReader<'a> {
     /// [`BitstreamError::OutOfBounds`] exactly like a read would: this method
     /// does not zero-extend past the buffer. Callers that want a tolerant
     /// lookahead should clamp `n` with [`BitReader::bits_remaining`] first.
+    #[inline]
     pub fn peek_bits(&self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -66,6 +67,13 @@ impl<'a> BitReader<'a> {
         let mut byte_idx = usize::try_from(self.bit_pos / 8).unwrap_or(usize::MAX);
         // Bits already consumed inside the current byte.
         let mut bit_off = (self.bit_pos % 8) as u32;
+
+        // Even an unaligned 32-bit field fits in a single little-endian word.
+        // Retain the byte loop at the tail, without requiring input padding.
+        if let Some(bytes) = self.data.get(byte_idx..).and_then(|s| s.first_chunk::<8>()) {
+            let field = u64::from_le_bytes(*bytes) >> bit_off;
+            return Ok(u32::try_from(field & ((1_u64 << n) - 1)).unwrap_or_default());
+        }
 
         while got < n {
             let byte = u32::from(self.data.get(byte_idx).copied().ok_or(
@@ -92,9 +100,34 @@ impl<'a> BitReader<'a> {
     ///
     /// `n == 0` is valid and returns `0` without consuming anything.
     /// `n > 32` is [`BitstreamError::Overflow`].
+    #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u32> {
         let value = self.peek_bits(n)?;
         self.bit_pos += u64::from(n);
+        Ok(value)
+    }
+
+    /// Specialized `read_bits(16)` for rANS renormalization (18181-1 C.3.2),
+    /// eliminating the `n == 0` / `n > 32` / dynamic-shift branches on the hot
+    /// path while keeping the exact same tail and out-of-bounds behavior.
+    #[inline(always)]
+    pub fn read_u16_bits(&mut self) -> Result<u32> {
+        let next_pos = self.bit_pos + 16;
+        if next_pos > self.total_bits {
+            return Err(BitstreamError::OutOfBounds {
+                bit_pos: self.bit_pos,
+                requested_bits: 16,
+            });
+        }
+        let byte_idx = (self.bit_pos >> 3) as usize;
+        let bit_off = (self.bit_pos & 7) as u32;
+        if let Some(bytes) = self.data.get(byte_idx..).and_then(|s| s.first_chunk::<8>()) {
+            let word = u64::from_le_bytes(*bytes) >> bit_off;
+            self.bit_pos = next_pos;
+            return Ok((word & 0xFFFF) as u32);
+        }
+        let value = self.peek_bits(16)?;
+        self.bit_pos = next_pos;
         Ok(value)
     }
 
@@ -169,6 +202,19 @@ impl<'a> BitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_and_tail_reads_agree_at_every_alignment() {
+        let data = [0xca, 0x95, 0xfe, 0x72, 0xab, 0x12, 0xda, 0xef];
+        for offset in 0..8 {
+            for n in 0..=32 {
+                let mut word = BitReader::new(&data);
+                let mut tail = BitReader::new(&data[..5]);
+                assert_eq!(word.read_bits(offset), tail.read_bits(offset));
+                assert_eq!(word.read_bits(n), tail.read_bits(n));
+            }
+        }
+    }
 
     #[test]
     fn first_bit_is_lsb_of_first_byte() {

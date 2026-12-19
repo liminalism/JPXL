@@ -68,6 +68,8 @@
 //! product is taken in `i128`. The result is identical whenever `i64` would
 //! not have overflowed, and neither caller can panic on it.
 
+use std::sync::OnceLock;
+
 use crate::error::Result;
 use crate::limits::AllocGuard;
 
@@ -204,12 +206,152 @@ pub struct WeightedPrediction {
 }
 
 /// Per-sample error state carried across the raster scan (H.5.1).
+///
+/// H.5.2 reduces every `err_sum` modulo `2^32`, and `Umod 2^32` is a ring
+/// homomorphism for `+`, so storing each `err[i]` already reduced to `u32` is
+/// bit-identical while halving the two-row rolling buffer from 40 to 20 bytes
+/// per pixel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ErrorEntry {
     /// `NarrowToI32(prediction - (true_value << 3))`.
     true_err: i32,
-    /// `(abs(subpred[i] - (true_value << 3)) + 3) >> 3`, non-negative.
-    err: [u64; NUM_SUBPREDICTORS],
+    /// `((abs(subpred[i] - (true_value << 3)) + 3) >> 3) Umod 2^32`.
+    err: [u32; NUM_SUBPREDICTORS],
+}
+
+/// How many low `err_sum` values the exact weight table covers per
+/// sub-predictor.
+///
+/// Every entry is computed by [`error2weight`] itself, so the table is exact
+/// for any length; the length only decides how often the scalar path is
+/// needed. For `err_sum < 32` the H.5.2 shift is zero (`floor_log2(err_sum + 1)
+/// <= 5`), so those entries are exactly `4 + maxweight * ((1 << 24) Idiv
+/// (err_sum + 1))` -- a pure function of the sum and the channel's fixed
+/// `maxweight`, which the bitstream bounds at [`MAX_WP_WEIGHT`] (15). 512
+/// covers the sums a real channel produces almost always; larger sums fall
+/// back to the scalar formula.
+const WEIGHT_TABLE_LEN: usize = 512;
+
+/// The largest `wp_w*` value Table H.5 can encode (`u(4)`).
+const MAX_WP_WEIGHT: i64 = 15;
+
+/// Whether a header's weights are in the range the bitstream can produce.
+///
+/// The weight table is only ever built for such headers: `error2weight`'s
+/// `maxweight * reciprocal24(..)` product is an unchecked `i64` multiply that
+/// a public (out-of-domain) `WpHeader` could overflow, so an ineligible header
+/// keeps the plain scalar path and never touches the cache.
+///
+/// A header whose `w` is in range but whose `p` fields are not is still
+/// eligible: `p` does not reach the table (it only feeds the sub-prediction,
+/// whose scalar arithmetic is unchanged).
+fn weight_table_eligible(header: &WpHeader) -> bool {
+    header.w.iter().all(|&w| (0..=MAX_WP_WEIGHT).contains(&w))
+}
+
+/// Process-wide cache of exact `error2weight(err_sum, maxweight)` values for
+/// each bitstream-valid `maxweight` in `0..=15` and `err_sum` in `0..512`.
+///
+/// Every entry is computed by [`error2weight`] once per process, eliminating
+/// per-channel 16 KiB heap allocations and 2048-entry rebuilds across groups.
+/// Each value is at most `4 + 15 * (1 << 24) < 2^28`, so `u32` is exact.
+static WEIGHT_ROWS_BY_MAX: [OnceLock<[u32; WEIGHT_TABLE_LEN]>; 16] =
+    [const { OnceLock::new() }; 16];
+
+#[inline]
+fn weight_row_for_max(maxweight: i64) -> &'static [u32; WEIGHT_TABLE_LEN] {
+    let slot = usize::try_from(maxweight).unwrap_or(0).min(15);
+    WEIGHT_ROWS_BY_MAX
+        .get(slot)
+        .unwrap_or(&WEIGHT_ROWS_BY_MAX[0])
+        .get_or_init(|| {
+            core::array::from_fn(|sum| {
+                let err_sum = u32::try_from(sum).unwrap_or(u32::MAX);
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "for maxweight <= 15, error2weight <= 4 + 15 * 2^24 < 2^28 < u32::MAX"
+                )]
+                let w = error2weight(err_sum, maxweight) as u32;
+                w
+            })
+        })
+}
+
+/// Exact H.5.2 weights for small `err_sum`, borrowing the process-wide
+/// per-`maxweight` rows (zero heap allocation, zero per-channel rebuild).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WeightTable {
+    rows: [&'static [u32; WEIGHT_TABLE_LEN]; NUM_SUBPREDICTORS],
+}
+
+impl WeightTable {
+    fn new(header: &WpHeader) -> Self {
+        Self {
+            rows: [
+                weight_row_for_max(header.w[0]),
+                weight_row_for_max(header.w[1]),
+                weight_row_for_max(header.w[2]),
+                weight_row_for_max(header.w[3]),
+            ],
+        }
+    }
+
+    /// The four weights for the four truncated sums, or `None` if any sum is
+    /// out of the table's range (one OR over all four, then one branch).
+    #[inline(always)]
+    fn lookup(&self, sums: [u32; NUM_SUBPREDICTORS]) -> Option<[i64; NUM_SUBPREDICTORS]> {
+        let any = sums[0] | sums[1] | sums[2] | sums[3];
+        if (any as usize) >= WEIGHT_TABLE_LEN {
+            return None;
+        }
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "bitmask & (WEIGHT_TABLE_LEN - 1) keeps index strictly < 512"
+        )]
+        Some([
+            i64::from(self.rows[0][(sums[0] as usize) & (WEIGHT_TABLE_LEN - 1)]),
+            i64::from(self.rows[1][(sums[1] as usize) & (WEIGHT_TABLE_LEN - 1)]),
+            i64::from(self.rows[2][(sums[2] as usize) & (WEIGHT_TABLE_LEN - 1)]),
+            i64::from(self.rows[3][(sums[3] as usize) & (WEIGHT_TABLE_LEN - 1)]),
+        ])
+    }
+}
+
+/// Pre-resolved small-`err_sum` weight table handle for a channel's fixed
+/// [`WpHeader`], passed into [`WeightedState::predict_interior`] to avoid
+/// per-pixel `OnceLock` checks.
+#[derive(Debug, Clone, Copy)]
+pub struct WpWeightTables(WeightTable);
+
+impl WpWeightTables {
+    /// Resolves process-wide weight rows for `header` if its `w` fields are in
+    /// the bitstream `u(4)` range. Zero allocation.
+    #[must_use]
+    pub fn for_header(header: &WpHeader) -> Option<Self> {
+        if weight_table_eligible(header) {
+            Some(Self(WeightTable::new(header)))
+        } else {
+            None
+        }
+    }
+}
+
+/// `Umod (1 << 32)` of an H.5.1 error magnitude.
+///
+/// H.5.2 applies that modulus to `err_sum`, the sum of five such magnitudes.
+/// Wrapping the individual terms into the same modulus and adding with
+/// `wrapping_add` is exactly the same value as summing in `u64` and truncating
+/// once, because `Umod` is a ring homomorphism for `+`.
+#[inline]
+fn umod32(v: u64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "H.5.2 specifies `Umod (1 << 32)` on err_sum; truncation is the operation"
+    )]
+    {
+        v as u32
+    }
 }
 
 /// The rolling error state of the self-correcting predictor for one channel.
@@ -225,12 +367,26 @@ pub struct WeightedState {
     /// Errors of the current row, filled left to right.
     curr: Vec<ErrorEntry>,
     has_prev: bool,
+    /// Exact small-`err_sum` weights for the first `maxweight` vector seen,
+    /// built lazily on the first in-range `predict` (so a tiny plane, or one
+    /// whose sums are always large, never pays for it).
+    ///
+    /// The table depends only on `WpHeader::w` (the `error2weight` maximum
+    /// weights) and is validated against it exactly, so any other header --
+    /// including malicious out-of-range values -- simply declines the fast
+    /// path and uses the scalar formula.
+    ///
+    /// `predict` takes `&self` (the decoder's palette path holds the state
+    /// behind a shared reference), hence the interior cell.
+    weights: OnceLock<([i64; NUM_SUBPREDICTORS], WeightTable)>,
 }
 
 impl WeightedState {
     /// Allocates state for a channel `width` samples across.
     ///
     /// Two rows of error entries are charged to `guard` before allocation.
+    /// Small-`err_sum` weights are shared process-wide per `maxweight`, so no
+    /// per-channel weight table is allocated.
     ///
     /// # Errors
     ///
@@ -247,6 +403,7 @@ impl WeightedState {
             prev: vec![ErrorEntry::default(); len],
             curr: vec![ErrorEntry::default(); len],
             has_prev: false,
+            weights: OnceLock::new(),
         })
     }
 
@@ -312,11 +469,13 @@ impl WeightedState {
 
     fn err_w(&self, x: u32, i: usize) -> u64 {
         if x > 0 {
-            self.curr
-                .get(x as usize - 1)
-                .and_then(|e| e.err.get(i))
-                .copied()
-                .unwrap_or(0)
+            u64::from(
+                self.curr
+                    .get(x as usize - 1)
+                    .and_then(|e| e.err.get(i))
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             0
         }
@@ -324,11 +483,13 @@ impl WeightedState {
 
     fn err_ww(&self, x: u32, i: usize) -> u64 {
         if x > 1 {
-            self.curr
-                .get(x as usize - 2)
-                .and_then(|e| e.err.get(i))
-                .copied()
-                .unwrap_or(0)
+            u64::from(
+                self.curr
+                    .get(x as usize - 2)
+                    .and_then(|e| e.err.get(i))
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             0
         }
@@ -336,11 +497,13 @@ impl WeightedState {
 
     fn err_n(&self, x: u32, i: usize) -> u64 {
         if self.has_prev {
-            self.prev
-                .get(x as usize)
-                .and_then(|e| e.err.get(i))
-                .copied()
-                .unwrap_or(0)
+            u64::from(
+                self.prev
+                    .get(x as usize)
+                    .and_then(|e| e.err.get(i))
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             0
         }
@@ -348,11 +511,13 @@ impl WeightedState {
 
     fn err_nw(&self, x: u32, i: usize) -> u64 {
         if x > 0 && self.has_prev {
-            self.prev
-                .get(x as usize - 1)
-                .and_then(|e| e.err.get(i))
-                .copied()
-                .unwrap_or(0)
+            u64::from(
+                self.prev
+                    .get(x as usize - 1)
+                    .and_then(|e| e.err.get(i))
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             self.err_n(x, i)
         }
@@ -360,14 +525,30 @@ impl WeightedState {
 
     fn err_ne(&self, x: u32, i: usize) -> u64 {
         if x + 1 < self.width && self.has_prev {
-            self.prev
-                .get(x as usize + 1)
-                .and_then(|e| e.err.get(i))
-                .copied()
-                .unwrap_or(0)
+            u64::from(
+                self.prev
+                    .get(x as usize + 1)
+                    .and_then(|e| e.err.get(i))
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             self.err_n(x, i)
         }
+    }
+
+    /// The current-row error entry at `idx`, or the zero entry if it does not
+    /// exist. The zero fallback is exactly what the H.5.2 edge substitutions
+    /// need for a missing `W`/`WW`, and it matches the `.get(..)` guards the
+    /// scalar accessors use.
+    fn curr_entry(&self, idx: usize) -> ErrorEntry {
+        self.curr.get(idx).copied().unwrap_or_default()
+    }
+
+    /// The previous-row error entry at `idx`, or the zero entry if it does not
+    /// exist (only reachable for out-of-range `x`).
+    fn prev_entry(&self, idx: usize) -> ErrorEntry {
+        self.prev.get(idx).copied().unwrap_or_default()
     }
 
     /// Scratch accessor for slice-7 oracle experiments: the four neighbouring
@@ -400,6 +581,9 @@ impl WeightedState {
     /// `nb` must be the H.3 neighbourhood of the same sample in the same
     /// channel; H.5.2's `N3`, `NW3`, ... are exactly those neighbours shifted
     /// left by three.
+    ///
+    /// Takes `&self`; the small exact weight table is built once on first use
+    /// through an interior `OnceLock`, so no caller signature changes.
     #[must_use]
     pub fn predict(
         &self,
@@ -409,10 +593,40 @@ impl WeightedState {
     ) -> WeightedPrediction {
         let (n3, nw3, ne3, w3, nn3) = (nb.n << 3, nb.nw << 3, nb.ne << 3, nb.w << 3, nb.nn << 3);
 
-        let te_w = self.true_err_w(x);
-        let te_n = self.true_err_n(x);
-        let te_nw = self.true_err_nw(x);
-        let te_ne = self.true_err_ne(x);
+        // Gather the two-row error window once. `W` and `WW` come from the
+        // current row, `N`, `NW` and `NE` from the row above; a missing cell
+        // is the zero entry, which reproduces every H.5.2 edge substitution
+        // (missing W/N/WW -> 0, missing NW/NE -> N, itself 0 on row 0).
+        let xa = x as usize;
+        let w_entry = if x > 0 {
+            self.curr_entry(xa - 1)
+        } else {
+            ErrorEntry::default()
+        };
+        let ww_entry = if x > 1 {
+            self.curr_entry(xa - 2)
+        } else {
+            ErrorEntry::default()
+        };
+        let n_entry = if self.has_prev {
+            self.prev_entry(xa)
+        } else {
+            ErrorEntry::default()
+        };
+        let nw_entry = if x > 0 && self.has_prev {
+            self.prev_entry(xa - 1)
+        } else {
+            n_entry
+        };
+        let ne_entry = if x + 1 < self.width && self.has_prev {
+            self.prev_entry(xa + 1)
+        } else {
+            n_entry
+        };
+        let te_w = i64::from(w_entry.true_err);
+        let te_n = i64::from(n_entry.true_err);
+        let te_nw = i64::from(nw_entry.true_err);
+        let te_ne = i64::from(ne_entry.true_err);
 
         // H.5.2, verbatim.
         let subpred = [
@@ -427,32 +641,60 @@ impl WeightedState {
                 >> 5),
         ];
 
-        let mut weight = [0i64; NUM_SUBPREDICTORS];
-        for (i, slot) in weight.iter_mut().enumerate() {
+        // The four err sums, accumulated in `u32` because H.5.2 applies `Umod
+        // (1 << 32)` to the total: wrapping `u32` addition is that modulus
+        // applied after every step, which is the same value as summing in
+        // `u64` and truncating once at the end.
+        let mut sums = [0u32; NUM_SUBPREDICTORS];
+        let last_column = x + 1 == self.width;
+        for (i, sum) in sums.iter_mut().enumerate() {
             // err_sum[i] = (err_N + err_W + err_NW + err_WW + err_NE) Umod 2^32
-            let sum = self
-                .err_n(x, i)
-                .wrapping_add(self.err_w(x, i))
-                .wrapping_add(self.err_nw(x, i))
-                .wrapping_add(self.err_ww(x, i))
-                .wrapping_add(self.err_ne(x, i));
+            let err_w = w_entry.err.get(i).copied().unwrap_or(0);
+            let err_n = n_entry.err.get(i).copied().unwrap_or(0);
+            *sum = err_n
+                .wrapping_add(err_w)
+                .wrapping_add(nw_entry.err.get(i).copied().unwrap_or(0))
+                .wrapping_add(ww_entry.err.get(i).copied().unwrap_or(0))
+                .wrapping_add(ne_entry.err.get(i).copied().unwrap_or(0));
             // H.5.2: on the last column an extra term is added. Which one is
             // EXPERIMENT_ERR_SUM_LAST_COLUMN.
-            let sum = if x + 1 == self.width {
-                match EXPERIMENT_ERR_SUM_LAST_COLUMN {
-                    0 => sum,
-                    1 => sum.wrapping_add(self.err_w(x, i)),
-                    _ => sum.wrapping_add(self.err_n(x, i)),
-                }
+            if last_column {
+                *sum = match EXPERIMENT_ERR_SUM_LAST_COLUMN {
+                    0 => *sum,
+                    1 => sum.wrapping_add(err_w),
+                    _ => sum.wrapping_add(err_n),
+                };
+            }
+        }
+
+        // Fast path: when every sum is small, four direct loads from the
+        // header-derived exact table replace four `error2weight` calls. The
+        // table's entries are produced by `error2weight` itself, so the result
+        // is bit-identical; anything out of range, or a header whose weights
+        // are outside Table H.5's bitstream range (or differ from the cached
+        // one), uses the scalar formula, which stays the oracle.
+        let mut weight = [0i64; NUM_SUBPREDICTORS];
+        let small = if weight_table_eligible(header) {
+            let cached = self
+                .weights
+                .get_or_init(|| (header.w, WeightTable::new(header)));
+            if cached.0 == header.w {
+                cached.1.lookup(sums)
             } else {
-                sum
-            };
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "H.5.2 specifies `Umod (1 << 32)` on err_sum; truncation is the operation"
-            )]
-            let err_sum = sum as u32;
-            *slot = error2weight(err_sum, header.w.get(i).copied().unwrap_or(0));
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(small) = small {
+            weight = small;
+        } else {
+            for (i, slot) in weight.iter_mut().enumerate() {
+                *slot = error2weight(
+                    sums.get(i).copied().unwrap_or(0),
+                    header.w.get(i).copied().unwrap_or(0),
+                );
+            }
         }
 
         // Every error2weight result is at least 4, so sum_weights >= 16, hence
@@ -471,11 +713,16 @@ impl WeightedState {
         for (sp, wt) in subpred.iter().zip(weight.iter()) {
             s += sp * wt;
         }
-        // The one place `i64` has no headroom; see the module documentation.
-        let wide = (i128::from(s) * i128::from((1i64 << 24) / divisor)) >> 24;
-        // Saturation is unreachable for any sample set H.1 admits, but it keeps
-        // this total instead of relying on that.
-        let prediction = i64::try_from(wide).unwrap_or(i64::MAX);
+        // Fast `i64` multiply when `|s| < 2^38` (always true for 8..16-bit
+        // images: `reciprocal24(divisor) <= 2^24`, so `|s * recip| < 2^62 < i64::MAX`),
+        // falling back to exact `i128` for extreme synthetic inputs.
+        let recip = reciprocal24(divisor);
+        let prediction = if s.unsigned_abs() < (1u64 << 38) {
+            (s * recip) >> 24
+        } else {
+            let wide = (i128::from(s) * i128::from(recip)) >> 24;
+            i64::try_from(wide).unwrap_or(i64::MAX)
+        };
 
         // H.5.2's clamp, verbatim: clamp when `true_err_N`, `true_err_W` and
         // `true_err_NW` do not all have the same sign.
@@ -523,10 +770,157 @@ impl WeightedState {
         }
     }
 
+    /// Fast interior-pixel [`Self::predict`] for callers that have already
+    /// established `self.has_prev && x >= 2 && x + 1 < self.width as usize`.
+    ///
+    /// Identical output to [`Self::predict`], skipping all coordinate edge
+    /// checks and `OnceLock` lookup by taking a pre-resolved [`WpWeightTables`].
+    #[must_use]
+    #[inline(always)]
+    pub fn predict_interior(
+        &self,
+        header: &WpHeader,
+        tables: Option<&WpWeightTables>,
+        nb: &SelfCorrectingNeighbours,
+        x: usize,
+    ) -> WeightedPrediction {
+        if x < 2 || x + 1 >= self.curr.len() || x + 1 >= self.prev.len() {
+            return self.predict(header, nb, u32::try_from(x).unwrap_or(u32::MAX));
+        }
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "checked x >= 2 and x + 1 < curr.len(), prev.len() immediately above"
+        )]
+        let (ww_entry, w_entry, nw_entry, n_entry, ne_entry) = (
+            &self.curr[x - 2],
+            &self.curr[x - 1],
+            &self.prev[x - 1],
+            &self.prev[x],
+            &self.prev[x + 1],
+        );
+
+        let (n3, nw3, ne3, w3) = (nb.n << 3, nb.nw << 3, nb.ne << 3, nb.w << 3);
+        let te_w = i64::from(w_entry.true_err);
+        let te_n = i64::from(n_entry.true_err);
+        let te_nw = i64::from(nw_entry.true_err);
+        let te_ne = i64::from(ne_entry.true_err);
+
+        let p3_tail = if (header.p3[3] | header.p3[4]) == 0 {
+            0
+        } else {
+            ((nb.nn << 3) - n3) * header.p3[3] + (nw3 - w3) * header.p3[4]
+        };
+        let subpred = [
+            w3 + ne3 - n3,
+            n3 - (((te_w + te_n + te_ne) * header.p1) >> 5),
+            w3 - (((te_w + te_n + te_nw) * header.p2) >> 5),
+            n3 - ((te_nw * header.p3[0] + te_n * header.p3[1] + te_ne * header.p3[2] + p3_tail)
+                >> 5),
+        ];
+
+        let sums = [
+            n_entry.err[0]
+                .wrapping_add(w_entry.err[0])
+                .wrapping_add(nw_entry.err[0])
+                .wrapping_add(ww_entry.err[0])
+                .wrapping_add(ne_entry.err[0]),
+            n_entry.err[1]
+                .wrapping_add(w_entry.err[1])
+                .wrapping_add(nw_entry.err[1])
+                .wrapping_add(ww_entry.err[1])
+                .wrapping_add(ne_entry.err[1]),
+            n_entry.err[2]
+                .wrapping_add(w_entry.err[2])
+                .wrapping_add(nw_entry.err[2])
+                .wrapping_add(ww_entry.err[2])
+                .wrapping_add(ne_entry.err[2]),
+            n_entry.err[3]
+                .wrapping_add(w_entry.err[3])
+                .wrapping_add(nw_entry.err[3])
+                .wrapping_add(ww_entry.err[3])
+                .wrapping_add(ne_entry.err[3]),
+        ];
+
+        let mut weight = if let Some(small) = tables.and_then(|t| t.0.lookup(sums)) {
+            small
+        } else {
+            [
+                error2weight(sums[0], header.w[0]),
+                error2weight(sums[1], header.w[1]),
+                error2weight(sums[2], header.w[2]),
+                error2weight(sums[3], header.w[3]),
+            ]
+        };
+
+        // Every error2weight >= 4, so sum_weights >= 16 and after shifting
+        // `sum_weights` stays in `13..=31` (never zero, always in `1..=64`).
+        let sum_weights = weight[0] + weight[1] + weight[2] + weight[3];
+        let shift = (floor_log2(sum_weights.cast_unsigned()) + 1).saturating_sub(5);
+        weight[0] >>= shift;
+        weight[1] >>= shift;
+        weight[2] >>= shift;
+        weight[3] >>= shift;
+        let sum_weights = weight[0] + weight[1] + weight[2] + weight[3];
+
+        let s = ((sum_weights >> 1) - 1)
+            + subpred[0] * weight[0]
+            + subpred[1] * weight[1]
+            + subpred[2] * weight[2]
+            + subpred[3] * weight[3];
+        let recip = if tables.is_some() {
+            #[expect(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "for eligible headers, shifted sum_weights is strictly in 1..=64"
+            )]
+            reciprocal24_small(sum_weights as usize)
+        } else {
+            reciprocal24(sum_weights.max(1))
+        };
+        let unclamped = if s.unsigned_abs() < (1u64 << 38) {
+            (s * recip) >> 24
+        } else {
+            let wide = (i128::from(s) * i128::from(recip)) >> 24;
+            i64::try_from(wide).unwrap_or(i64::MAX)
+        };
+
+        let prediction = if ((te_n ^ te_w) | (te_n ^ te_nw)) <= 0 {
+            let lo = w3.min(n3).min(ne3);
+            let hi = w3.max(n3).max(ne3);
+            unclamped.clamp(lo, hi)
+        } else {
+            unclamped
+        };
+
+        let mut max_error = te_w;
+        let mut max_abs = te_w.abs();
+        let an = te_n.abs();
+        if an > max_abs {
+            max_error = te_n;
+            max_abs = an;
+        }
+        let anw = te_nw.abs();
+        if anw > max_abs {
+            max_error = te_nw;
+            max_abs = anw;
+        }
+        if te_ne.abs() > max_abs {
+            max_error = te_ne;
+        }
+
+        WeightedPrediction {
+            unclamped,
+            prediction,
+            max_error: narrow_to_i32(max_error),
+            subpred,
+        }
+    }
+
     /// Records the errors of the sample just processed at `(x, _)`.
     ///
     /// Must be called once per sample, immediately after the sample value is
     /// known and before advancing `x`.
+    #[inline(always)]
     pub fn update(&mut self, x: u32, wp: &WeightedPrediction, true_value: i32) {
         let shifted = i64::from(true_value) << 3;
         let source = if EXPERIMENT_TRUE_ERR_USES_CLAMPED {
@@ -534,15 +928,39 @@ impl WeightedState {
         } else {
             wp.unclamped
         };
-        let mut entry = ErrorEntry {
+        let entry = ErrorEntry {
             true_err: narrow_to_i32(source - shifted),
-            err: [0; NUM_SUBPREDICTORS],
+            err: [
+                umod32(
+                    wp.subpred[0]
+                        .wrapping_sub(shifted)
+                        .unsigned_abs()
+                        .wrapping_add(3)
+                        >> 3,
+                ),
+                umod32(
+                    wp.subpred[1]
+                        .wrapping_sub(shifted)
+                        .unsigned_abs()
+                        .wrapping_add(3)
+                        >> 3,
+                ),
+                umod32(
+                    wp.subpred[2]
+                        .wrapping_sub(shifted)
+                        .unsigned_abs()
+                        .wrapping_add(3)
+                        >> 3,
+                ),
+                umod32(
+                    wp.subpred[3]
+                        .wrapping_sub(shifted)
+                        .unsigned_abs()
+                        .wrapping_add(3)
+                        >> 3,
+                ),
+            ],
         };
-        for (slot, sp) in entry.err.iter_mut().zip(wp.subpred.iter()) {
-            // err[i] = (abs(subpred[i] - (true_value << 3)) + 3) >> 3
-            let magnitude = (sp - shifted).abs();
-            *slot = u64::try_from((magnitude + 3) >> 3).unwrap_or(u64::MAX);
-        }
         if let Some(cell) = self.curr.get_mut(x as usize) {
             *cell = entry;
         }
@@ -556,10 +974,21 @@ impl WeightedState {
         }
         self.has_prev = true;
     }
+
+    /// Rotates the current row into the "row above" slot without clearing the
+    /// recycled `curr` buffer. Safe whenever the caller runs a full left-to-right
+    /// `0..width` raster scan calling `update` at every `x`, since `predict(x)`
+    /// only ever reads `curr[x - 1]` and `curr[x - 2]`.
+    #[inline(always)]
+    pub fn advance_row_unzeroed(&mut self) {
+        core::mem::swap(&mut self.prev, &mut self.curr);
+        self.has_prev = true;
+    }
 }
 
 /// `NarrowToI32(x)` of 18181-1 4.2: the low 32 bits read as two's complement.
 #[must_use]
+#[inline]
 pub const fn narrow_to_i32(x: i64) -> i32 {
     #[expect(
         clippy::cast_possible_truncation,
@@ -575,6 +1004,45 @@ const fn floor_log2(v: u64) -> u32 {
     63 - v.leading_zeros()
 }
 
+// H.5.2 uses the same truncated quotient for both weight calculations.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the const loop writes indices 1 through 64 of 128"
+)]
+const RECIP24_TABLE: [i64; 128] = {
+    let mut table = [0; 128];
+    let mut i = 1;
+    while i <= 64 {
+        table[i] = (1 << 24) / i as i64;
+        i += 1;
+    }
+    table
+};
+
+/// Branchless `(1 << 24) / d` for `d` proven to lie in `1..=64`.
+#[inline(always)]
+fn reciprocal24_small(d: usize) -> i64 {
+    debug_assert!((1..=64).contains(&d));
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "d & 127 is strictly in 0..128 == RECIP24_TABLE.len()"
+    )]
+    RECIP24_TABLE[d & 127]
+}
+
+#[inline(always)]
+fn reciprocal24(d: i64) -> i64 {
+    if (1..=64).contains(&d) {
+        #[expect(
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
+            reason = "checked d in 1..=64 immediately above"
+        )]
+        return reciprocal24_small(d as usize);
+    }
+    (1 << 24) / d
+}
+
 /// `error2weight(err_sum, maxweight)` of H.5.2.
 ///
 /// ```text
@@ -587,10 +1055,11 @@ const fn floor_log2(v: u64) -> u32 {
 /// the shift the denominator lies in `[1, 64]`, which is the range the H.5.2
 /// note relies on for a table-driven implementation.
 #[must_use]
+#[inline(always)]
 pub fn error2weight(err_sum: u32, maxweight: i64) -> i64 {
     let shift = floor_log2(u64::from(err_sum) + 1).saturating_sub(5);
-    let denominator = i64::from(err_sum >> shift) + 1;
-    4 + ((maxweight * ((1i64 << 24) / denominator)) >> shift)
+    let denominator = ((err_sum >> shift) + 1) as usize;
+    4 + ((maxweight * reciprocal24_small(denominator)) >> shift)
 }
 
 #[cfg(test)]
@@ -929,5 +1398,416 @@ mod tests {
         // = 100. Largest magnitude is 100.
         let wp = state.predict(&h, &SelfCorrectingNeighbours::default(), 1);
         assert_eq!(wp.max_error, 100);
+    }
+
+    /// xorshift64*, a dependency-free deterministic generator for the
+    /// differential fuzz below.
+    fn next_rand(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn random_true_err(rng: &mut u64) -> i32 {
+        match next_rand(rng) % 6 {
+            0 => i32::MIN,
+            1 => i32::MAX,
+            2 => 0,
+            3 => -1,
+            4 => 1,
+            _ => next_rand(rng) as i32,
+        }
+    }
+
+    fn random_entry(rng: &mut u64) -> ErrorEntry {
+        let mut err = [0u64; NUM_SUBPREDICTORS];
+        for slot in &mut err {
+            // Kept below `u64::MAX / 8` so `debug_state`'s plain `+` cannot
+            // overflow while still straddling the 2^32 truncation boundary.
+            *slot = match next_rand(rng) % 5 {
+                0 => 0,
+                1 => u64::from(u32::MAX),
+                2 => u64::from(u32::MAX) + 1,
+                3 => u64::from(u32::MAX) - 1,
+                _ => next_rand(rng) % (u64::MAX / 8),
+            };
+        }
+        ErrorEntry {
+            true_err: random_true_err(rng),
+            err: [
+                umod32(err[0]),
+                umod32(err[1]),
+                umod32(err[2]),
+                umod32(err[3]),
+            ],
+        }
+    }
+
+    fn random_i64(rng: &mut u64) -> i64 {
+        match next_rand(rng) % 5 {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => 0,
+            _ => next_rand(rng) as i64,
+        }
+    }
+
+    fn random_neighbours(rng: &mut u64) -> SelfCorrectingNeighbours {
+        // Bounded well inside the `<< 3` domain so the sample terms cannot
+        // overflow `i64`; the extremes that matter (`i32` error values, `u64`
+        // error magnitudes) are exercised through the error state instead.
+        let mut bounded = || ((next_rand(rng) % (1 << 20)) as i64) - (1 << 19);
+        SelfCorrectingNeighbours {
+            w: bounded(),
+            n: bounded(),
+            nw: bounded(),
+            ne: bounded(),
+            nn: bounded(),
+            nee: bounded(),
+            ww: bounded(),
+        }
+    }
+
+    /// A straight transcription of the accessor-based (scalar) `predict`, kept
+    /// as the oracle for the window-caching version. It reads the state
+    /// through the same per-neighbour accessors the pre-optimisation code did,
+    /// so the two implementations share no lookup structure.
+    fn scalar_predict(
+        state: &WeightedState,
+        h: &WpHeader,
+        nb: &SelfCorrectingNeighbours,
+        x: u32,
+    ) -> WeightedPrediction {
+        let (n3, nw3, ne3, w3, nn3) = (nb.n << 3, nb.nw << 3, nb.ne << 3, nb.w << 3, nb.nn << 3);
+        let te_w = state.true_err_w(x);
+        let te_n = state.true_err_n(x);
+        let te_nw = state.true_err_nw(x);
+        let te_ne = state.true_err_ne(x);
+        let subpred = [
+            w3 + ne3 - n3,
+            n3 - (((te_w + te_n + te_ne) * h.p1) >> 5),
+            w3 - (((te_w + te_n + te_nw) * h.p2) >> 5),
+            n3 - ((te_nw * h.p3[0]
+                + te_n * h.p3[1]
+                + te_ne * h.p3[2]
+                + (nn3 - n3) * h.p3[3]
+                + (nw3 - w3) * h.p3[4])
+                >> 5),
+        ];
+        let mut weight = [0i64; NUM_SUBPREDICTORS];
+        for (i, slot) in weight.iter_mut().enumerate() {
+            let mut sum = state
+                .err_n(x, i)
+                .wrapping_add(state.err_w(x, i))
+                .wrapping_add(state.err_nw(x, i))
+                .wrapping_add(state.err_ww(x, i))
+                .wrapping_add(state.err_ne(x, i));
+            if x + 1 == state.width {
+                sum = sum.wrapping_add(match EXPERIMENT_ERR_SUM_LAST_COLUMN {
+                    0 => 0,
+                    1 => state.err_w(x, i),
+                    _ => state.err_n(x, i),
+                });
+            }
+            *slot = error2weight(sum as u32, h.w.get(i).copied().unwrap_or(0));
+        }
+        let sum_weights: i64 = weight.iter().sum();
+        let shift = (floor_log2(sum_weights.max(1) as u64) + 1).saturating_sub(5);
+        for slot in &mut weight {
+            *slot >>= shift;
+        }
+        let sum_weights: i64 = weight.iter().sum();
+        let mut s = (sum_weights >> 1) - 1;
+        for (sp, wt) in subpred.iter().zip(weight.iter()) {
+            s += sp * wt;
+        }
+        let wide = (i128::from(s) * i128::from(reciprocal24(sum_weights.max(1)))) >> 24;
+        let unclamped = i64::try_from(wide).unwrap_or(i64::MAX);
+        let prediction = if ((te_n ^ te_w) | (te_n ^ te_nw)) <= 0 {
+            unclamped.clamp(w3.min(n3).min(ne3), w3.max(n3).max(ne3))
+        } else {
+            unclamped
+        };
+        let mut max_error = te_w;
+        for candidate in [te_n, te_nw, te_ne] {
+            if candidate.abs() > max_error.abs() {
+                max_error = candidate;
+            }
+        }
+        WeightedPrediction {
+            unclamped,
+            prediction,
+            max_error: narrow_to_i32(max_error),
+            subpred,
+        }
+    }
+
+    /// Differential test of the cached-window `predict` against the scalar
+    /// transcription, over random widths (including the degenerate 1 and 2 and
+    /// a long 257-wide row), random `x` (including one past the last column,
+    /// which out-of-order callers can reach), and extreme error/sample values
+    /// that exercise the `Umod 2^32` wrap and the `i32` narrowing.
+    #[test]
+    fn cached_window_predict_matches_scalar_reference() {
+        let mut rng = 0x0123_4567_89ab_cdefu64;
+        for width in [1u32, 2, 3, 5, 16, 64, 257] {
+            let mut state = WeightedState::new(width, &mut guard()).expect("width fits");
+            for _ in 0..120 {
+                state.has_prev = next_rand(&mut rng).is_multiple_of(2);
+                for cell in &mut state.prev {
+                    *cell = random_entry(&mut rng);
+                }
+                for cell in &mut state.curr {
+                    *cell = random_entry(&mut rng);
+                }
+                let h = WpHeader {
+                    p1: random_i64(&mut rng) & 0x1f,
+                    p2: random_i64(&mut rng) & 0x1f,
+                    p3: [
+                        random_i64(&mut rng) & 0x1f,
+                        random_i64(&mut rng) & 0x1f,
+                        random_i64(&mut rng) & 0x1f,
+                        random_i64(&mut rng) & 0x1f,
+                        random_i64(&mut rng) & 0x1f,
+                    ],
+                    w: [
+                        random_i64(&mut rng) & 0xf,
+                        random_i64(&mut rng) & 0xf,
+                        random_i64(&mut rng) & 0xf,
+                        random_i64(&mut rng) & 0xf,
+                    ],
+                };
+                for x in 0..=width {
+                    let nb = random_neighbours(&mut rng);
+                    assert_eq!(
+                        state.predict(&h, &nb, x),
+                        scalar_predict(&state, &h, &nb, x),
+                        "width {width}, x {x}"
+                    );
+                    // debug_state must stay identical to the scalar accessor
+                    // view, including its last-column extra W term.
+                    let (te, sums) = state.debug_state(x);
+                    assert_eq!(
+                        te,
+                        [
+                            state.true_err_w(x),
+                            state.true_err_n(x),
+                            state.true_err_nw(x),
+                            state.true_err_ne(x)
+                        ]
+                    );
+                    for (i, sum) in sums.iter().enumerate() {
+                        let mut expected = state
+                            .err_n(x, i)
+                            .wrapping_add(state.err_w(x, i))
+                            .wrapping_add(state.err_nw(x, i))
+                            .wrapping_add(state.err_ww(x, i))
+                            .wrapping_add(state.err_ne(x, i));
+                        if x + 1 == state.width {
+                            expected = expected.wrapping_add(state.err_w(x, i));
+                        }
+                        assert_eq!(*sum, expected, "debug_state sum {i} at x {x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// End-to-end differential over a full raster scan: drive both the real
+    /// state machine and the scalar reference through `predict`/`update`/
+    /// `advance_row` for several rows and compare every step, so the cached
+    /// path is checked against the rolling state it is meant to summarise.
+    #[test]
+    fn cached_window_matches_scalar_over_a_full_scan() {
+        let mut rng = 0xdead_beef_cafe_f00du64;
+        for width in [1u32, 2, 7, 33] {
+            let mut state = WeightedState::new(width, &mut guard()).expect("width fits");
+            let h = WpHeader::default_wp();
+            for _row in 0..6 {
+                for x in 0..width {
+                    let nb = random_neighbours(&mut rng);
+                    let expected = scalar_predict(&state, &h, &nb, x);
+                    let wp = state.predict(&h, &nb, x);
+                    assert_eq!(wp, expected, "width {width}, x {x}");
+                    let true_value = (next_rand(&mut rng) as i32) % (1 << 16);
+                    state.update(x, &wp, true_value);
+                }
+                state.advance_row();
+            }
+        }
+    }
+
+    /// The table is only a cache: every entry must equal `error2weight`
+    /// exactly for headers in Table H.5's bitstream range (the minimum and
+    /// maximum legal `w`), and the range edges must hit at the last covered sum
+    /// and miss one past it.
+    #[test]
+    fn weight_table_entries_match_error2weight() {
+        let headers = [
+            WpHeader::default_wp(),
+            WpHeader {
+                p1: 0,
+                p2: 31,
+                p3: [31; 5],
+                w: [0, 0, 0, 0],
+            },
+            WpHeader {
+                p1: 31,
+                p2: 0,
+                p3: [0; 5],
+                w: [MAX_WP_WEIGHT; NUM_SUBPREDICTORS],
+            },
+        ];
+        for h in headers {
+            assert!(weight_table_eligible(&h));
+            let table = WeightTable::new(&h);
+            for (i, row) in table.rows.iter().enumerate() {
+                let maxweight = h.w[i];
+                for (sum, &entry) in row.iter().enumerate() {
+                    assert_eq!(
+                        i64::from(entry),
+                        error2weight(u32::try_from(sum).expect("sum fits"), maxweight),
+                        "entry {i}/{sum}"
+                    );
+                }
+            }
+            let last = WEIGHT_TABLE_LEN - 1;
+            assert!(
+                table
+                    .lookup([u32::try_from(last).expect("fits"); NUM_SUBPREDICTORS])
+                    .is_some(),
+                "sum {last} is the last covered one"
+            );
+            let past = WEIGHT_TABLE_LEN;
+            assert!(
+                table
+                    .lookup([u32::try_from(past).expect("fits"); NUM_SUBPREDICTORS])
+                    .is_none(),
+                "sum {past} is out of range"
+            );
+        }
+    }
+
+    /// Out-of-domain public headers must not reach the table: the eligibility
+    /// check rejects them (so no table is ever built from them, and the table
+    /// construction can never introduce a multiply overflow that the scalar
+    /// path would not already have), while `predict` still returns through the
+    /// untouched scalar path.
+    #[test]
+    fn out_of_domain_headers_decline_the_weight_table() {
+        // Eligibility alone is what guards the extremes; they are never fed to
+        // `error2weight` here, whose `maxweight * reciprocal24(..)` product
+        // would overflow for them (the pre-existing scalar behaviour).
+        for w in [
+            [i64::MAX, 0, 0, 0],
+            [0, i64::MIN, 0, 0],
+            [0, 0, -1, 0],
+            [0, 0, 0, MAX_WP_WEIGHT + 1],
+            [0, 0, 0, -1],
+        ] {
+            let h = WpHeader {
+                w,
+                ..WpHeader::default_wp()
+            };
+            assert!(!weight_table_eligible(&h), "w {w:?} must be ineligible");
+        }
+        assert!(weight_table_eligible(&WpHeader {
+            w: [MAX_WP_WEIGHT; NUM_SUBPREDICTORS],
+            ..WpHeader::default_wp()
+        }));
+
+        // A header just outside the bitstream range still predicts (its
+        // `error2weight` calls do not overflow), but never populates the
+        // table.
+        let outside = WpHeader {
+            p1: 0,
+            p2: 0,
+            p3: [0; 5],
+            w: [MAX_WP_WEIGHT + 1, 0, 0, 0],
+        };
+        let mut state = WeightedState::new(2, &mut guard()).expect("2 wide");
+        state.curr[0] = ErrorEntry {
+            true_err: 3,
+            err: [1, 2, 3, 4],
+        };
+        state.has_prev = false;
+        let nb = SelfCorrectingNeighbours::default();
+        let _ = state.predict(&outside, &nb, 1);
+        assert!(
+            state.weights.get().is_none(),
+            "an out-of-domain header must not populate the cache"
+        );
+
+        // A legal header in the same state still gets the table.
+        let legal = WpHeader::default_wp();
+        let _ = state.predict(&legal, &nb, 1);
+        assert_eq!(state.weights.get().map(|cached| cached.0), Some(legal.w));
+    }
+
+    /// An in-range set returns exactly `error2weight` per position, and a
+    /// single out-of-range sum misses the whole lookup (the OR test), in every
+    /// position.
+    #[test]
+    fn weight_table_lookup_is_all_or_nothing() {
+        let h = WpHeader::default_wp();
+        let table = WeightTable::new(&h);
+        let last = u32::try_from(WEIGHT_TABLE_LEN - 1).expect("fits");
+        let sums = [last, 0, 17, 5];
+        let hit = table.lookup(sums).expect("all sums are in range");
+        for ((&got, &sum), &maxweight) in hit.iter().zip(sums.iter()).zip(h.w.iter()) {
+            assert_eq!(got, error2weight(sum, maxweight));
+        }
+        let bad = u32::try_from(WEIGHT_TABLE_LEN).expect("fits");
+        assert_eq!(table.lookup([bad, 0, 17, 5]), None);
+        assert_eq!(table.lookup([last, bad, 17, 5]), None);
+        assert_eq!(table.lookup([last, 0, bad, 5]), None);
+        assert_eq!(table.lookup([last, 0, 17, bad]), None);
+        assert_eq!(table.lookup([last, 0, 17, u32::MAX]), None);
+    }
+
+    /// `predict` validates the cached table against the header's `w`, so a
+    /// state that saw one header keeps producing exact weights for another
+    /// (including one that differs only in the `p` fields, which the table
+    /// does not depend on).
+    #[test]
+    fn a_state_cached_for_one_header_stays_exact_for_another() {
+        let mut state = WeightedState::new(3, &mut guard()).expect("3 wide");
+        for x in 0..3 {
+            state.curr[x as usize] = ErrorEntry {
+                true_err: x + 1,
+                err: [1, 2, 3, 4],
+            };
+            state.prev[x as usize] = ErrorEntry {
+                true_err: -x - 1,
+                err: [4, 3, 2, 1],
+            };
+        }
+        state.has_prev = true;
+        let first = WpHeader::default_wp();
+        let second = WpHeader {
+            p1: 3,
+            p2: 29,
+            p3: [1, 2, 3, 4, 5],
+            w: [1, 2, 3, 4],
+        };
+        let nb = SelfCorrectingNeighbours {
+            w: 3,
+            n: 5,
+            nw: 2,
+            ne: 7,
+            nn: 1,
+            nee: 4,
+            ww: 6,
+        };
+        for h in [first, second, first, second] {
+            let expected = scalar_predict(&state, &h, &nb, 1);
+            assert_eq!(state.predict(&h, &nb, 1), expected, "header {h:?}");
+        }
+        // The cache still holds the first header's `w`; the mismatch is what
+        // sends later calls down the scalar formula.
+        assert_eq!(state.weights.get().map(|cached| cached.0), Some(first.w));
     }
 }

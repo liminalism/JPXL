@@ -108,7 +108,8 @@ pub mod weighted;
 
 use jpxl_bitstream::{BitReader, U32Dist, U32Spec, read_bool, read_u32, trace_field};
 use jpxl_core::limits::{AllocGuard, Limits};
-use jpxl_entropy::SymbolDecoder;
+use jpxl_core::modular_weighted::WpWeightTables;
+use jpxl_entropy::{PlainAnsStream, SymbolDecoder};
 
 pub use channel::{BYTES_PER_SAMPLE, Channel, ChannelSpec, ModularImage, SHIFT_UNRELATED};
 pub use error::{ModularError, Result};
@@ -120,6 +121,8 @@ pub use tree::{Leaf, MaTree, PropertyBuilder, TreeLimits, TreeNode, TreeUsage};
 pub use weighted::{WeightedPrediction, WeightedState, WpHeader};
 
 use error::malformed;
+use predictor::predict_from_rows;
+use tree::{CompactLeaf, CompactTree};
 
 /// H.2: `U32(0, 1, 2 + u(4), 18 + u(8))`.
 const NB_TRANSFORMS_SPEC: U32Spec = U32Spec::new([
@@ -555,62 +558,252 @@ pub fn decode_sub_bitstream_partial(
     let header = ModularHeader::read(reader, initial, options, guard)?;
 
     // H.2 / H.4.2: the tree, and then the data stream's own distributions.
-    let (tree, mut decoder) = match (header.use_global_tree, tree_source) {
-        (false, TreeSource::Local) => {
-            let mut tree_decoder = SymbolDecoder::open(reader, tree::TREE_NUM_CONTEXTS, guard)?;
-            let tree = MaTree::decode(reader, &mut tree_decoder, options.tree_limits, guard)?;
-            tree_decoder.finish()?;
-            let data_decoder = SymbolDecoder::open(reader, tree.num_leaves(), guard)?;
-            (tree, data_decoder)
-        }
+    // When using the global tree with a restarted plain-ANS bundle, borrow both
+    // the tree and the distribution tables with zero heap cloning.
+    let mut owned_tree: Option<MaTree> = None;
+    let mut owned_decoder: Option<SymbolDecoder> = None;
+    let mut plain_stream: Option<PlainAnsStream<'_>> = None;
+
+    let tree_ref: &MaTree = match (header.use_global_tree, tree_source) {
         (true, TreeSource::Global { global, restart }) => {
-            // See `GLOBAL_TREE_SHARES_DISTRIBUTIONS`.
-            let decoder = if GLOBAL_TREE_SHARES_DISTRIBUTIONS {
-                let mut shared = global.distributions.clone();
-                if restart {
-                    shared.restart(reader)?;
+            if GLOBAL_TREE_SHARES_DISTRIBUTIONS {
+                if restart && let Some(mut plain) = global.distributions.plain_ans_stream() {
+                    plain.restart(reader)?;
+                    plain_stream = Some(plain);
+                } else {
+                    let mut shared = global.distributions.clone();
+                    if restart {
+                        shared.restart(reader)?;
+                    }
+                    owned_decoder = Some(shared);
                 }
-                shared
             } else {
-                SymbolDecoder::open(reader, global.tree.num_leaves(), guard)?
-            };
-            (global.tree.clone(), decoder)
+                owned_decoder = Some(SymbolDecoder::open(
+                    reader,
+                    global.tree.num_leaves(),
+                    guard,
+                )?);
+            }
+            &global.tree
         }
         (true, TreeSource::Local) => {
             return Err(malformed!(
                 "H.2: use_global_tree is set but no global MA tree was supplied"
             ));
         }
-        // A sub-bitstream may signal its own tree even when a global one
-        // exists: H.2 gates the choice on `use_global_tree` alone, and G.1.3's
-        // global tree is optional for the sections that follow it.
-        (false, TreeSource::Global { .. }) => {
+        (false, TreeSource::Local) | (false, TreeSource::Global { .. }) => {
             let mut tree_decoder = SymbolDecoder::open(reader, tree::TREE_NUM_CONTEXTS, guard)?;
             let tree = MaTree::decode(reader, &mut tree_decoder, options.tree_limits, guard)?;
             tree_decoder.finish()?;
             let data_decoder = SymbolDecoder::open(reader, tree.num_leaves(), guard)?;
-            (tree, data_decoder)
+            owned_decoder = Some(data_decoder);
+            owned_tree.insert(tree)
         }
     };
 
     let mut channels = header.allocate_channels(guard)?;
-    let first_undecoded = decode_channels(
-        reader,
-        &mut decoder,
-        &tree,
-        &header,
-        options,
-        &mut channels,
-        stop,
-        guard,
-    )?;
-    decoder.finish()?;
+    let first_undecoded = if let Some(mut plain) = plain_stream {
+        let mut entropy = ModEntropy::Plain(&mut plain);
+        let res = decode_channels_with_entropy(
+            reader,
+            &mut entropy,
+            tree_ref,
+            &header,
+            options,
+            &mut channels,
+            stop,
+            guard,
+        )?;
+        plain.finish()?;
+        res
+    } else if let Some(mut decoder) = owned_decoder {
+        let res = decode_channels(
+            reader,
+            &mut decoder,
+            tree_ref,
+            &header,
+            options,
+            &mut channels,
+            stop,
+            guard,
+        )?;
+        decoder.finish()?;
+        res
+    } else {
+        return Err(malformed!("H.2: missing modular entropy decoder"));
+    };
 
     Ok(PartialModular {
         header,
         channels,
         first_undecoded,
     })
+}
+
+/// Decodes only the `GlobalModular` header and its prefix channels
+/// (`0..first_undecoded`), without allocating full-frame channel storage for
+/// channels that will be decoded per-group.
+pub(crate) fn decode_global_modular_prefix_only(
+    reader: &mut BitReader<'_>,
+    initial: &[ChannelSpec],
+    options: &ModularOptions,
+    tree_source: TreeSource<'_>,
+    group_dim: u32,
+    guard: &mut AllocGuard,
+) -> Result<(ModularHeader, Vec<Channel>, usize)> {
+    if initial.is_empty() {
+        return Ok((ModularHeader::empty(), Vec::new(), 0));
+    }
+    let header = ModularHeader::read(reader, initial, options, guard)?;
+
+    let mut owned_tree: Option<MaTree> = None;
+    let mut owned_decoder: Option<SymbolDecoder> = None;
+    let mut plain_stream: Option<PlainAnsStream<'_>> = None;
+
+    let tree_ref: &MaTree = match (header.use_global_tree, tree_source) {
+        (true, TreeSource::Global { global, restart }) => {
+            if GLOBAL_TREE_SHARES_DISTRIBUTIONS {
+                if restart && let Some(mut plain) = global.distributions.plain_ans_stream() {
+                    plain.restart(reader)?;
+                    plain_stream = Some(plain);
+                } else {
+                    let mut shared = global.distributions.clone();
+                    if restart {
+                        shared.restart(reader)?;
+                    }
+                    owned_decoder = Some(shared);
+                }
+            } else {
+                owned_decoder = Some(SymbolDecoder::open(
+                    reader,
+                    global.tree.num_leaves(),
+                    guard,
+                )?);
+            }
+            &global.tree
+        }
+        (true, TreeSource::Local) => {
+            return Err(malformed!(
+                "H.2: use_global_tree is set but no global MA tree was supplied"
+            ));
+        }
+        (false, TreeSource::Local) | (false, TreeSource::Global { .. }) => {
+            let mut tree_decoder = SymbolDecoder::open(reader, tree::TREE_NUM_CONTEXTS, guard)?;
+            let tree = MaTree::decode(reader, &mut tree_decoder, options.tree_limits, guard)?;
+            tree_decoder.finish()?;
+            let data_decoder = SymbolDecoder::open(reader, tree.num_leaves(), guard)?;
+            owned_decoder = Some(data_decoder);
+            owned_tree.insert(tree)
+        }
+    };
+
+    let meta = header
+        .layout
+        .nb_meta_channels
+        .min(header.layout.specs.len());
+    let mut limit = meta;
+    while let Some(spec) = header.layout.specs.get(limit) {
+        if spec.width > group_dim || spec.height > group_dim {
+            break;
+        }
+        limit += 1;
+    }
+
+    let mut prefix_channels = Vec::with_capacity(limit);
+    for spec in header.layout.specs.iter().take(limit) {
+        prefix_channels.push(Channel::new(*spec, guard)?);
+    }
+
+    let decoded = if let Some(mut plain) = plain_stream {
+        let mut entropy = ModEntropy::Plain(&mut plain);
+        let res = decode_channels_with_entropy(
+            reader,
+            &mut entropy,
+            tree_ref,
+            &header,
+            options,
+            &mut prefix_channels,
+            ChannelStop::All,
+            guard,
+        )?;
+        plain.finish()?;
+        res
+    } else if let Some(mut decoder) = owned_decoder {
+        let res = decode_channels(
+            reader,
+            &mut decoder,
+            tree_ref,
+            &header,
+            options,
+            &mut prefix_channels,
+            ChannelStop::All,
+            guard,
+        )?;
+        decoder.finish()?;
+        res
+    } else {
+        return Err(malformed!("H.2: missing modular entropy decoder"));
+    };
+
+    Ok((header, prefix_channels, decoded))
+}
+
+/// Internal entropy handle allowing [`decode_channels_with_entropy`] to run
+/// either over a zero-copy borrowed [`PlainAnsStream`] or a full
+/// [`SymbolDecoder`] (for LZ77 / prefix codes / direct public callers).
+enum ModEntropy<'a, 'b> {
+    Plain(&'a mut PlainAnsStream<'b>),
+    General(&'a mut SymbolDecoder),
+}
+
+impl ModEntropy<'_, '_> {
+    #[inline(always)]
+    fn set_dist_multiplier(&mut self, dist_multiplier: u32) {
+        if let Self::General(d) = self {
+            d.set_dist_multiplier(dist_multiplier);
+        }
+    }
+
+    #[inline(always)]
+    fn clusters(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(s) => Some(s.clusters()),
+            Self::General(d) => Some(d.clusters().as_slice()),
+        }
+    }
+
+    #[inline(always)]
+    fn read_uint_for_leaf(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        leaf: CompactLeaf,
+        has_clusters: bool,
+    ) -> Result<u32> {
+        Ok(match self {
+            Self::Plain(s) => {
+                if has_clusters {
+                    s.read_uint_for_cluster(reader, usize::from(leaf.cluster))?
+                } else {
+                    s.read_uint(reader, leaf.leaf.ctx)?
+                }
+            }
+            Self::General(d) => {
+                if has_clusters {
+                    d.read_uint_for_cluster(reader, usize::from(leaf.cluster))?
+                } else {
+                    d.read_uint(reader, leaf.leaf.ctx)?
+                }
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn read_uint(&mut self, reader: &mut BitReader<'_>, ctx: usize) -> Result<u32> {
+        Ok(match self {
+            Self::Plain(s) => s.read_uint(reader, ctx)?,
+            Self::General(d) => d.read_uint(reader, ctx)?,
+        })
+    }
 }
 
 /// Decodes channel samples per H.3, into an already-allocated channel list.
@@ -641,9 +834,34 @@ pub fn decode_channels(
     stop: ChannelStop,
     guard: &mut AllocGuard,
 ) -> Result<usize> {
-    // G.1.3: work out how far this sub-bitstream decodes before computing
-    // `dist_multiplier`, which is defined over "all channels that are to be
-    // decoded".
+    let mut entropy = ModEntropy::General(decoder);
+    decode_channels_with_entropy(
+        reader,
+        &mut entropy,
+        tree,
+        header,
+        options,
+        channels,
+        stop,
+        guard,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "core H.3 raster loop with interior-row fast path and general fallback"
+)]
+fn decode_channels_with_entropy(
+    reader: &mut BitReader<'_>,
+    entropy: &mut ModEntropy<'_, '_>,
+    tree: &MaTree,
+    header: &ModularHeader,
+    options: &ModularOptions,
+    channels: &mut [Channel],
+    stop: ChannelStop,
+    guard: &mut AllocGuard,
+) -> Result<usize> {
     let limit = match stop {
         ChannelStop::All => channels.len(),
         ChannelStop::GlobalModular { group_dim } => {
@@ -659,8 +877,6 @@ pub fn decode_channels(
         }
     };
 
-    // H.3: dist_multiplier is the largest width amongst the channels that are
-    // actually decoded, i.e. excluding the zero-sized ones H.2 skips.
     let dist_multiplier = channels
         .get(..limit)
         .unwrap_or(&[])
@@ -669,18 +885,17 @@ pub fn decode_channels(
         .map(Channel::width)
         .max()
         .unwrap_or(0);
-    decoder.set_dist_multiplier(dist_multiplier);
+    entropy.set_dist_multiplier(dist_multiplier);
 
-    // What this tree can observe; everything else is skipped below. See
-    // `MaTree::usage` for why the samples are unchanged.
     let usage = tree.usage();
+    let sole_leaf = tree.sole_leaf().copied();
+    let wp_tables = WpWeightTables::for_header(&header.wp_header);
 
     for i in 0..limit {
         let spec = channels
             .get(i)
             .map(Channel::spec)
             .unwrap_or_else(|| ChannelSpec::new(0, 0));
-        // H.2: "skipping any channels having width or height zero".
         if spec.is_empty() {
             continue;
         }
@@ -690,32 +905,372 @@ pub fn decode_channels(
         // the same charges as the full H.3 computation.
         let mut wp = WeightedState::new(spec.width, guard)?;
 
+        let (channel_index, stream_index) = properties.root_key();
+        let clusters_slice = entropy.clusters();
+        let compact = if sole_leaf.is_some() {
+            None
+        } else {
+            CompactTree::compile(
+                tree,
+                channel_index,
+                stream_index,
+                properties.len(),
+                clusters_slice,
+            )
+        };
+        let has_clusters = clusters_slice.is_some();
+
         let (earlier, from_here) = channels.split_at_mut(i);
         let Some(current) = from_here.first_mut() else {
             return Err(malformed!("H.3: channel {i} vanished during decoding"));
         };
 
+        if let Some(leaf) = sole_leaf.or_else(|| {
+            compact
+                .as_ref()
+                .and_then(|c| c.sole_leaf().map(|cl| cl.leaf))
+        }) {
+            decode_fixed_leaf_channel_with_entropy(
+                reader, entropy, header, &mut wp, leaf, current,
+            )?;
+            continue;
+        }
+
+        if let Some(ref compact) = compact {
+            let needs_weighted = compact.needs_weighted;
+            let prev_needed = compact
+                .prev_channels_needed
+                .min(properties.previous_channels().len());
+            let static_mask = compact.static_prop_mask;
+            let prev_mask = compact.prev_prop_mask;
+            let width = spec.width as usize;
+
+            // Helper closure-free inline step for edge columns and fallback rows.
+            for y in 0..spec.height {
+                let mut prev_prop9 = 0i64;
+                let interior_row = y >= 2 && width >= 5 && prev_needed <= 4 && compact.fits_fixed32;
+
+                if !interior_row {
+                    for x in 0..spec.width {
+                        let nb = Neighbours::gather(current, x, y);
+                        let weighted = if needs_weighted {
+                            wp.predict(&header.wp_header, &nb.into(), x)
+                        } else {
+                            WeightedPrediction::default()
+                        };
+                        let cl = match compact.lookup_root(weighted.max_error) {
+                            Ok(cl) => cl,
+                            Err(start) => {
+                                let props = properties.compute_with_prev_prop9(
+                                    earlier,
+                                    x,
+                                    y,
+                                    &nb,
+                                    weighted.max_error,
+                                    prev_prop9,
+                                    prev_needed,
+                                );
+                                match compact.traverse_from(start, props) {
+                                    Some(cl) => cl,
+                                    None => CompactLeaf {
+                                        leaf: *tree.traverse(props)?,
+                                        cluster: 0,
+                                    },
+                                }
+                            }
+                        };
+                        let diff = decode_residual_fast(reader, entropy, cl, has_clusters)?;
+                        let value = weighted::narrow_to_i32(
+                            diff.wrapping_add(nb.predict(cl.leaf.predictor, weighted.prediction)),
+                        );
+                        current.set(x, y, value);
+                        if needs_weighted {
+                            wp.update(x, &weighted, value);
+                        }
+                        prev_prop9 = nb.w + nb.n - nb.nw;
+                    }
+                    if needs_weighted {
+                        wp.advance_row_unzeroed();
+                    }
+                    continue;
+                }
+
+                // Columns 0 and 1: general edge-safe path.
+                for x in 0..2u32 {
+                    let nb = Neighbours::gather(current, x, y);
+                    let weighted = if needs_weighted {
+                        wp.predict(&header.wp_header, &nb.into(), x)
+                    } else {
+                        WeightedPrediction::default()
+                    };
+                    let cl = match compact.lookup_root(weighted.max_error) {
+                        Ok(cl) => cl,
+                        Err(start) => {
+                            let props = properties.compute_with_prev_prop9(
+                                earlier,
+                                x,
+                                y,
+                                &nb,
+                                weighted.max_error,
+                                prev_prop9,
+                                prev_needed,
+                            );
+                            match compact.traverse_from(start, props) {
+                                Some(cl) => cl,
+                                None => CompactLeaf {
+                                    leaf: *tree.traverse(props)?,
+                                    cluster: 0,
+                                },
+                            }
+                        }
+                    };
+                    let diff = decode_residual_fast(reader, entropy, cl, has_clusters)?;
+                    let value = weighted::narrow_to_i32(
+                        diff.wrapping_add(nb.predict(cl.leaf.predictor, weighted.prediction)),
+                    );
+                    current.set(x, y, value);
+                    if needs_weighted {
+                        wp.update(x, &weighted, value);
+                    }
+                    prev_prop9 = nb.w + nb.n - nb.nw;
+                }
+
+                // Interior columns `2..(width - 2)`: direct row slices, rolling
+                // neighbours in registers, interior weighted predictor, masked
+                // stack properties, 8-byte compact tree.
+                let mut prev_rows: [(&[i32], &[i32]); 4] = [(&[], &[]); 4];
+                let mut prev_rows_ok = true;
+                for (slot, &j) in prev_rows
+                    .iter_mut()
+                    .zip(properties.previous_channels().iter().take(prev_needed))
+                {
+                    if let Some(other) = earlier.get(j) {
+                        let pa = other.row(y - 1);
+                        let pc = other.row(y);
+                        if pa.len() < width || pc.len() < width {
+                            prev_rows_ok = false;
+                        }
+                        *slot = (pa, pc);
+                    } else {
+                        prev_rows_ok = false;
+                    }
+                }
+
+                let mut props_buf = [0i32; 32];
+                props_buf[0] = channel_index;
+                props_buf[1] = stream_index;
+                props_buf[2] = weighted::narrow_to_i32(i64::from(y));
+
+                let Some((Some(above2), Some(above1), curr)) = current.row_window_3_mut(y) else {
+                    return Err(malformed!("H.3: interior row {y} vanished during decoding"));
+                };
+                if above2.len() < width
+                    || above1.len() < width
+                    || curr.len() < width
+                    || !prev_rows_ok
+                {
+                    return Err(malformed!(
+                        "H.3: interior row slice shorter than channel width"
+                    ));
+                }
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "width >= 5 and above2/above1/curr/prev_rows lengths were verified >= width above"
+                )]
+                {
+                    let mut ww = i64::from(curr[0]);
+                    let mut w = i64::from(curr[1]);
+                    let mut nw = i64::from(above1[1]);
+                    let mut n = i64::from(above1[2]);
+                    let mut ne = i64::from(above1[3]);
+
+                    for x in 2..(width - 2) {
+                        let nn = i64::from(above2[x]);
+                        let nee = i64::from(above1[x + 2]);
+                        let nb = Neighbours {
+                            w,
+                            n,
+                            nw,
+                            ne,
+                            nn,
+                            nee,
+                            ww,
+                        };
+                        let weighted = if needs_weighted {
+                            wp.predict_interior(
+                                &header.wp_header,
+                                wp_tables.as_ref(),
+                                &nb.into(),
+                                x,
+                            )
+                        } else {
+                            WeightedPrediction::default()
+                        };
+                        let cl = match compact.lookup_root(weighted.max_error) {
+                            Ok(cl) => cl,
+                            Err(start) => {
+                                // Only fill the static properties this channel's
+                                // pruned tree can actually test.
+                                if (static_mask & (1 << 3)) != 0 {
+                                    props_buf[3] = weighted::narrow_to_i32(x as i64);
+                                }
+                                if (static_mask & (1 << 4)) != 0 {
+                                    props_buf[4] = weighted::narrow_to_i32(n.abs());
+                                }
+                                if (static_mask & (1 << 5)) != 0 {
+                                    props_buf[5] = weighted::narrow_to_i32(w.abs());
+                                }
+                                if (static_mask & (1 << 6)) != 0 {
+                                    props_buf[6] = weighted::narrow_to_i32(n);
+                                }
+                                if (static_mask & (1 << 7)) != 0 {
+                                    props_buf[7] = weighted::narrow_to_i32(w);
+                                }
+                                if (static_mask & (1 << 8)) != 0 {
+                                    props_buf[8] = weighted::narrow_to_i32(w - prev_prop9);
+                                }
+                                if (static_mask & (1 << 9)) != 0 {
+                                    props_buf[9] = weighted::narrow_to_i32(w + n - nw);
+                                }
+                                if (static_mask & (1 << 10)) != 0 {
+                                    props_buf[10] = weighted::narrow_to_i32(w - nw);
+                                }
+                                if (static_mask & (1 << 11)) != 0 {
+                                    props_buf[11] = weighted::narrow_to_i32(nw - n);
+                                }
+                                if (static_mask & (1 << 12)) != 0 {
+                                    props_buf[12] = weighted::narrow_to_i32(n - ne);
+                                }
+                                if (static_mask & (1 << 13)) != 0 {
+                                    props_buf[13] = weighted::narrow_to_i32(n - nn);
+                                }
+                                if (static_mask & (1 << 14)) != 0 {
+                                    props_buf[14] = weighted::narrow_to_i32(w - ww);
+                                }
+                                if (static_mask & (1 << 15)) != 0 {
+                                    props_buf[15] = weighted.max_error;
+                                }
+                                for (p_idx, &(p_above, p_curr)) in
+                                    prev_rows.iter().enumerate().take(prev_needed)
+                                {
+                                    let nibble = (prev_mask >> (p_idx * 4)) & 0xF;
+                                    if nibble == 0 {
+                                        continue;
+                                    }
+                                    let base = 16 + p_idx * 4;
+                                    let rc = i64::from(p_curr[x]);
+                                    if (nibble & 1) != 0 {
+                                        props_buf[base] = weighted::narrow_to_i32(rc.abs());
+                                    }
+                                    if (nibble & 2) != 0 {
+                                        props_buf[base + 1] = p_curr[x];
+                                    }
+                                    if (nibble & 0xC) != 0 {
+                                        let rw = i64::from(p_curr[x - 1]);
+                                        let rn = i64::from(p_above[x]);
+                                        let rnw = i64::from(p_above[x - 1]);
+                                        let rg = Neighbours::gradient(rw, rn, rnw);
+                                        let diff_g = rc - rg;
+                                        if (nibble & 4) != 0 {
+                                            props_buf[base + 2] =
+                                                weighted::narrow_to_i32(diff_g.abs());
+                                        }
+                                        if (nibble & 8) != 0 {
+                                            props_buf[base + 3] = weighted::narrow_to_i32(diff_g);
+                                        }
+                                    }
+                                }
+                                compact.traverse_from_fixed32(start, &props_buf)
+                            }
+                        };
+                        let diff = decode_residual_fast(reader, entropy, cl, has_clusters)?;
+                        let value = weighted::narrow_to_i32(
+                            diff.wrapping_add(nb.predict(cl.leaf.predictor, weighted.prediction)),
+                        );
+                        curr[x] = value;
+                        if needs_weighted {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "x < width <= u32::MAX"
+                            )]
+                            wp.update(x as u32, &weighted, value);
+                        }
+                        prev_prop9 = w + n - nw;
+                        ww = w;
+                        w = i64::from(value);
+                        nw = n;
+                        n = ne;
+                        ne = nee;
+                    }
+                }
+
+                // Last 2 columns: general edge-safe path.
+                for x in (spec.width - 2)..spec.width {
+                    let nb = Neighbours::gather(current, x, y);
+                    let weighted = if needs_weighted {
+                        wp.predict(&header.wp_header, &nb.into(), x)
+                    } else {
+                        WeightedPrediction::default()
+                    };
+                    let cl = match compact.lookup_root(weighted.max_error) {
+                        Ok(cl) => cl,
+                        Err(start) => {
+                            let props = properties.compute_with_prev_prop9(
+                                earlier,
+                                x,
+                                y,
+                                &nb,
+                                weighted.max_error,
+                                prev_prop9,
+                                prev_needed,
+                            );
+                            match compact.traverse_from(start, props) {
+                                Some(cl) => cl,
+                                None => CompactLeaf {
+                                    leaf: *tree.traverse(props)?,
+                                    cluster: 0,
+                                },
+                            }
+                        }
+                    };
+                    let diff = decode_residual_fast(reader, entropy, cl, has_clusters)?;
+                    let value = weighted::narrow_to_i32(
+                        diff.wrapping_add(nb.predict(cl.leaf.predictor, weighted.prediction)),
+                    );
+                    current.set(x, y, value);
+                    if needs_weighted {
+                        wp.update(x, &weighted, value);
+                    }
+                    prev_prop9 = nb.w + nb.n - nb.nw;
+                }
+                if needs_weighted {
+                    wp.advance_row_unzeroed();
+                }
+            }
+            continue;
+        }
+
+        // General fallback for oversized trees that did not fit `CompactTree`.
         for y in 0..spec.height {
+            let mut prev_prop9 = 0i64;
             for x in 0..spec.width {
                 let nb = Neighbours::gather(current, x, y);
-                // H.5.1: invoked for every sample, whatever the leaf predictor
-                // — unless no leaf predicts from it and no decision tests its
-                // max_error, in which case neither output is observable.
                 let weighted = if usage.weighted {
                     wp.predict(&header.wp_header, &nb.into(), x)
                 } else {
                     WeightedPrediction::default()
                 };
-                let props = properties.compute(earlier, current, x, y, &nb, weighted.max_error);
-                let leaf = tree.traverse(props)?;
-
-                let raw = decoder.read_uint(reader, leaf.ctx)?;
-                let diff = i64::from(unpack_signed(raw))
-                    .checked_mul(leaf.multiplier)
-                    .and_then(|v| v.checked_add(i64::from(leaf.offset)))
-                    .ok_or_else(|| {
-                        malformed!("H.3: residual * multiplier + offset overflows 64 bits")
-                    })?;
+                let props = properties.compute_with_prev_prop9(
+                    earlier,
+                    x,
+                    y,
+                    &nb,
+                    weighted.max_error,
+                    prev_prop9,
+                    properties.previous_channels().len(),
+                );
+                let leaf = *tree.traverse(props)?;
+                let diff = decode_residual_entropy(reader, entropy, leaf)?;
                 let value = weighted::narrow_to_i32(
                     diff.wrapping_add(nb.predict(leaf.predictor, weighted.prediction)),
                 );
@@ -723,13 +1278,226 @@ pub fn decode_channels(
                 if usage.weighted {
                     wp.update(x, &weighted, value);
                 }
+                prev_prop9 = nb.w + nb.n - nb.nw;
             }
             if usage.weighted {
-                wp.advance_row();
+                wp.advance_row_unzeroed();
             }
         }
     }
     Ok(limit)
+}
+
+#[inline(always)]
+fn decode_residual_fast(
+    reader: &mut BitReader<'_>,
+    entropy: &mut ModEntropy<'_, '_>,
+    cl: CompactLeaf,
+    has_clusters: bool,
+) -> Result<i64> {
+    let raw = entropy.read_uint_for_leaf(reader, cl, has_clusters)?;
+    let s = i64::from(unpack_signed(raw));
+    if cl.leaf.multiplier == 1 && cl.leaf.offset == 0 {
+        return Ok(s);
+    }
+    s.checked_mul(cl.leaf.multiplier)
+        .and_then(|v| v.checked_add(i64::from(cl.leaf.offset)))
+        .ok_or_else(|| malformed!("H.3: residual * multiplier + offset overflows 64 bits"))
+}
+
+#[inline(always)]
+fn decode_residual_entropy(
+    reader: &mut BitReader<'_>,
+    entropy: &mut ModEntropy<'_, '_>,
+    leaf: Leaf,
+) -> Result<i64> {
+    let raw = entropy.read_uint(reader, leaf.ctx)?;
+    let s = i64::from(unpack_signed(raw));
+    if leaf.multiplier == 1 && leaf.offset == 0 {
+        return Ok(s);
+    }
+    s.checked_mul(leaf.multiplier)
+        .and_then(|v| v.checked_add(i64::from(leaf.offset)))
+        .ok_or_else(|| malformed!("H.3: residual * multiplier + offset overflows 64 bits"))
+}
+
+/// Samples per [`read_fixed_uints`](SymbolDecoder::read_fixed_uints) batch.
+///
+/// A stack array, so batching costs no heap and no allocation charge.
+const RESIDUAL_CHUNK: usize = 512;
+
+/// Whether `leaf` is the plain Gradient the batched path reconstructs:
+/// Table H.3 row 5 with `multiplier == 1` and `offset == 0`, so
+/// `residual * multiplier + offset` is exactly `UnpackSigned(raw)`.
+const fn is_plain_gradient(leaf: Leaf) -> bool {
+    matches!(leaf.predictor, Predictor::Gradient) && leaf.multiplier == 1 && leaf.offset == 0
+}
+
+/// Reconstructs `residuals.len()` Gradient samples of `row` starting at `x0`.
+///
+/// `above` is row `y - 1` (absent on the first row), `row` is row `y`, and
+/// `(w, nw)` carries `W`/`NW` for the first sample of the chunk from the
+/// previous one; they are updated for the next chunk. The walk keeps the H.3
+/// edge substitutions exactly:
+///
+/// * `W` is the previous sample, or `above[x0]` at the left edge, or 0 at the
+///   origin.
+/// * `N` is `above[x]`, or `W` on the first row.
+/// * `NW` is `above[x - 1]`, or `W` at the left edge or on the first row.
+///
+/// Every sample is `NarrowToI32(gradient + UnpackSigned(raw))`, the same
+/// wrapping addition and narrowing as the scalar path.
+fn reconstruct_gradient_chunk(
+    above: Option<&[i32]>,
+    row: &mut [i32],
+    x0: usize,
+    residuals: &[u32],
+    w: &mut i64,
+    nw: &mut i64,
+) -> Result<()> {
+    let end = x0
+        .checked_add(residuals.len())
+        .ok_or_else(|| malformed!("H.3: gradient chunk index overflows"))?;
+    let Some(dest) = row.get_mut(x0..end) else {
+        return Err(malformed!(
+            "H.3: gradient chunk {x0}..{end} is past the row"
+        ));
+    };
+    let mut source = above.and_then(|a| a.get(x0..end)).map(<[i32]>::iter);
+    for (slot, &raw) in dest.iter_mut().zip(residuals) {
+        let n = match source.as_mut().and_then(|it| it.next()) {
+            Some(&v) => i64::from(v),
+            None => *w,
+        };
+        let predicted = Neighbours::gradient(*w, n, *nw);
+        let value = weighted::narrow_to_i32(predicted.wrapping_add(i64::from(unpack_signed(raw))));
+        *slot = value;
+        // For the next sample NW is above[x] (which is W on the first row),
+        // and W is the sample just written.
+        *nw = n;
+        *w = i64::from(value);
+    }
+    Ok(())
+}
+
+/// Decodes one channel whose MA tree is a single leaf (H.3).
+///
+/// `wp` is the H.5 state the caller already allocated and charged. When the
+/// leaf predicts from rows alone this walks the channel row by row, reading
+/// neighbours from the two rows it holds rather than gathering seven
+/// coordinates per sample; the self-correcting predictor and `AvgAll` (which
+/// reads `NEE` and `NN`, two rows back) keep the general per-sample path.
+fn decode_fixed_leaf_channel_with_entropy(
+    reader: &mut BitReader<'_>,
+    entropy: &mut ModEntropy<'_, '_>,
+    header: &ModularHeader,
+    wp: &mut WeightedState,
+    leaf: Leaf,
+    current: &mut Channel,
+) -> Result<()> {
+    let spec = current.spec();
+    // H.5.1 must run for the self-correcting predictor, and a decision on
+    // property 15 would need it too, but a single leaf has no decisions.
+    let weighted = leaf.predictor == Predictor::SelfCorrecting;
+
+    // The hot case: a plain Gradient leaf, where the residual needs no
+    // per-sample multiply/add. The entropy reads are batched into a fixed
+    // stack scratch and the row is reconstructed in one pass per chunk.
+    if is_plain_gradient(leaf) {
+        let mut scratch = [0u32; RESIDUAL_CHUNK];
+        let width = spec.width as usize;
+        let sample_count = current.samples().len();
+        match entropy {
+            ModEntropy::Plain(plain) => {
+                let mut fixed = plain.fixed_uint_reader(leaf.ctx, sample_count)?;
+                for y in 0..spec.height {
+                    let Some((above, row)) = current.row_window_mut(y) else {
+                        return Err(malformed!("H.3: row {y} vanished during decoding"));
+                    };
+                    let mut w = above.and_then(|a| a.first()).map_or(0, |&v| i64::from(v));
+                    let mut nw = w;
+                    let mut x0 = 0usize;
+                    while x0 < width {
+                        let len = (width - x0).min(RESIDUAL_CHUNK);
+                        let Some(chunk) = scratch.get_mut(..len) else {
+                            return Err(malformed!(
+                                "H.3: residual chunk {len} exceeds the scratch"
+                            ));
+                        };
+                        fixed.read(reader, chunk)?;
+                        reconstruct_gradient_chunk(above, row, x0, chunk, &mut w, &mut nw)?;
+                        x0 += len;
+                    }
+                }
+            }
+            ModEntropy::General(decoder) => {
+                let mut fixed = decoder.fixed_uint_reader(leaf.ctx, sample_count)?;
+                for y in 0..spec.height {
+                    let Some((above, row)) = current.row_window_mut(y) else {
+                        return Err(malformed!("H.3: row {y} vanished during decoding"));
+                    };
+                    let mut w = above.and_then(|a| a.first()).map_or(0, |&v| i64::from(v));
+                    let mut nw = w;
+                    let mut x0 = 0usize;
+                    while x0 < width {
+                        let len = (width - x0).min(RESIDUAL_CHUNK);
+                        let Some(chunk) = scratch.get_mut(..len) else {
+                            return Err(malformed!(
+                                "H.3: residual chunk {len} exceeds the scratch"
+                            ));
+                        };
+                        fixed.read(reader, chunk)?;
+                        reconstruct_gradient_chunk(above, row, x0, chunk, &mut w, &mut nw)?;
+                        x0 += len;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if !weighted && leaf.predictor.supports_rows() {
+        for y in 0..spec.height {
+            let Some((above, row)) = current.row_window_mut(y) else {
+                return Err(malformed!("H.3: row {y} vanished during decoding"));
+            };
+            for x in 0..spec.width {
+                let predicted = predict_from_rows(leaf.predictor, above, row, x as usize)
+                    .ok_or_else(|| malformed!("H.3: predictor is not row-local"))?;
+                let value = weighted::narrow_to_i32(
+                    decode_residual_entropy(reader, entropy, leaf)?.wrapping_add(predicted),
+                );
+                if let Some(slot) = row.get_mut(x as usize) {
+                    *slot = value;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Self-correcting (H.5) or AvgAll: both need the full H.3 neighbourhood.
+    for y in 0..spec.height {
+        for x in 0..spec.width {
+            let nb = Neighbours::gather(current, x, y);
+            let weighted_prediction = if weighted {
+                wp.predict(&header.wp_header, &nb.into(), x)
+            } else {
+                WeightedPrediction::default()
+            };
+            let value = weighted::narrow_to_i32(
+                decode_residual_entropy(reader, entropy, leaf)?
+                    .wrapping_add(nb.predict(leaf.predictor, weighted_prediction.prediction)),
+            );
+            current.set(x, y, value);
+            if weighted {
+                wp.update(x, &weighted_prediction, value);
+            }
+        }
+        if weighted {
+            wp.advance_row_unzeroed();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -807,5 +1575,99 @@ mod tests {
         assert_eq!(ModularOptions::level5().tree_limits.max_depth, 64);
         assert_eq!(ModularOptions::level10().max_transforms, 512);
         assert_eq!(ModularOptions::level10().max_channels, 1 << 16);
+    }
+
+    /// The scalar per-sample reference for a plain Gradient leaf: gather the
+    /// H.3 neighbours and predict, exactly as the general path does.
+    fn scalar_gradient(channel: &Channel, x: u32, y: u32, raw: u32) -> i32 {
+        let predicted = Neighbours::gather(channel, x, y).predict(Predictor::Gradient, 0);
+        weighted::narrow_to_i32(predicted.wrapping_add(i64::from(unpack_signed(raw))))
+    }
+
+    #[test]
+    fn gradient_chunks_match_the_scalar_gather_across_chunk_boundaries() {
+        // Widths on both sides of RESIDUAL_CHUNK, a 1-wide channel where every
+        // neighbour falls back, and several rows so the first-row rules and
+        // the left edge both run.
+        for (w, h) in [
+            (1u32, 1u32),
+            (3, 4),
+            (RESIDUAL_CHUNK as u32, 2),
+            (RESIDUAL_CHUNK as u32 + 1, 2),
+            (RESIDUAL_CHUNK as u32 * 2 + 7, 3),
+        ] {
+            let samples: Vec<i32> = (0..w * h)
+                .map(|v| i32::try_from(v).expect("small") * 5 - 1000)
+                .collect();
+            let mut channel =
+                Channel::from_samples(ChannelSpec::new(w, h), samples).expect("shape");
+            let mut reference = channel.clone();
+
+            for y in 0..h {
+                // Residuals that zig-zag through the signed range, including
+                // both u32 extremes (i32::MIN and i32::MAX after unpacking).
+                let residuals: Vec<u32> = (0..w)
+                    .map(|x| match x % 4 {
+                        0 => u32::MAX,
+                        1 => u32::MAX - 1,
+                        2 => x.wrapping_mul(2_654_435_761).wrapping_add(y),
+                        _ => 0,
+                    })
+                    .collect();
+
+                {
+                    let (above, row) = channel.row_window_mut(y).expect("row exists");
+                    let mut w_prev = above.and_then(|a| a.first()).map_or(0, |&v| i64::from(v));
+                    let mut nw_prev = w_prev;
+                    let mut x0 = 0usize;
+                    for chunk in residuals.chunks(RESIDUAL_CHUNK) {
+                        reconstruct_gradient_chunk(
+                            above,
+                            row,
+                            x0,
+                            chunk,
+                            &mut w_prev,
+                            &mut nw_prev,
+                        )
+                        .expect("chunk fits the row");
+                        x0 += chunk.len();
+                    }
+                }
+
+                for (x, &raw) in residuals.iter().enumerate() {
+                    let x = u32::try_from(x).expect("fits");
+                    let value = scalar_gradient(&reference, x, y, raw);
+                    reference.set(x, y, value);
+                }
+                assert_eq!(channel.row(y), reference.row(y), "{w}x{h} row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_chunk_rejects_a_chunk_past_the_row() {
+        let mut c = Channel::from_samples(ChannelSpec::new(2, 1), vec![0, 0]).expect("2x1");
+        let (above, row) = c.row_window_mut(0).expect("row");
+        let (mut w, mut nw) = (0i64, 0i64);
+        let err = reconstruct_gradient_chunk(above, row, 1, &[0, 0, 0], &mut w, &mut nw)
+            .expect_err("3 samples from column 1 do not fit a 2-wide row");
+        assert!(err.to_string().contains("H.3"));
+    }
+
+    #[test]
+    fn plain_gradient_is_only_multiplier_one_offset_zero() {
+        let leaf = |multiplier, offset| Leaf {
+            ctx: 0,
+            predictor: Predictor::Gradient,
+            offset,
+            multiplier,
+        };
+        assert!(is_plain_gradient(leaf(1, 0)));
+        assert!(!is_plain_gradient(leaf(2, 0)));
+        assert!(!is_plain_gradient(leaf(1, 1)));
+        assert!(!is_plain_gradient(Leaf {
+            predictor: Predictor::Zero,
+            ..leaf(1, 0)
+        }));
     }
 }

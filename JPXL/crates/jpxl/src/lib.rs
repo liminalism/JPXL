@@ -46,7 +46,8 @@ pub use jpxl_core::limits::Limits;
 pub use jpxl_decode::decode::FloatPlane;
 pub use jpxl_decode::{
     AnimationHeader, ColourEncoding, DecodeError, DecodedFrame, DecodedImage, DecodedSequence,
-    DisplayToneMapOptions, FrameDuration, Plane, ToneMapMethod, ToneMapParams, ToneMapping,
+    DisplayToneMapOptions, FrameDuration, Plane, StreamRgb8Outcome, ToneMapMethod, ToneMapParams,
+    ToneMapping,
 };
 pub use jpxl_encode::ColourSpace;
 pub use jpxl_encode_policy::RateStatus;
@@ -305,6 +306,44 @@ impl Decoder {
     pub fn decode(&self, data: &[u8]) -> Result<DecodedImage> {
         let image = jpxl_decode::decode(data, &self.limits)?;
         self.maybe_tone_map(image)
+    }
+
+    /// Attempt to stream a single still 8-bit sRGB image directly into packed
+    /// RGB8 row bands, avoiding full-frame intermediate plane allocations.
+    ///
+    /// Returns [`StreamRgb8Outcome::Fallback`] if display tone mapping is
+    /// enabled or the stream requires the general [`Self::decode`] path.
+    pub fn try_decode_rgb8_bands<E>(
+        &self,
+        data: &[u8],
+        on_rows: impl FnMut(u32, u32, u32, u32, &[u8]) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<StreamRgb8Outcome, E>> {
+        if self.tone_mapping.is_some() {
+            return Ok(Ok(StreamRgb8Outcome::Fallback));
+        }
+        Ok(jpxl_decode::try_decode_rgb8_bands(
+            data,
+            &self.limits,
+            on_rows,
+        )?)
+    }
+
+    /// Like [`Self::try_decode_rgb8_bands`], but hands each band's packed RGB8
+    /// `Vec<u8>` by mutable reference so async writers can swap buffers without
+    /// copying the decoded image.
+    pub fn try_decode_rgb8_bands_reusing<E>(
+        &self,
+        data: &[u8],
+        on_rows: impl FnMut(u32, u32, u32, u32, &mut Vec<u8>) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<StreamRgb8Outcome, E>> {
+        if self.tone_mapping.is_some() {
+            return Ok(Ok(StreamRgb8Outcome::Fallback));
+        }
+        Ok(jpxl_decode::try_decode_rgb8_bands_reusing(
+            data,
+            &self.limits,
+            on_rows,
+        )?)
     }
 
     /// Decode only the first presented frame of a still image, animation, or

@@ -103,7 +103,126 @@ pub fn inverse_pixel(rct_type: u32, a: i64, b: i64, c: i64) -> Result<[i64; 3]> 
     Ok(v)
 }
 
+/// Samples per channel at or below which the RCT stays on one thread.
+///
+/// A 512x512 image is a group-sized frame; splitting it would cost more in
+/// spawns than it saves, so it keeps the serial loop.
+const PARALLEL_MIN_SAMPLES: usize = 512 * 512;
+
+/// One band of the pixel loop.
+///
+/// Shared by the serial and the threaded path so both compile to the same
+/// inner loop: `transform` is a distinct closure per `type`, monomorphised
+/// here, so no branch on the type survives and the loop vectorizes. The three
+/// slices are disjoint channels, so they zip into one in-place pass.
+fn apply_band<F>(a: &mut [i32], b: &mut [i32], c: &mut [i32], transform: &F)
+where
+    F: Fn(i64, i64, i64) -> (i64, i64, i64),
+{
+    for ((a, b), c) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
+        // Read all three before writing any: the transform is per pixel.
+        let (d, e, f) = transform(i64::from(*a), i64::from(*b), i64::from(*c));
+        *a = narrow_to_i32(d);
+        *b = narrow_to_i32(e);
+        *c = narrow_to_i32(f);
+    }
+}
+
+/// Applies one decorrelation `type` to three channels in place.
+///
+/// `transform` is a distinct closure per `type`, so [`apply_inverse`]'s `match`
+/// monomorphises this seven times. Large images are split into contiguous
+/// bands of samples, one per worker, each handed three disjoint mutable slices
+/// (one per channel) on a [`std::thread::scope`] pool: every sample is visited
+/// exactly once by its band, so the result is identical to the serial loop.
+/// Nothing is allocated.
+///
+/// # Errors
+///
+/// [`ModularError::Malformed`](super::ModularError::Malformed) if the channels
+/// do not all hold exactly `width * height` samples.
+fn apply_kind_rows<F>(
+    c0: &mut Channel,
+    c1: &mut Channel,
+    c2: &mut Channel,
+    height: u32,
+    transform: F,
+) -> Result<()>
+where
+    F: Fn(i64, i64, i64) -> (i64, i64, i64) + Sync,
+{
+    let total = (c0.width() as usize).saturating_mul(height as usize);
+    let workers = if total <= PARALLEL_MIN_SAMPLES {
+        1
+    } else {
+        crate::parallel::worker_count(total, crate::parallel::MIN_MAP_SAMPLES_PER_WORKER)
+    };
+    apply_kind_bands(c0, c1, c2, height, workers, &transform)
+}
+
+/// [`apply_kind_rows`] with an explicit worker count.
+///
+/// `1` runs the serial loop inline; anything larger bands the samples. The
+/// parameter exists so tests can prove worker-count independence; callers want
+/// [`apply_kind_rows`].
+fn apply_kind_bands<F>(
+    c0: &mut Channel,
+    c1: &mut Channel,
+    c2: &mut Channel,
+    height: u32,
+    workers: usize,
+    transform: &F,
+) -> Result<()>
+where
+    F: Fn(i64, i64, i64) -> (i64, i64, i64) + Sync,
+{
+    let width = c0.width() as usize;
+    let Some(total) = width.checked_mul(height as usize) else {
+        return Err(malformed!(
+            "H.6.3: RCT channel of {width}x{height} overflows"
+        ));
+    };
+    let a = c0.samples_mut();
+    let b = c1.samples_mut();
+    let c = c2.samples_mut();
+    // Check the lengths before zipping: `zip` would silently stop at the
+    // shortest and leave samples untransformed.
+    if a.len() != total || b.len() != total || c.len() != total {
+        return Err(malformed!(
+            "H.6.3: RCT needs three {width}x{height} channels, got {}/{}/{} samples",
+            a.len(),
+            b.len(),
+            c.len()
+        ));
+    }
+    let band_len = if workers <= 1 {
+        total
+    } else {
+        total.div_ceil(workers)
+    };
+    if band_len == 0 || band_len >= total {
+        apply_band(a, b, c, transform);
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let bands = a
+            .chunks_mut(band_len)
+            .zip(b.chunks_mut(band_len))
+            .zip(c.chunks_mut(band_len));
+        for ((a, b), c) in bands {
+            scope.spawn(move || apply_band(a, b, c, transform));
+        }
+    });
+    Ok(())
+}
+
 /// Applies the inverse RCT to three channels starting at `begin_c`.
+///
+/// The three channels share one [`ChannelSpec`], so the H.6.3 output
+/// permutation is only a reordering of the channels themselves: the
+/// decorrelation runs in place, unpermuted, and the channel entries are then
+/// swapped into `V` order. Every computation stays in `i64` and is narrowed
+/// with [`narrow_to_i32`] on the way back, exactly as [`inverse_pixel`] does.
 ///
 /// # Errors
 ///
@@ -120,31 +239,62 @@ pub fn apply_inverse(channels: &mut [Channel], begin_c: usize, rct_type: u32) ->
             channels.len()
         ));
     };
-    let (first, rest) = block
-        .split_first_mut()
-        .ok_or_else(|| malformed!("H.6.3: RCT needs three channels"))?;
-    let spec = first.spec();
-    if rest.iter().any(|c| c.spec() != spec) {
+    // A reborrow, so `block` stays usable for the permutation below.
+    let [c0, c1, c2] = &mut *block else {
+        return Err(malformed!("H.6.3: RCT needs three channels"));
+    };
+    let spec = c0.spec();
+    if c1.spec() != spec || c2.spec() != spec {
         return Err(malformed!(
             "H.6.3: the three RCT channels must have identical dimensions and shifts"
         ));
     }
+    if spec.is_empty() {
+        // No sample is visited, so an out-of-range `rct_type` goes unnoticed,
+        // exactly as it did when the check lived inside the pixel loop.
+        return Ok(());
+    }
+    if rct_type >= MAX_RCT_TYPE {
+        return Err(malformed!(
+            "H.6.3: rct_type = {rct_type} is not below {MAX_RCT_TYPE}"
+        ));
+    }
+    let permutation = rct_type / 7;
+    let kind = rct_type % 7;
+    let height = spec.height;
 
-    let (width, height) = (spec.width, spec.height);
-    for y in 0..height {
-        for x in 0..width {
-            let a = i64::from(first.get(x, y));
-            let b = i64::from(rest.first().map_or(0, |c| c.get(x, y)));
-            let c = i64::from(rest.get(1).map_or(0, |c| c.get(x, y)));
-            let v = inverse_pixel(rct_type, a, b, c)?;
-            first.set(x, y, narrow_to_i32(v.first().copied().unwrap_or(0)));
-            if let Some(ch) = rest.first_mut() {
-                ch.set(x, y, narrow_to_i32(v.get(1).copied().unwrap_or(0)));
-            }
-            if let Some(ch) = rest.get_mut(1) {
-                ch.set(x, y, narrow_to_i32(v.get(2).copied().unwrap_or(0)));
-            }
-        }
+    match kind {
+        0 => apply_kind_rows(c0, c1, c2, height, |a, b, c| (a, b, c))?,
+        1 => apply_kind_rows(c0, c1, c2, height, |a, b, c| (a, b, c + a))?,
+        2 => apply_kind_rows(c0, c1, c2, height, |a, b, c| (a, b + a, c))?,
+        3 => apply_kind_rows(c0, c1, c2, height, |a, b, c| (a, b + a, c + a))?,
+        4 => apply_kind_rows(c0, c1, c2, height, |a, b, c| (a, b + ((a + c) >> 1), c))?,
+        5 => apply_kind_rows(c0, c1, c2, height, |a, b, c| {
+            // `type & 1` runs first, so the `B` update sees the new `C`.
+            let c = c + a;
+            (a, b + ((a + c) >> 1), c)
+        })?,
+        _ => apply_kind_rows(c0, c1, c2, height, |a, b, c| {
+            // YCoCg. `>>` floors, which matters for negative chroma.
+            let tmp = a - (c >> 1);
+            let e = c + tmp;
+            let f = tmp - (b >> 1);
+            (f + b, e, f)
+        })?,
+    }
+
+    // H.6.3: V[permutation Umod 3] = D, V[(permutation + 1 + permutation Idiv
+    // 3) Umod 3] = E, V[(permutation + 2 - permutation Idiv 3) Umod 3] = F.
+    // With the results sitting in channels 0, 1, 2 as D, E, F, the six
+    // permutations are exactly these rearrangements of the three channels.
+    // (`c0`, `c1`, `c2` are no longer borrowed, so `block` is usable again.)
+    match permutation {
+        0 => {}
+        1 => block.rotate_right(1),
+        2 => block.rotate_left(1),
+        3 => block.swap(1, 2),
+        4 => block.swap(0, 1),
+        _ => block.swap(0, 2),
     }
     Ok(())
 }
@@ -331,5 +481,106 @@ mod tests {
             apply_inverse(&mut two, 0, 0).is_err(),
             "needs three channels"
         );
+    }
+
+    #[test]
+    fn apply_inverse_matches_the_scalar_oracle_on_every_type() {
+        // `inverse_pixel` is the scalar oracle; `apply_inverse` must produce
+        // the same narrowed samples for all 42 rct_types. 5x3 is odd in both
+        // dimensions (so no vector chunk divides it evenly), and the samples
+        // include the signed extremes so `i64` intermediates and the final
+        // NarrowToI32 are both exercised.
+        let (width, height) = (5u32, 3u32);
+        let count = width as usize * height as usize;
+        let samples = [
+            0i32,
+            1,
+            -1,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX - 1,
+            i32::MIN + 1,
+            7,
+            -12345,
+        ];
+        let input: Vec<Vec<i32>> = (0..3)
+            .map(|plane| {
+                (0..count)
+                    .map(|i| samples[(i * 3 + plane * 5) % samples.len()])
+                    .collect()
+            })
+            .collect();
+        let spec = ChannelSpec::new(width, height);
+
+        for rct_type in 0..MAX_RCT_TYPE {
+            let mut channels: Vec<Channel> = input
+                .iter()
+                .map(|data| Channel::from_samples(spec, data.clone()).expect("5x3"))
+                .collect();
+            apply_inverse(&mut channels, 0, rct_type).expect("valid rct_type");
+
+            let mut want: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for ((a, b), c) in input[0].iter().zip(&input[1]).zip(&input[2]) {
+                let v = inverse_pixel(rct_type, i64::from(*a), i64::from(*b), i64::from(*c))
+                    .expect("valid rct_type");
+                for (slot, value) in want.iter_mut().zip(v) {
+                    slot.push(narrow_to_i32(value));
+                }
+            }
+            for (channel, want) in channels.iter().zip(&want) {
+                assert_eq!(channel.spec(), spec, "rct_type {rct_type} keeps the spec");
+                assert_eq!(channel.samples(), want.as_slice(), "rct_type {rct_type}");
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_bands_match_the_scalar_loop_on_a_large_image() {
+        // 1024x300 = 307_200 samples per channel, above PARALLEL_MIN_SAMPLES
+        // (so the real call site threads), and not a multiple of most worker
+        // counts, so the final band is ragged.
+        let (width, height) = (1024u32, 300u32);
+        let count = width as usize * height as usize;
+        assert!(count > PARALLEL_MIN_SAMPLES);
+        let spec = ChannelSpec::new(width, height);
+        let input: Vec<Vec<i32>> = (0..3)
+            .map(|plane| {
+                (0..count)
+                    .map(|i| {
+                        // Full-range signed values keep the i64 intermediates
+                        // and the final narrowing busy.
+                        let x = (i as i32)
+                            .wrapping_mul(-1_640_531_535_i32)
+                            .wrapping_add(plane * 7);
+                        x.rotate_left((i % 31) as u32)
+                    })
+                    .collect()
+            })
+            .collect();
+        // kind 6 (YCoCg) is the most involved of the seven transforms.
+        let transform = |a: i64, b: i64, c: i64| {
+            let tmp = a - (c >> 1);
+            let e = c + tmp;
+            let f = tmp - (b >> 1);
+            (f + b, e, f)
+        };
+        let build = || -> [Channel; 3] {
+            [0, 1, 2]
+                .map(|plane| Channel::from_samples(spec, input[plane].clone()).expect("1024x300"))
+        };
+        let run = |channels: &mut [Channel; 3], workers: usize| {
+            let [c0, c1, c2] = channels;
+            apply_kind_bands(c0, c1, c2, height, workers, &transform).expect("well-formed");
+        };
+
+        let mut serial = build();
+        run(&mut serial, 1);
+        for workers in [2, 3, 7, 8] {
+            let mut threaded = build();
+            run(&mut threaded, workers);
+            for (got, want) in threaded.iter().zip(&serial) {
+                assert_eq!(got.samples(), want.samples(), "workers {workers}");
+            }
+        }
     }
 }

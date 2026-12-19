@@ -104,7 +104,7 @@ pub mod lz77;
 pub mod prefix;
 
 pub use ans::{AnsDistribution, AnsState};
-pub use decoder::SymbolDecoder;
+pub use decoder::{PlainAnsStream, SymbolDecoder};
 pub use dist::{ClusterMap, inverse_move_to_front, read_cluster_map};
 pub use encode::{
     CodingMode, ContextMap, ContextMapForm, EncoderPlan, EntropyTables, Histogram,

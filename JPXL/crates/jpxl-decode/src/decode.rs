@@ -1197,6 +1197,206 @@ fn frame_retained_bytes(frame: &DecodedFrame) -> u64 {
         .saturating_add(frame.name.len() as u64)
 }
 
+/// Outcome of attempting to decode a single still 8-bit RGB image directly
+/// into packed RGB8 row bands via [`try_decode_rgb8_bands`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRgb8Outcome {
+    /// The frame qualified for the fused row-band fast path and all rows were
+    /// delivered to the callback in order.
+    Streamed {
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+    },
+    /// The stream is valid JPEG XL but requires the general [`decode`] path
+    /// (e.g. animation, >8-bit, alpha/extra channels, ICC, HDR/non-sRGB,
+    /// orientation, patches/splines/noise, or subsampled chroma).
+    Fallback,
+}
+
+/// Attempts to decode a single-frame 8-bit sRGB JPEG XL stream directly into
+/// packed interleaved RGB8 row bands passed to
+/// `on_rows(width, height, y0, num_rows, rgb8)`, avoiding full-frame `f32` and
+/// `i32` plane allocations.
+///
+/// The emitted RGB8 bytes are bit-identical to decoding via [`decode`] and
+/// interleaving the 8-bit colour planes. When the stream does not qualify for
+/// the direct fast path, returns `Ok(Ok(StreamRgb8Outcome::Fallback))` without
+/// invoking `on_rows`.
+///
+/// # Errors
+///
+/// Returns `Err(DecodeError)` on malformed JPEG XL input or limit violations,
+/// and `Ok(Err(e))` if `on_rows` returns an error.
+pub fn try_decode_rgb8_bands<E>(
+    data: &[u8],
+    limits: &Limits,
+    mut on_rows: impl FnMut(u32, u32, u32, u32, &[u8]) -> std::result::Result<(), E>,
+) -> Result<std::result::Result<StreamRgb8Outcome, E>> {
+    try_decode_rgb8_bands_reusing(data, limits, |w, h, y0, rows, buf| {
+        on_rows(w, h, y0, rows, buf.as_slice())
+    })
+}
+
+/// Like [`try_decode_rgb8_bands`], but passes each band's packed RGB8 bytes as
+/// a `&mut Vec<u8>` whose length equals `num_rows * width * 3`. Callers that
+/// stream to an async writer may [`std::mem::swap`] it with a recycled buffer
+/// to avoid copying the output image.
+///
+/// # Errors
+///
+/// Returns `Err(DecodeError)` on malformed JPEG XL input or limit violations,
+/// and `Ok(Err(e))` if `on_rows` returns an error.
+pub fn try_decode_rgb8_bands_reusing<E>(
+    data: &[u8],
+    limits: &Limits,
+    mut on_rows: impl FnMut(u32, u32, u32, u32, &mut Vec<u8>) -> std::result::Result<(), E>,
+) -> Result<std::result::Result<StreamRgb8Outcome, E>> {
+    use crate::headers::colour::CustomTransferFunction;
+    use crate::headers::enums::{Primaries, TransferFunction, WhitePoint};
+
+    let mut guard = AllocGuard::new(limits);
+    let codestream: std::borrow::Cow<'_, [u8]> = if container::is_container(data) {
+        std::borrow::Cow::Owned(container::extract_codestream(data, &mut guard)?)
+    } else {
+        std::borrow::Cow::Borrowed(data)
+    };
+
+    let mut reader = BitReader::new(codestream.as_ref());
+    let headers = decode_image_headers_metered(&mut reader, limits, &mut guard)?;
+    let metadata = &headers.metadata;
+    if metadata.colour_encoding.want_icc
+        || metadata.preview.is_some()
+        || metadata.orientation != Orientation::Identity
+        || metadata.num_extra() != 0
+        || metadata.colour_encoding.is_grey()
+        || metadata.bit_depth.is_float()
+        || metadata.bit_depth.bits_per_sample() != 8
+    {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+
+    reader.zero_pad_to_byte()?;
+    let cursor = usize::try_from(reader.total_bits_read() / 8)
+        .map_err(|_| unsupported("a codestream larger than the address space", "18181-1 A.1"))?;
+
+    let rest = codestream
+        .as_ref()
+        .get(cursor..)
+        .ok_or_else(|| unsupported("a truncated frame", "18181-1 F.1"))?;
+    let mut frame_reader = BitReader::new(rest);
+    let header = read_frame_header(
+        &mut frame_reader,
+        metadata,
+        headers.width(),
+        headers.height(),
+        limits,
+        &mut guard,
+    )?;
+    if !header.is_last
+        || !header.is_normal_frame()
+        || header.have_crop
+        || header.upsampling != 1
+        || header.flags.use_lf_frame()
+    {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+    let geometry = FrameGeometry::from_header(
+        &header,
+        headers.width(),
+        headers.height(),
+        limits,
+        &mut guard,
+    )?;
+    if geometry.width() != headers.width()
+        || geometry.height() != headers.height()
+        || geometry.width() == 0
+        || geometry.height() == 0
+    {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+    let toc = read_toc(
+        &mut frame_reader,
+        geometry.num_sections(),
+        limits,
+        &mut guard,
+    )?;
+    let section_base = cursor
+        .checked_add(
+            usize::try_from(frame_reader.total_bits_read() / 8)
+                .map_err(|_| unsupported("an oversized TOC", "18181-1 F.3.3"))?,
+        )
+        .ok_or_else(|| unsupported("an oversized TOC", "18181-1 F.3.3"))?;
+    let total = usize::try_from(toc.total_size())
+        .map_err(|_| unsupported("an oversized frame", "18181-1 F.3.3"))?;
+    if section_base
+        .checked_add(total)
+        .is_none_or(|end| end > codestream.len())
+    {
+        return Err(unsupported(
+            "a frame that overruns the codestream",
+            "18181-1 F.3.3",
+        ));
+    }
+
+    if header.encoding == Encoding::VarDct {
+        let (hshift, vshift) = crate::vardct::lf::jpeg_upsampling_shifts(header.jpeg_upsampling);
+        let ce = &metadata.colour_encoding;
+        let eligible = header.passes.num_passes == 1
+            && !geometry.is_single_section()
+            && hshift == [0; 3]
+            && vshift == [0; 3]
+            && !header.flags.patches()
+            && !header.flags.splines()
+            && !header.flags.noise()
+            && metadata.xyb_encoded
+            && ce.white_point == WhitePoint::KD65
+            && ce.primaries == Primaries::KSrgb
+            && ce.tf == CustomTransferFunction::Enumerated(TransferFunction::KSrgb);
+        if !eligible {
+            return Ok(Ok(StreamRgb8Outcome::Fallback));
+        }
+        return decode_vardct_rgb8_bands(
+            codestream.as_ref(),
+            section_base,
+            &toc,
+            &geometry,
+            &header,
+            &headers,
+            &mut guard,
+            &mut on_rows,
+        );
+    }
+
+    if header.encoding == Encoding::Modular {
+        let eligible = header.passes.num_passes == 1
+            && !geometry.is_single_section()
+            && !metadata.xyb_encoded
+            && !header.do_ycbcr
+            && !header.flags.patches()
+            && !header.flags.splines()
+            && !header.flags.noise()
+            && !header.restoration_filter.gab
+            && header.restoration_filter.epf.iters == 0;
+        if !eligible {
+            return Ok(Ok(StreamRgb8Outcome::Fallback));
+        }
+        return decode_modular_rgb8_bands(
+            codestream.as_ref(),
+            section_base,
+            &toc,
+            &geometry,
+            &header,
+            &headers,
+            &mut guard,
+            &mut on_rows,
+        );
+    }
+
+    Ok(Ok(StreamRgb8Outcome::Fallback))
+}
+
 /// Decodes a single still JPEG XL image (strict: rejects animations or
 /// multi-page codestreams with [`DecodeError::MultipleFrames`]).
 ///
@@ -3710,6 +3910,14 @@ struct GroupSection {
 /// frame's channel shapes, which group decoding never changes, so it is
 /// computed up front.
 ///
+/// The workers are spawned once, outside the wave loop, and stay alive for
+/// every wave (the gather/scatter pool in [`scatter_groups`] is per wave and
+/// unchanged). Each worker owns one job channel and one result channel, and
+/// a wave sends at most one job per worker channel, so a worker can never be
+/// awaited for a job it was not given. Jobs carry the group by reference
+/// into `sections` (which outlives the scope) and own their spec vector, so
+/// nothing borrows a wave-local layout.
+///
 /// The allocation guard is cumulative, so the workers cannot share it. Each
 /// gets a private budget of `remaining / wave` (keeping the wave's combined
 /// peak within what the guard has left), and its charge is replayed into the
@@ -3734,18 +3942,59 @@ fn decode_group_sections_threaded(
     options: &ModularOptions,
     guard: &mut AllocGuard,
 ) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if sections.is_empty() {
+        return Ok(());
+    }
+    let layouts: Vec<GroupLayout> = sections
+        .iter()
+        .map(|job| group_channel_layout(partial, selected, job.rect))
+        .collect();
     let workers = crate::parallel::worker_count(sections.len(), 1).max(1);
-    for wave in sections.chunks(workers) {
-        let layouts: Vec<GroupLayout> = wave
-            .iter()
-            .map(|job| group_channel_layout(partial, selected, job.rect))
-            .collect();
-        let share = guard.remaining() / u64::try_from(wave.len()).unwrap_or(u64::MAX).max(1);
-        let mut slots: Vec<Option<(Result<Option<ModularImage>>, u64)>> =
-            (0..wave.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            for ((slot, job), (specs, _)) in slots.iter_mut().zip(wave).zip(&layouts) {
-                scope.spawn(move || {
+    if workers <= 1 {
+        for (job, layout) in sections.iter().zip(&layouts) {
+            if let Some(decoded) = decode_group_image(
+                codestream,
+                base,
+                toc,
+                job,
+                &layout.0,
+                global_tree,
+                options,
+                guard,
+            )? {
+                scatter_group_channels(partial, selected, &layout.1, decoded);
+            }
+        }
+        return Ok(());
+    }
+
+    // Dynamic work-stealing across all groups with a bounded in-flight window
+    // (`max_queued = workers * 2`) so no worker sits idle at wave barriers and
+    // peak memory stays tightly bounded within `guard.remaining()`.
+    let max_queued = workers * 2;
+    let max_live = workers.saturating_add(max_queued);
+    let share = guard.remaining() / u64::try_from(max_live).unwrap_or(u64::MAX).max(1);
+    let next_idx = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let mut next_commit = 0usize;
+
+    std::thread::scope(|scope| {
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<GroupOutcome>(max_queued);
+        let layouts_ref = &layouts;
+        let next_ref = &next_idx;
+        let stop_ref = &stop;
+
+        for _ in 0..workers {
+            let tx = out_tx.clone();
+            scope.spawn(move || {
+                while !stop_ref.load(Ordering::Acquire) {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let (Some(job), Some(layout)) = (sections.get(index), layouts_ref.get(index))
+                    else {
+                        break;
+                    };
                     let mut budget = AllocGuard::new(&Limits {
                         max_alloc_bytes: share,
                         ..Limits::relaxed()
@@ -3755,35 +4004,78 @@ fn decode_group_sections_threaded(
                         base,
                         toc,
                         job,
-                        specs,
+                        &layout.0,
                         global_tree,
                         options,
                         &mut budget,
                     );
-                    *slot = Some((decoded, budget.charged()));
-                });
-            }
-        });
-        for ((slot, job), (specs, origins)) in slots.iter_mut().zip(wave).zip(layouts) {
-            let decoded = match slot.take() {
-                Some((Ok(decoded), charged)) if charged <= guard.remaining() => {
-                    guard.charge(charged)?;
-                    decoded
+                    if tx.send((index, decoded, budget.charged())).is_err() {
+                        break;
+                    }
                 }
-                _ => decode_group_image(
-                    codestream,
-                    base,
-                    toc,
-                    job,
-                    &specs,
-                    global_tree,
-                    options,
-                    guard,
-                )?,
+            });
+        }
+        drop(out_tx);
+
+        let mut pending: Vec<Option<(Result<Option<ModularImage>>, u64)>> =
+            (0..sections.len()).map(|_| None).collect();
+        while next_commit < sections.len() {
+            let Ok((index, decoded, charged)) = out_rx.recv() else {
+                break;
             };
-            if let Some(decoded) = decoded {
-                scatter_group_channels(partial, selected, &origins, decoded);
+            if let Some(slot) = pending.get_mut(index) {
+                *slot = Some((decoded, charged));
             }
+            while next_commit < sections.len() {
+                let Some(slot) = pending.get_mut(next_commit) else {
+                    break;
+                };
+                if slot.is_none() {
+                    break;
+                }
+                match slot.take() {
+                    Some((Ok(decoded), charged)) if charged <= guard.remaining() => {
+                        if guard.charge(charged).is_err() {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        if let (Some(img), Some((_, origins))) = (decoded, layouts.get(next_commit))
+                        {
+                            scatter_group_channels(partial, selected, origins, img);
+                        }
+                        next_commit += 1;
+                    }
+                    _ => {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        // Drop receiver and uncharged buffered images before the scope joins
+        // workers, so serial fallback below sees a clean allocation peak.
+        drop(out_rx);
+        pending.clear();
+    });
+
+    // Any group from `next_commit` onwards (e.g. a worker error or tight-budget
+    // overflow) is replayed serially against the real guard for exact error
+    // semantics.
+    for (job, layout) in sections.iter().zip(&layouts).skip(next_commit) {
+        if let Some(decoded) = decode_group_image(
+            codestream,
+            base,
+            toc,
+            job,
+            &layout.0,
+            global_tree,
+            options,
+            guard,
+        )? {
+            scatter_group_channels(partial, selected, &layout.1, decoded);
         }
     }
     Ok(())
@@ -3827,6 +4119,9 @@ fn decode_group_image(
 
 /// One group's channel shapes and their origins in the frame-wide channels.
 type GroupLayout = (Vec<ChannelSpec>, Vec<(u32, u32)>);
+
+/// One worker's result: the group index it decoded, the outcome and the charge.
+type GroupOutcome = (usize, Result<Option<ModularImage>>, u64);
 
 /// G.2.3 / G.4.2: the shapes one group decodes its selected channels into,
 /// and where each lands in the frame-wide channel.
@@ -4019,11 +4314,21 @@ fn assemble(
                 .get(index - num_colour)
                 .map_or(8, |info| info.bit_depth.bits_per_sample())
         };
+        let (width, height) = (channel.width(), channel.height());
+        // Move the samples out of the channel instead of copying them: the
+        // channel is dead after this loop. The exact-length check keeps the
+        // old copying behaviour for any channel that is not exactly
+        // `width * height` samples.
+        let samples = if channel.samples().len() as u64 == u64::from(width) * u64::from(height) {
+            channel.into_samples()
+        } else {
+            channel.samples().to_vec()
+        };
         planes.push(Plane {
-            width: channel.width(),
-            height: channel.height(),
+            width,
+            height,
             bits_per_sample: bits,
-            samples: channel.samples().to_vec(),
+            samples,
         });
     }
 
@@ -5521,6 +5826,1685 @@ fn decode_vardct_frame(
     Ok((assemble_float(planes, extra, metadata, geometry)?, pre_ct))
 }
 
+/// Renders one non-subsampled VarDCT group directly into a group-sized
+/// `[X, Y, B]` tile (`tile_w * tile_h` samples per channel).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fuses I.4 HF decode with per-varblock rendering directly into a reusable group tile"
+)]
+fn decode_and_render_group_into_tile(
+    group: u64,
+    lf_index: u64,
+    reader: &mut BitReader<'_>,
+    job_params: &crate::vardct::hf_coeff::HfGroupParams,
+    varblocks: &[crate::vardct::hf_coeff::HfVarblock],
+    orders: &crate::vardct::order::OrderLookup<'_>,
+    entropy: &mut crate::vardct::hf_coeff::HfEntropy<'_>,
+    model: &crate::vardct::block_ctx::HfBlockContext,
+    geometry: &FrameGeometry,
+    lf_groups: &[LfGroupState],
+    dequant: &crate::vardct::render::HfDequantParams<'_>,
+    hf_scratch: &mut crate::vardct::hf_coeff::HfDecodeScratch,
+    render_scratch: &mut crate::vardct::render::VarblockRenderScratch,
+    tile: &mut [Vec<f32>; 3],
+    budget: &mut AllocGuard,
+) -> Result<(usize, usize)> {
+    let rect = geometry
+        .group_rect(group)
+        .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+    let lf_rect = geometry
+        .lf_group_rect(lf_index)
+        .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+    let lf_state = lf_groups
+        .get(usize::try_from(lf_index).unwrap_or(usize::MAX))
+        .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+    let origin_bx = (rect.x0 - lf_rect.x0) / 8;
+    let origin_by = (rect.y0 - lf_rect.y0) / 8;
+    let tile_w = rect.width as usize;
+    let tile_h = rect.height as usize;
+    let tile_len = tile_w.saturating_mul(tile_h);
+    for plane in tile.iter_mut() {
+        if plane.len() < tile_len {
+            plane.resize(tile_len, 0.0);
+        }
+    }
+
+    crate::vardct::hf_coeff::decode_and_render_hf_group_single_pass(
+        reader,
+        job_params,
+        varblocks,
+        orders,
+        entropy,
+        model,
+        dequant,
+        origin_bx,
+        origin_by,
+        [&lf_state.lf.x, &lf_state.lf.y, &lf_state.lf.b],
+        |px, py| lf_state.cfl.at_pixel(px, py),
+        hf_scratch,
+        render_scratch,
+        budget,
+        |vb, samples| {
+            let lx = (vb.bx * 8) as usize;
+            let ly = (vb.by * 8) as usize;
+            for (c, block) in samples.iter().enumerate() {
+                let Some(dst_plane) = tile.get_mut(c) else {
+                    continue;
+                };
+                let stride = block.cols();
+                let copy_rows = block.rows().min(tile_h.saturating_sub(ly));
+                let copy_cols = stride.min(tile_w.saturating_sub(lx));
+                let src_slice = block.as_slice();
+                if copy_cols == 8
+                    && stride == 8
+                    && copy_rows == 8
+                    && src_slice.len() >= 64
+                    && (ly + 7) * tile_w + lx + 8 <= dst_plane.len()
+                {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "src_slice >= 64 and dst_plane >= (ly + 7) * tile_w + lx + 8 verified above"
+                    )]
+                    for r in 0..8 {
+                        let s = r * 8;
+                        let d = (ly + r) * tile_w + lx;
+                        dst_plane[d..d + 8].copy_from_slice(&src_slice[s..s + 8]);
+                    }
+                } else {
+                    for r in 0..copy_rows {
+                        let src_start = r * stride;
+                        let dst_start = (ly + r) * tile_w + lx;
+                        if let (Some(src), Some(dst)) = (
+                            src_slice.get(src_start..src_start + copy_cols),
+                            dst_plane.get_mut(dst_start..dst_start + copy_cols),
+                        ) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok((tile_w, tile_h))
+}
+
+/// Fused zero-barrier row-band VarDCT decoder emitting packed 8-bit sRGB row
+/// bands directly into `on_rows`, overlapping `LfGroup`, `HfGlobal`, and
+/// buffer setup across workers and running Phase A + halo copy + Phase B +
+/// zero-copy band emit with no `Barrier` stalls.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "self-contained fused group-row VarDCT pipeline mirroring decode_vardct_frame"
+)]
+fn decode_vardct_rgb8_bands<E>(
+    codestream: &[u8],
+    base: usize,
+    toc: &Toc,
+    geometry: &FrameGeometry,
+    header: &FrameHeader,
+    headers: &ImageHeaders,
+    guard: &mut AllocGuard,
+    on_rows: &mut impl FnMut(u32, u32, u32, u32, &mut Vec<u8>) -> std::result::Result<(), E>,
+) -> Result<std::result::Result<StreamRgb8Outcome, E>> {
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, RwLock};
+
+    use crate::frame::epf::{EpfScratch, epf_step_tile_windowed_with_scratch};
+    use crate::frame::gaborish::{GaborKernel, gaborish_tile_windowed};
+    use crate::vardct::cfl::CflFactors;
+    use crate::vardct::dequant_matrix::{
+        HfGlobalParams, RawMatrixContext, read_hf_global_params_with,
+    };
+    use crate::vardct::hf_coeff::{HfEntropy, HfGroupParams, HfPasses, HfVarblock, read_hf_passes};
+    use crate::vardct::hf_meta::{place_varblocks, read_hf_metadata};
+    use crate::vardct::lf::{dequantize_lf, read_lf_quant};
+    use crate::vardct::quantizer::{read_lf_channel_dequantization, read_lf_global_vardct};
+    use crate::vardct::render;
+
+    let metadata = &headers.metadata;
+    check_supported_vardct(header, metadata)?;
+
+    let filter = &header.restoration_filter;
+    let gab_kernels: Option<[GaborKernel; 3]> = if filter.gab {
+        Some([
+            GaborKernel::new(
+                filter.gab_weights.weight1.first().copied().unwrap_or(0.0),
+                filter.gab_weights.weight2.first().copied().unwrap_or(0.0),
+            )?,
+            GaborKernel::new(
+                filter.gab_weights.weight1.get(1).copied().unwrap_or(0.0),
+                filter.gab_weights.weight2.get(1).copied().unwrap_or(0.0),
+            )?,
+            GaborKernel::new(
+                filter.gab_weights.weight1.get(2).copied().unwrap_or(0.0),
+                filter.gab_weights.weight2.get(2).copied().unwrap_or(0.0),
+            )?,
+        ])
+    } else {
+        None
+    };
+    let epf_steps = crate::frame::epf_steps(filter.epf.iters);
+    let r_gab: usize = usize::from(filter.gab);
+    let r_epf: usize = epf_steps.iter().map(|s| s.read_margin()).sum();
+    let halo = r_gab + r_epf;
+
+    let gdim = geometry.group_dim() as usize;
+    let width = geometry.width() as usize;
+    let height = geometry.height() as usize;
+    let groups_x = width.div_ceil(gdim);
+    let groups_y = height.div_ceil(gdim);
+    if groups_y > 1 && gdim <= 2 * halo {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+
+    let modular_options = ModularOptions {
+        stream_index: 0,
+        bits_per_sample: metadata.bit_depth.bits_per_sample(),
+        ..ModularOptions::level10()
+    };
+
+    // ---- 1. LfGlobal (section 0; no patches/splines/noise/extra channels) ---
+    let (lf_dequant, vardct, global_tree) = {
+        let mut reader = BitReader::new(section_slice(codestream, base, toc, 0)?);
+        let lf_dequant = read_lf_channel_dequantization(&mut reader)?;
+        let vardct = read_lf_global_vardct(&mut reader, guard)?;
+        let have_global_tree = reader.read_bool()?;
+        let global_tree = if have_global_tree {
+            Some(read_global_tree(&mut reader, &modular_options, guard)?)
+        } else {
+            None
+        };
+        (lf_dequant, vardct, global_tree)
+    };
+    let multipliers = vardct.quantizer.lf_multipliers(&lf_dequant);
+    let smoothing = header.flags.adaptive_lf_smoothing();
+
+    // ---- 2. Overlap LfGroups + HfGlobal + DequantMatrixCache + band alloc ---
+    const STRIP_ROWS: usize = 32;
+    let num_lf_groups = geometry.num_lf_groups();
+    let num_lf_usize = usize::try_from(num_lf_groups)
+        .map_err(|_| unsupported("an oversized LF group grid", "18181-1 G.2"))?;
+    let num_groups = geometry.num_groups();
+    let num_groups_usize = usize::try_from(num_groups)
+        .map_err(|_| unsupported("an oversized group grid", "18181-1 G.4"))?;
+
+    let raw_cap_rows = gdim.min(height) + 2 * halo;
+    let raw_plane_len = raw_cap_rows
+        .checked_mul(width)
+        .ok_or_else(|| DecodeError::out_of_range("row-band area", "I.9", raw_cap_rows as u64))?;
+    let raw_slots = if groups_y > 1 { 2 } else { 1 };
+    let max_out_rows = gdim + halo;
+    let max_strips = max_out_rows.div_ceil(STRIP_ROWS).max(1);
+    let strip_bytes = STRIP_ROWS
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| DecodeError::out_of_range("rgb8 strip size", "L.2", width as u64))?;
+    let ring_count = if groups_y > 1 { 2 } else { 1 };
+
+    // Pre-charge band and strip buffers on the main guard so worker allocations
+    // remain strictly metered.
+    guard.charge((raw_plane_len as u64).saturating_mul(12 * raw_slots as u64))?;
+    guard.charge(
+        (ring_count as u64)
+            .saturating_mul(max_strips as u64)
+            .saturating_mul(strip_bytes as u64),
+    )?;
+    let mut sigma_planes = render::SigmaPlanes::zeros(geometry.width(), geometry.height(), guard)?;
+
+    type LfSetupOutcome = (Result<LfGroupState>, u64);
+    type HfSetupOutcome = (Result<(HfGlobalParams, HfPasses)>, u64);
+    type BandAllocBundle = ([RwLock<[Vec<f32>; 3]>; 2], Vec<Vec<Mutex<Vec<u8>>>>);
+
+    let lf_slots: Vec<Mutex<Option<LfSetupOutcome>>> =
+        (0..num_lf_usize).map(|_| Mutex::new(None)).collect();
+    let hf_global_slot: Mutex<Option<HfSetupOutcome>> = Mutex::new(None);
+    let alloc_slot: Mutex<Option<BandAllocBundle>> = Mutex::new(None);
+
+    // Task layout: 0 = HfGlobal + DequantMatrixCache, 1..=num_lf = LfGroups,
+    // num_lf + 1 = raw_bands + strip_rings allocation.
+    let total_setup_tasks = num_lf_usize + 2;
+    let next_setup = AtomicUsize::new(0);
+    let setup_workers = crate::parallel::worker_count(total_setup_tasks, 1).max(1);
+    let guard_snapshot = *guard;
+    let global_tree_ref = global_tree.as_ref();
+    let vardct_ref = &vardct;
+
+    std::thread::scope(|scope| {
+        for _ in 0..setup_workers {
+            scope.spawn(|| {
+                let mut budget = guard_snapshot;
+                loop {
+                    let task = next_setup.fetch_add(1, Ordering::Relaxed);
+                    if task >= total_setup_tasks {
+                        break;
+                    }
+                    if task == 0 {
+                        let before = budget.charged();
+                        let res = (|| -> Result<(HfGlobalParams, HfPasses)> {
+                            let mut owned = BitReader::new(section_slice(
+                                codestream,
+                                base,
+                                toc,
+                                usize::try_from(1 + num_lf_groups).unwrap_or(0),
+                            )?);
+                            let raw_ctx = RawMatrixContext {
+                                options: modular_options,
+                                tree_source: tree_source(global_tree_ref, true),
+                                geometry,
+                            };
+                            let params = read_hf_global_params_with(
+                                &mut owned,
+                                num_groups,
+                                Some(&raw_ctx),
+                                &mut budget,
+                            )?;
+                            let passes = read_hf_passes(
+                                &mut owned,
+                                header.passes.num_passes,
+                                vardct_ref.hf_block_ctx.nb_block_ctx(),
+                                params.num_hf_presets,
+                                &mut budget,
+                            )?;
+                            Ok((params, passes))
+                        })();
+                        let charged = budget.charged().saturating_sub(before);
+                        if let Ok(mut s) = hf_global_slot.lock() {
+                            *s = Some((res, charged));
+                        }
+                    } else if task <= num_lf_usize {
+                        let lf_i = task - 1;
+                        let before = budget.charged();
+                        let res = (|| -> Result<LfGroupState> {
+                            let lf_index = lf_i as u64;
+                            let rect = geometry.lf_group_rect(lf_index).ok_or_else(|| {
+                                unsupported("an LF group index past the grid", "18181-1 G.2")
+                            })?;
+                            let mut reader =
+                                BitReader::new(section_slice(codestream, base, toc, 1 + lf_i)?);
+                            let mut options = ModularOptions {
+                                stream_index: stream_index_of::lf_coefficients(geometry, lf_index)?,
+                                ..modular_options
+                            };
+                            let quant = read_lf_quant(
+                                &mut reader,
+                                rect.width,
+                                rect.height,
+                                header.jpeg_upsampling,
+                                &options,
+                                tree_source(global_tree_ref, true),
+                                &mut budget,
+                            )?;
+                            options.stream_index =
+                                stream_index_of::hf_metadata(geometry, lf_index)?;
+                            let meta = read_hf_metadata(
+                                &mut reader,
+                                rect.width,
+                                rect.height,
+                                &options,
+                                tree_source(global_tree_ref, true),
+                                &mut budget,
+                            )?;
+                            let placements = place_varblocks(
+                                &meta.block_info,
+                                rect.width.div_ceil(8),
+                                rect.height.div_ceil(8),
+                            )?;
+                            let lf = dequantize_lf(
+                                &quant,
+                                &multipliers,
+                                &vardct_ref.lf_chan_corr,
+                                false,
+                                false,
+                            )?;
+                            Ok(LfGroupState {
+                                quant: Some(quant),
+                                lf,
+                                sharpness: meta.sharpness,
+                                cfl: CflFactors::for_hf(
+                                    &vardct_ref.lf_chan_corr,
+                                    meta.x_from_y,
+                                    meta.b_from_y,
+                                ),
+                                placements,
+                            })
+                        })();
+                        let charged = budget.charged().saturating_sub(before);
+                        if let Some(slot) = lf_slots.get(lf_i)
+                            && let Ok(mut s) = slot.lock()
+                        {
+                            *s = Some((res, charged));
+                        }
+                    } else {
+                        let raw_bands: [RwLock<[Vec<f32>; 3]>; 2] = [
+                            RwLock::new([
+                                vec![0.0f32; raw_plane_len],
+                                vec![0.0f32; raw_plane_len],
+                                vec![0.0f32; raw_plane_len],
+                            ]),
+                            RwLock::new(if raw_slots == 2 {
+                                [
+                                    vec![0.0f32; raw_plane_len],
+                                    vec![0.0f32; raw_plane_len],
+                                    vec![0.0f32; raw_plane_len],
+                                ]
+                            } else {
+                                [Vec::new(), Vec::new(), Vec::new()]
+                            }),
+                        ];
+                        let strip_rings: Vec<Vec<Mutex<Vec<u8>>>> = (0..ring_count)
+                            .map(|_| {
+                                (0..max_strips)
+                                    .map(|_| Mutex::new(vec![0u8; strip_bytes]))
+                                    .collect()
+                            })
+                            .collect();
+                        if let Ok(mut s) = alloc_slot.lock() {
+                            *s = Some((raw_bands, strip_rings));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    drop(global_tree);
+
+    let mut lf_groups: Vec<LfGroupState> = Vec::with_capacity(num_lf_usize);
+    for slot in lf_slots {
+        let (res, charged) = slot.into_inner().ok().flatten().unwrap_or_else(|| {
+            (
+                Err(unsupported("an LF group no worker decoded", "18181-1 G.2")),
+                0,
+            )
+        });
+        guard.charge(charged)?;
+        lf_groups.push(res?);
+    }
+    let (hf_res, hf_charged) = hf_global_slot
+        .into_inner()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            (
+                Err(unsupported("HfGlobal no worker decoded", "18181-1 G.3")),
+                0,
+            )
+        });
+    guard.charge(hf_charged)?;
+    let (hf_params, mut passes) = hf_res?;
+    let matrix_cache = render::DequantMatrixCache::new(&hf_params.matrices);
+    let (raw_bands, strip_rings) = alloc_slot
+        .into_inner()
+        .ok()
+        .flatten()
+        .ok_or_else(|| unsupported("band allocation did not complete", "18181-1 I.9"))?;
+
+    let dequant = render::HfDequantParams {
+        matrices: &matrix_cache,
+        quant_bias: opsin(metadata).quant_bias,
+        quant_bias_numerator: opsin(metadata).quant_bias_numerator,
+        global_scale: vardct.quantizer.global_scale,
+        x_qm_scale: header.x_qm_scale,
+        b_qm_scale: header.b_qm_scale,
+    };
+
+    // Prepare optional LF smoothing buffers before entering the unified
+    // post-setup scope so smoothing row bands and per-LF-group varblock
+    // bucketing + sigma calculation share a single 4-worker thread pool.
+    let mut smooth_planes = if smoothing {
+        let gathered = gather_lf_frame(&lf_groups, geometry, guard)?;
+        let out_planes = [
+            gathered[0].samples.clone(),
+            gathered[1].samples.clone(),
+            gathered[2].samples.clone(),
+        ];
+        Some((gathered, out_planes))
+    } else {
+        None
+    };
+
+    type LfPostOutcome = (
+        Vec<(usize, Vec<HfVarblock>)>,
+        bool,
+        Option<(usize, usize, usize, usize, Vec<f32>, Vec<f32>)>,
+    );
+    let post_slots: Vec<Mutex<Option<Result<LfPostOutcome>>>> =
+        (0..num_lf_usize).map(|_| Mutex::new(None)).collect();
+    let group_dim_u32 = geometry.group_dim();
+    let groups_x_u32 = geometry.width().div_ceil(group_dim_u32);
+    let want_sigma = filter.epf.iters > 0;
+    let lf_ref: &[LfGroupState] = &lf_groups;
+    let dequant_ref = &dequant;
+    let next_post = AtomicUsize::new(0);
+    let post_workers = crate::parallel::worker_count(num_lf_usize.max(4), 1).max(1);
+    let mult_arr = [multipliers.x(), multipliers.y(), multipliers.b()];
+
+    let run_post_lf = |lf_i: usize| -> Result<LfPostOutcome> {
+        let state = lf_ref
+            .get(lf_i)
+            .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+        let lf_rect = geometry
+            .lf_group_rect(lf_i as u64)
+            .ok_or_else(|| unsupported("an LF group index past the grid", "18181-1 G.2"))?;
+        let gx0 = (lf_rect.x0 / group_dim_u32) as usize;
+        let gy0 = (lf_rect.y0 / group_dim_u32) as usize;
+        let lgx = (lf_rect.width.div_ceil(group_dim_u32)) as usize;
+        let lgy = (lf_rect.height.div_ceil(group_dim_u32)) as usize;
+        let local_count = lgx.saturating_mul(lgy);
+        let mut local_buckets: Vec<Vec<HfVarblock>> =
+            (0..local_count).map(|_| Vec::new()).collect();
+        let mut overflow = false;
+
+        let ox = (lf_rect.x0 / 8) as usize;
+        let oy = (lf_rect.y0 / 8) as usize;
+        let lf_bw = lf_rect.width.div_ceil(8) as usize;
+        let lf_bh = lf_rect.height.div_ceil(8) as usize;
+        let mut sig_sub = if want_sigma {
+            vec![0.0f32; lf_bw.saturating_mul(lf_bh)]
+        } else {
+            Vec::new()
+        };
+        let mut skip_sub = if want_sigma {
+            vec![0.0f32; lf_bw.saturating_mul(lf_bh)]
+        } else {
+            Vec::new()
+        };
+
+        for p in &state.placements {
+            let (x, y) = (p.position.bx(), p.position.by());
+            let (rows, cols) = p.transform.block_dims();
+            let gx_u32 = (lf_rect.x0 + x * 8) / group_dim_u32;
+            let gy_u32 = (lf_rect.y0 + y * 8) / group_dim_u32;
+            let gx = gx_u32 as usize;
+            let gy = gy_u32 as usize;
+            let origin_bx = (gx_u32 * group_dim_u32 - lf_rect.x0) / 8;
+            let origin_by = (gy_u32 * group_dim_u32 - lf_rect.y0) / 8;
+            let vbx = x - origin_bx;
+            let vby = y - origin_by;
+            if (vbx as usize + cols) * 8 > gdim || (vby as usize + rows) * 8 > gdim {
+                overflow = true;
+            }
+            let local_idx = (gy.saturating_sub(gy0)) * lgx + gx.saturating_sub(gx0);
+            if let Some(bucket) = local_buckets.get_mut(local_idx) {
+                bucket.push(HfVarblock {
+                    bx: vbx,
+                    by: vby,
+                    transform: p.transform,
+                    hf_mul: p.hf_mul,
+                    qdc: state
+                        .quant
+                        .as_ref()
+                        .map_or([0; 3], |q| [q.x.get(x, y), q.y.get(x, y), q.b.get(x, y)]),
+                });
+            }
+
+            if want_sigma {
+                let vb_sigma = render::varblock_epf_sigma(
+                    dequant_ref,
+                    p.hf_mul,
+                    sharpness_at(&state.sharpness, x, y),
+                    filter,
+                )?;
+                if rows == 1 && cols == 1 {
+                    let idx = (y as usize) * lf_bw + (x as usize);
+                    if let (Some(ss), Some(sk)) = (sig_sub.get_mut(idx), skip_sub.get_mut(idx)) {
+                        *ss = vb_sigma;
+                        *sk = vb_sigma;
+                    }
+                } else {
+                    let (block_rows, block_cols) = (small(rows), small(cols));
+                    for dy in 0..block_rows {
+                        let row_off = ((y + dy) as usize) * lf_bw;
+                        for dx in 0..block_cols {
+                            let s = if dx == 0 && dy == 0 {
+                                vb_sigma
+                            } else {
+                                render::varblock_epf_sigma(
+                                    dequant_ref,
+                                    p.hf_mul,
+                                    sharpness_at(&state.sharpness, x + dx, y + dy),
+                                    filter,
+                                )?
+                            };
+                            let idx = row_off + (x + dx) as usize;
+                            if let (Some(ss), Some(sk)) =
+                                (sig_sub.get_mut(idx), skip_sub.get_mut(idx))
+                            {
+                                *ss = s;
+                                *sk = vb_sigma;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut mapped = Vec::with_capacity(local_count);
+        for (li, bucket) in local_buckets.into_iter().enumerate() {
+            if !bucket.is_empty() {
+                let gx = gx0 + (li % lgx);
+                let gy = gy0 + (li / lgx);
+                let group_idx = gy * (groups_x_u32 as usize) + gx;
+                mapped.push((group_idx, bucket));
+            }
+        }
+        let sigma_opt = if want_sigma {
+            Some((ox, oy, lf_bw, lf_bh, sig_sub, skip_sub))
+        } else {
+            None
+        };
+        Ok((mapped, overflow, sigma_opt))
+    };
+
+    let drain_post_lf = || {
+        loop {
+            let lf_i = next_post.fetch_add(1, Ordering::Relaxed);
+            if lf_i >= num_lf_usize {
+                break;
+            }
+            let res = run_post_lf(lf_i);
+            if let Some(slot) = post_slots.get(lf_i)
+                && let Ok(mut s) = slot.lock()
+            {
+                *s = Some(res);
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let mut spawned = 0usize;
+        if let Some((ref gathered, ref mut out_planes)) = smooth_planes {
+            let lf_w = gathered[0].width as usize;
+            let lf_h = gathered[0].height as usize;
+            if lf_w >= 3 && lf_h >= 3 {
+                let interior_rows = lf_h - 2;
+                let smooth_bands = post_workers.min(interior_rows);
+                let band_rows = interior_rows.div_ceil(smooth_bands);
+                let chunk_elems = band_rows * lf_w;
+                let inner_start = lf_w;
+                let inner_end = (lf_h - 1) * lf_w;
+                let [ox_all, oy_all, ob_all] = out_planes;
+                if let (Some(ox_in), Some(oy_in), Some(ob_in)) = (
+                    ox_all.get_mut(inner_start..inner_end),
+                    oy_all.get_mut(inner_start..inner_end),
+                    ob_all.get_mut(inner_start..inner_end),
+                ) {
+                    let gx = gathered[0].samples.as_slice();
+                    let gy = gathered[1].samples.as_slice();
+                    let gb = gathered[2].samples.as_slice();
+                    let drain_ref = &drain_post_lf;
+                    for (i, ((ox_c, oy_c), ob_c)) in ox_in
+                        .chunks_mut(chunk_elems)
+                        .zip(oy_in.chunks_mut(chunk_elems))
+                        .zip(ob_in.chunks_mut(chunk_elems))
+                        .enumerate()
+                    {
+                        let y_start = 1 + i * band_rows;
+                        spawned += 1;
+                        scope.spawn(move || {
+                            jpxl_core::lf_smoothing::adaptive_smooth_lf_band(
+                                gx, gy, gb, lf_w, y_start, ox_c, oy_c, ob_c, mult_arr,
+                            );
+                            drain_ref();
+                        });
+                    }
+                }
+            }
+        }
+        let extra_workers = post_workers.min(num_lf_usize).saturating_sub(spawned);
+        let drain_ref = &drain_post_lf;
+        for _ in 0..extra_workers {
+            scope.spawn(move || {
+                drain_ref();
+            });
+        }
+    });
+
+    if let Some((gathered, [ox, oy, ob])) = smooth_planes {
+        let w_lf = gathered[0].width;
+        let h_lf = gathered[0].height;
+        let smoothed = [
+            crate::vardct::lf::DequantPlane {
+                width: w_lf,
+                height: h_lf,
+                samples: ox,
+            },
+            crate::vardct::lf::DequantPlane {
+                width: w_lf,
+                height: h_lf,
+                samples: oy,
+            },
+            crate::vardct::lf::DequantPlane {
+                width: w_lf,
+                height: h_lf,
+                samples: ob,
+            },
+        ];
+        scatter_lf_frame(&mut lf_groups, geometry, &smoothed)?;
+    }
+
+    let mut group_varblocks: Vec<Vec<HfVarblock>> = vec![Vec::new(); num_groups_usize];
+    for slot in post_slots {
+        let res = slot
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Err(unsupported("LF post-setup missing", "18181-1 G.2")))?;
+        let (mapped, overflow, sigma_opt) = res;
+        if overflow {
+            return Ok(Ok(StreamRgb8Outcome::Fallback));
+        }
+        for (group_idx, bucket) in mapped {
+            if let Some(dst) = group_varblocks.get_mut(group_idx) {
+                *dst = bucket;
+            }
+        }
+        if let Some((ox, oy, lf_bw, lf_bh, sig_sub, skip_sub)) = sigma_opt {
+            let copy_w = lf_bw.min(sigma_planes.blocks_x.saturating_sub(ox));
+            let copy_h = lf_bh.min(sigma_planes.blocks_y.saturating_sub(oy));
+            let bx_stride = sigma_planes.blocks_x;
+            for r in 0..copy_h {
+                let s_off = r * lf_bw;
+                let d_off = (oy + r) * bx_stride + ox;
+                if let (Some(src), Some(dst)) = (
+                    sig_sub.get(s_off..s_off + copy_w),
+                    sigma_planes.sigma.get_mut(d_off..d_off + copy_w),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                if let (Some(src), Some(dst)) = (
+                    skip_sub.get(s_off..s_off + copy_w),
+                    sigma_planes.varblock_sigma.get_mut(d_off..d_off + copy_w),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    }
+    let sig_field_opt = if filter.epf.iters > 0 {
+        Some(sigma_planes.field()?)
+    } else {
+        None
+    };
+
+    let lf_dim = geometry.group_dim() * 8;
+    let lf_groups_x = geometry.width().div_ceil(lf_dim);
+    let mut hf_jobs: Vec<(u64, HfGroupJob)> = Vec::with_capacity(num_groups_usize);
+    for group in 0..num_groups {
+        let rect = geometry
+            .group_rect(group)
+            .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+        let lf_index =
+            u64::from(rect.y0 / lf_dim) * u64::from(lf_groups_x) + u64::from(rect.x0 / lf_dim);
+        let blocks_w = rect.width.div_ceil(8);
+        let blocks_h = rect.height.div_ceil(8);
+        let section = 2 + num_lf_groups + group;
+        hf_jobs.push((
+            lf_index,
+            HfGroupJob {
+                rect,
+                section: usize::try_from(section).unwrap_or(0),
+                params: HfGroupParams {
+                    shift: header.passes.shift_for(0),
+                    blocks_w,
+                    blocks_h,
+                    num_hf_presets: hf_params.num_hf_presets,
+                    lf_idx_is_zero: false,
+                },
+                ec_options: modular_options,
+            },
+        ));
+    }
+
+    // Per-band geometry precomputed once for the zero-barrier dependency graph.
+    #[derive(Clone, Copy)]
+    struct BandGeom {
+        keep: usize,
+        raw_y0: usize,
+        raw_h: usize,
+        out_y0: usize,
+        out_y1: usize,
+        num_strips: usize,
+    }
+    let band_geoms: Vec<BandGeom> = (0..groups_y)
+        .map(|gy| {
+            let gy_y0 = gy * gdim;
+            let gy_y1 = (gy_y0 + gdim).min(height);
+            let keep = if gy == 0 { 0 } else { (2 * halo).min(gy_y0) };
+            let out_y0 = if gy == 0 {
+                0
+            } else {
+                gy_y0.saturating_sub(halo)
+            };
+            let out_y1 = if gy + 1 == groups_y {
+                height
+            } else {
+                gy_y1.saturating_sub(halo)
+            };
+            let out_rows = out_y1.saturating_sub(out_y0);
+            BandGeom {
+                keep,
+                raw_y0: gy_y0 - keep,
+                raw_h: keep + (gy_y1 - gy_y0),
+                out_y0,
+                out_y1,
+                num_strips: out_rows.div_ceil(STRIP_ROWS),
+            }
+        })
+        .collect();
+
+    let opsin_inv = opsin_inverse(metadata);
+    let (orders, histograms) = passes.split_pass(0)?;
+    let histograms_ref: &jpxl_entropy::SymbolDecoder = &*histograms;
+    let dims = PlaneDims::new(width, height);
+    let lf_states: &[LfGroupState] = &lf_groups;
+    let vb_buckets: &[Vec<HfVarblock>] = &group_varblocks;
+    let hf_jobs_ref: &[(u64, HfGroupJob)] = &hf_jobs;
+
+    type Rgb8RowCallback<'a, E> =
+        &'a mut dyn FnMut(u32, u32, u32, u32, &mut Vec<u8>) -> std::result::Result<(), E>;
+
+    let workers = crate::parallel::worker_count(groups_x.max(max_strips), 1).max(1);
+    let a_next: Vec<AtomicUsize> = (0..groups_y).map(|_| AtomicUsize::new(0)).collect();
+    let a_rem: Vec<AtomicUsize> = (0..groups_y).map(|_| AtomicUsize::new(groups_x)).collect();
+    let halo_state: Vec<AtomicU8> = (0..groups_y)
+        .map(|gy| AtomicU8::new(if gy == 0 || halo == 0 { 2 } else { 0 }))
+        .collect();
+    let b_next: Vec<AtomicUsize> = (0..groups_y).map(|_| AtomicUsize::new(0)).collect();
+    let b_rem: Vec<AtomicUsize> = band_geoms
+        .iter()
+        .map(|bg| AtomicUsize::new(bg.num_strips))
+        .collect();
+    let next_emit_gy = AtomicUsize::new(0);
+    let done_bands = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let total_charged = AtomicU64::new(0);
+    let first_error: Mutex<Option<(usize, DecodeError)>> = Mutex::new(None);
+    let loop_guard_snapshot = *guard;
+    let mut sink_err: Option<E> = None;
+
+    // ---- 3. Zero-barrier atomic VarDCT row-band pipeline --------------------
+    let run_worker = |worker_id: usize,
+                      mut on_rows_slot: Option<Rgb8RowCallback<'_, E>>,
+                      mut sink_err_slot: Option<&mut Option<E>>| {
+        let mut fallback_decoder = if histograms_ref.is_plain_ans() {
+            None
+        } else {
+            Some(histograms_ref.clone())
+        };
+        let mut hf_scratch = crate::vardct::hf_coeff::HfDecodeScratch::default();
+        let mut render_scratch = render::VarblockRenderScratch::new();
+        let mut epf_scratch = EpfScratch::default();
+        let mut tile: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut budget = loop_guard_snapshot;
+
+        const TILE_W: usize = 1024;
+        let max_strip_in_rows = STRIP_ROWS + 2 * halo;
+        let tile_cap_w = width.min(TILE_W + 2 * halo);
+        let scratch_len = if halo > 0 {
+            max_strip_in_rows.saturating_mul(tile_cap_w)
+        } else {
+            0
+        };
+        let mut buf_a: [Vec<f32>; 3] = [
+            vec![0.0f32; scratch_len],
+            vec![0.0f32; scratch_len],
+            vec![0.0f32; scratch_len],
+        ];
+        let mut buf_b: [Vec<f32>; 3] = [
+            vec![0.0f32; scratch_len],
+            vec![0.0f32; scratch_len],
+            vec![0.0f32; scratch_len],
+        ];
+
+        loop {
+            if abort.load(Ordering::Acquire) {
+                break;
+            }
+
+            // Worker 0 drains any completed bands via zero-copy `Vec<u8>` swap.
+            if worker_id == 0 {
+                while !abort.load(Ordering::Acquire) {
+                    let egy = next_emit_gy.load(Ordering::Acquire);
+                    if egy >= groups_y {
+                        break;
+                    }
+                    if b_rem
+                        .get(egy)
+                        .is_none_or(|r| r.load(Ordering::Acquire) != 0)
+                    {
+                        break;
+                    }
+                    if let (Some(bg), Some(ring)) =
+                        (band_geoms.get(egy), strip_rings.get(egy % ring_count))
+                    {
+                        for s in 0..bg.num_strips {
+                            let sy0 = bg.out_y0 + s * STRIP_ROWS;
+                            let sy1 = (sy0 + STRIP_ROWS).min(bg.out_y1);
+                            let sh = sy1 - sy0;
+                            if let Some(strip_mutex) = ring.get(s)
+                                && let Ok(mut strip_out) = strip_mutex.lock()
+                                && let Some(cb) = on_rows_slot.as_deref_mut()
+                                && let Err(e) = cb(
+                                    geometry.width(),
+                                    geometry.height(),
+                                    u32::try_from(sy0).unwrap_or(u32::MAX),
+                                    u32::try_from(sh).unwrap_or(u32::MAX),
+                                    &mut strip_out,
+                                )
+                            {
+                                if let Some(se) = sink_err_slot.as_deref_mut() {
+                                    *se = Some(e);
+                                }
+                                abort.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                    next_emit_gy.store(egy + 1, Ordering::Release);
+                }
+                if abort.load(Ordering::Acquire) || next_emit_gy.load(Ordering::Acquire) >= groups_y
+                {
+                    break;
+                }
+            } else if done_bands.load(Ordering::Acquire) >= groups_y {
+                break;
+            }
+
+            let emit_gy = next_emit_gy.load(Ordering::Acquire);
+            let win_end = (emit_gy + 2).min(groups_y);
+            let mut did_work = false;
+
+            // Priority 1: Phase B strips of oldest ready band (frees raw_band
+            // slot & feeds emit immediately).
+            for gy in emit_gy..win_end {
+                let Some(bg) = band_geoms.get(gy) else {
+                    break;
+                };
+                if a_rem
+                    .get(gy)
+                    .is_some_and(|r| r.load(Ordering::Acquire) == 0)
+                    && halo_state
+                        .get(gy)
+                        .is_some_and(|h| h.load(Ordering::Acquire) == 2)
+                    && let Some(bn) = b_next.get(gy)
+                    && bn.load(Ordering::Relaxed) < bg.num_strips
+                {
+                    let s = bn.fetch_add(1, Ordering::Relaxed);
+                    if s < bg.num_strips {
+                        did_work = true;
+                        if let (Some(raw_slot), Some(ring)) =
+                            (raw_bands.get(gy & 1), strip_rings.get(gy % ring_count))
+                            && let Ok(raw_guard) = raw_slot.read()
+                            && let Some(strip_mutex) = ring.get(s)
+                            && let Ok(mut strip_out) = strip_mutex.lock()
+                        {
+                            let sy0 = bg.out_y0 + s * STRIP_ROWS;
+                            let sy1 = (sy0 + STRIP_ROWS).min(bg.out_y1);
+                            let sh = sy1 - sy0;
+                            let out_bytes = sh * width * 3;
+                            if strip_out.len() != out_bytes {
+                                strip_out.resize(out_bytes, 0);
+                            }
+                            let raw_refs: [&[f32]; 3] = raw_guard.each_ref().map(Vec::as_slice);
+                            let dst_rgb = strip_out.as_mut_slice();
+
+                            if gab_kernels.is_none() && epf_steps.is_empty() {
+                                let start = (sy0 - bg.raw_y0) * width;
+                                let end = start + sh * width;
+                                if let (Some(rx), Some(ry), Some(rb)) = (
+                                    raw_refs[0].get(start..end),
+                                    raw_refs[1].get(start..end),
+                                    raw_refs[2].get(start..end),
+                                ) {
+                                    opsin_inv.xyb_to_srgb_u8_interleaved(rx, ry, rb, dst_rgb);
+                                }
+                            } else {
+                                let mut tx0 = 0usize;
+                                while tx0 < width {
+                                    let tx1 = (tx0 + TILE_W).min(width);
+                                    let tw = tx1 - tx0;
+                                    let mut cur_buf: u8 = 0;
+                                    let mut cur_x0 = 0usize;
+                                    let mut cur_y0 = bg.raw_y0;
+                                    let mut cur_w = width;
+                                    let mut cur_h = bg.raw_h;
+                                    let mut rem_margin = halo;
+
+                                    if let Some(kernels) = &gab_kernels {
+                                        rem_margin = rem_margin.saturating_sub(1);
+                                        let nx0 = tx0.saturating_sub(rem_margin);
+                                        let nx1 = (tx1 + rem_margin).min(width);
+                                        let ny0 = sy0.saturating_sub(rem_margin);
+                                        let ny1 = (sy1 + rem_margin).min(height);
+                                        for (c, kernel) in kernels.iter().enumerate() {
+                                            if let (Some(src), Some(dst)) =
+                                                (raw_refs.get(c), buf_a.get_mut(c))
+                                            {
+                                                gaborish_tile_windowed(
+                                                    src,
+                                                    cur_x0,
+                                                    cur_y0,
+                                                    cur_w,
+                                                    cur_h,
+                                                    dst,
+                                                    dims,
+                                                    kernel,
+                                                    nx0..nx1,
+                                                    ny0..ny1,
+                                                );
+                                            }
+                                        }
+                                        cur_buf = 1;
+                                        cur_x0 = nx0;
+                                        cur_y0 = ny0;
+                                        cur_w = nx1 - nx0;
+                                        cur_h = ny1 - ny0;
+                                    }
+
+                                    if let Some(ref field) = sig_field_opt {
+                                        for &epf_step in epf_steps {
+                                            rem_margin =
+                                                rem_margin.saturating_sub(epf_step.read_margin());
+                                            let nx0 = tx0.saturating_sub(rem_margin);
+                                            let nx1 = (tx1 + rem_margin).min(width);
+                                            let ny0 = sy0.saturating_sub(rem_margin);
+                                            let ny1 = (sy1 + rem_margin).min(height);
+                                            match cur_buf {
+                                                0 => {
+                                                    epf_step_tile_windowed_with_scratch(
+                                                        epf_step,
+                                                        raw_refs,
+                                                        cur_x0,
+                                                        cur_y0,
+                                                        cur_w,
+                                                        cur_h,
+                                                        buf_a.each_mut().map(Vec::as_mut_slice),
+                                                        dims,
+                                                        &filter.epf,
+                                                        field,
+                                                        nx0..nx1,
+                                                        ny0..ny1,
+                                                        &mut epf_scratch,
+                                                    );
+                                                    cur_buf = 1;
+                                                }
+                                                1 => {
+                                                    epf_step_tile_windowed_with_scratch(
+                                                        epf_step,
+                                                        buf_a.each_ref().map(Vec::as_slice),
+                                                        cur_x0,
+                                                        cur_y0,
+                                                        cur_w,
+                                                        cur_h,
+                                                        buf_b.each_mut().map(Vec::as_mut_slice),
+                                                        dims,
+                                                        &filter.epf,
+                                                        field,
+                                                        nx0..nx1,
+                                                        ny0..ny1,
+                                                        &mut epf_scratch,
+                                                    );
+                                                    cur_buf = 2;
+                                                }
+                                                _ => {
+                                                    epf_step_tile_windowed_with_scratch(
+                                                        epf_step,
+                                                        buf_b.each_ref().map(Vec::as_slice),
+                                                        cur_x0,
+                                                        cur_y0,
+                                                        cur_w,
+                                                        cur_h,
+                                                        buf_a.each_mut().map(Vec::as_mut_slice),
+                                                        dims,
+                                                        &filter.epf,
+                                                        field,
+                                                        nx0..nx1,
+                                                        ny0..ny1,
+                                                        &mut epf_scratch,
+                                                    );
+                                                    cur_buf = 1;
+                                                }
+                                            }
+                                            cur_x0 = nx0;
+                                            cur_y0 = ny0;
+                                            cur_w = nx1 - nx0;
+                                            cur_h = ny1 - ny0;
+                                        }
+                                    }
+
+                                    let fin: [&[f32]; 3] = match cur_buf {
+                                        1 => buf_a.each_ref().map(Vec::as_slice),
+                                        2 => buf_b.each_ref().map(Vec::as_slice),
+                                        _ => raw_refs,
+                                    };
+                                    if tw == width && cur_w == width && cur_x0 == 0 {
+                                        let n_px = sh * width;
+                                        let off = (sy0 - cur_y0) * width;
+                                        if let (Some(fx), Some(fy), Some(fb)) = (
+                                            fin[0].get(off..off + n_px),
+                                            fin[1].get(off..off + n_px),
+                                            fin[2].get(off..off + n_px),
+                                        ) {
+                                            opsin_inv
+                                                .xyb_to_srgb_u8_interleaved(fx, fy, fb, dst_rgb);
+                                        }
+                                    } else {
+                                        for r in 0..sh {
+                                            let src_off =
+                                                (sy0 + r - cur_y0) * cur_w + (tx0 - cur_x0);
+                                            let dst_off = (r * width + tx0) * 3;
+                                            if let (Some(fx), Some(fy), Some(fb), Some(d)) = (
+                                                fin[0].get(src_off..src_off + tw),
+                                                fin[1].get(src_off..src_off + tw),
+                                                fin[2].get(src_off..src_off + tw),
+                                                dst_rgb.get_mut(dst_off..dst_off + tw * 3),
+                                            ) {
+                                                opsin_inv.xyb_to_srgb_u8_interleaved(fx, fy, fb, d);
+                                            }
+                                        }
+                                    }
+                                    tx0 = tx1;
+                                }
+                            }
+                        }
+                        if let Some(br) = b_rem.get(gy)
+                            && br.fetch_sub(1, Ordering::AcqRel) == 1
+                        {
+                            done_bands.fetch_add(1, Ordering::Release);
+                        }
+                        break;
+                    }
+                }
+            }
+            if did_work {
+                continue;
+            }
+
+            // Priority 2: halo copy for a band whose predecessor finished Phase A
+            // and whose target `raw_bands[gy & 1]` slot is free.
+            for gy in emit_gy..win_end {
+                if gy == 0 {
+                    continue;
+                }
+                let slot_free = gy < 2
+                    || (b_rem
+                        .get(gy - 2)
+                        .is_some_and(|r| r.load(Ordering::Acquire) == 0)
+                        && halo_state
+                            .get(gy - 1)
+                            .is_some_and(|h| h.load(Ordering::Acquire) == 2));
+                let prev_ready = a_rem
+                    .get(gy - 1)
+                    .is_some_and(|r| r.load(Ordering::Acquire) == 0)
+                    && halo_state
+                        .get(gy - 1)
+                        .is_some_and(|h| h.load(Ordering::Acquire) == 2);
+                if slot_free
+                    && prev_ready
+                    && let Some(hs) = halo_state.get(gy)
+                    && hs
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    did_work = true;
+                    if let (Some(prev_bg), Some(cur_bg), Some(src_slot), Some(dst_slot)) = (
+                        band_geoms.get(gy - 1),
+                        band_geoms.get(gy),
+                        raw_bands.get((gy - 1) & 1),
+                        raw_bands.get(gy & 1),
+                    ) && let (Ok(src_guard), Ok(mut dst_guard)) =
+                        (src_slot.read(), dst_slot.write())
+                    {
+                        let src_start = (prev_bg.raw_h - cur_bg.keep) * width;
+                        let copy_len = cur_bg.keep * width;
+                        for (dst_plane, src_plane) in dst_guard.iter_mut().zip(src_guard.iter()) {
+                            if let (Some(s), Some(d)) = (
+                                src_plane.get(src_start..src_start + copy_len),
+                                dst_plane.get_mut(..copy_len),
+                            ) {
+                                d.copy_from_slice(s);
+                            }
+                        }
+                    }
+                    hs.store(2, Ordering::Release);
+                    break;
+                }
+            }
+            if did_work {
+                continue;
+            }
+
+            // Priority 3: Phase A group decode+render for any band in the 2-band
+            // window whose `raw_bands[gy & 1]` slot is free.
+            for gy in emit_gy..win_end {
+                let slot_free = gy < 2
+                    || (b_rem
+                        .get(gy - 2)
+                        .is_some_and(|r| r.load(Ordering::Acquire) == 0)
+                        && halo_state
+                            .get(gy - 1)
+                            .is_some_and(|h| h.load(Ordering::Acquire) == 2));
+                if !slot_free {
+                    continue;
+                }
+                let Some(an) = a_next.get(gy) else {
+                    break;
+                };
+                if an.load(Ordering::Relaxed) >= groups_x {
+                    continue;
+                }
+                let gx = an.fetch_add(1, Ordering::Relaxed);
+                if gx >= groups_x {
+                    continue;
+                }
+                did_work = true;
+                let group_idx = gy * groups_x + gx;
+                let (Some(&(lf_index, ref job)), Some(varblocks), Some(bg)) = (
+                    hf_jobs_ref.get(group_idx),
+                    vb_buckets.get(group_idx),
+                    band_geoms.get(gy),
+                ) else {
+                    break;
+                };
+                let before = budget.charged();
+                let res = (|| -> Result<()> {
+                    let mut reader =
+                        BitReader::new(section_slice(codestream, base, toc, job.section)?);
+                    let mut entropy = if let Some(plain) = histograms_ref.plain_ans_stream() {
+                        HfEntropy::Plain(plain)
+                    } else if let Some(gen_dec) = fallback_decoder.as_mut() {
+                        HfEntropy::General(gen_dec)
+                    } else {
+                        return Err(unsupported("missing HF entropy decoder", "18181-1 I.4"));
+                    };
+                    let (tile_w, tile_h) = decode_and_render_group_into_tile(
+                        group_idx as u64,
+                        lf_index,
+                        &mut reader,
+                        &job.params,
+                        varblocks,
+                        &orders,
+                        &mut entropy,
+                        &vardct.hf_block_ctx,
+                        geometry,
+                        lf_states,
+                        &dequant,
+                        &mut hf_scratch,
+                        &mut render_scratch,
+                        &mut tile,
+                        &mut budget,
+                    )?;
+                    let dst_x0 = job.rect.x0 as usize;
+                    let raw_slot = raw_bands
+                        .get(gy & 1)
+                        .ok_or_else(|| unsupported("invalid row-band slot", "18181-1 I.9"))?;
+                    let mut raw_guard = raw_slot
+                        .write()
+                        .map_err(|_| unsupported("a poisoned row-band buffer", "18181-1 I.9"))?;
+                    for (dst_plane, src_plane) in raw_guard.iter_mut().zip(&tile) {
+                        for r in 0..tile_h {
+                            let src_off = r * tile_w;
+                            let dst_off = (bg.keep + r) * width + dst_x0;
+                            if let (Some(s), Some(d)) = (
+                                src_plane.get(src_off..src_off + tile_w),
+                                dst_plane.get_mut(dst_off..dst_off + tile_w),
+                            ) {
+                                d.copy_from_slice(s);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                let charged = budget.charged().saturating_sub(before);
+                match res {
+                    Ok(()) => {
+                        total_charged.fetch_add(charged, Ordering::Relaxed);
+                        if let Some(ar) = a_rem.get(gy) {
+                            ar.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut fe) = first_error.lock()
+                            && fe.as_ref().is_none_or(|&(idx, _)| group_idx < idx)
+                        {
+                            *fe = Some((group_idx, err));
+                        }
+                        abort.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                break;
+            }
+            if !did_work {
+                std::thread::yield_now();
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for wid in 1..workers {
+            scope.spawn(move || {
+                run_worker(wid, None, None);
+            });
+        }
+        run_worker(0, Some(on_rows), Some(&mut sink_err));
+    });
+
+    if let Ok(mut fe) = first_error.lock()
+        && let Some((_, err)) = fe.take()
+    {
+        return Err(err);
+    }
+    if let Some(err) = sink_err {
+        return Ok(Err(err));
+    }
+    guard.charge(total_charged.load(Ordering::Relaxed))?;
+
+    Ok(Ok(StreamRgb8Outcome::Streamed {
+        width: geometry.width(),
+        height: geometry.height(),
+    }))
+}
+
+/// Zero-barrier streaming Modular 8-bit RGB band decoder.
+///
+/// Decodes multi-group single-pass lossless RGB Modular frames whose global
+/// transforms are strictly tile-local (`kRCT`, or non-delta zero-predictor
+/// `kPalette`), applying global inverse transforms in L2 cache per group tile
+/// and emitting 256-row packed RGB8 bands directly into `on_rows` without
+/// materializing full-frame `i32` planes.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "self-contained streaming Modular band pipeline mirroring decode_modular_frame"
+)]
+fn decode_modular_rgb8_bands<E>(
+    codestream: &[u8],
+    base: usize,
+    toc: &Toc,
+    geometry: &FrameGeometry,
+    header: &FrameHeader,
+    headers: &ImageHeaders,
+    guard: &mut AllocGuard,
+    on_rows: &mut impl FnMut(u32, u32, u32, u32, &mut Vec<u8>) -> std::result::Result<(), E>,
+) -> Result<std::result::Result<StreamRgb8Outcome, E>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use crate::modular::palette::PaletteContext;
+    use crate::modular::transform::Transform;
+
+    let metadata = &headers.metadata;
+    check_supported_modular(header, metadata, FramePurpose::Displayed)?;
+
+    let (specs, num_colour) = initial_channels(header, metadata, geometry)?;
+    if num_colour != 3 || specs.len() != 3 {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+    let group_dim = geometry.group_dim();
+    let options = ModularOptions {
+        stream_index: 0,
+        bits_per_sample: metadata.bit_depth.bits_per_sample(),
+        ..ModularOptions::level10()
+    };
+
+    // Parse LfGlobal (G.1) without allocating full-frame channel storage.
+    let (global_tree, mod_header, prefix_channels, first_undecoded) = {
+        let mut reader = BitReader::new(section_slice(codestream, base, toc, 0)?);
+        let _lf_dequant = crate::vardct::quantizer::read_lf_channel_dequantization(&mut reader)?;
+        let have_global_tree = reader.read_bool()?;
+        let global_tree = if have_global_tree {
+            Some(read_global_tree(&mut reader, &options, guard)?)
+        } else {
+            None
+        };
+        let source = tree_source(global_tree.as_ref(), true);
+        let (mod_header, prefix_channels, first_undecoded) =
+            crate::modular::decode_global_modular_prefix_only(
+                &mut reader,
+                &specs,
+                &options,
+                source,
+                group_dim,
+                guard,
+            )?;
+        (global_tree, mod_header, prefix_channels, first_undecoded)
+    };
+
+    // Check pass-0 minshift and ensure every undecoded channel is full-resolution
+    // (`hshift == 0, vshift == 0`, larger than `group_dim`) and every global
+    // transform is unconditionally tile-local.
+    let pairs = header.passes.pairs_with_implicit_final();
+    let pass0_minshift = pairs
+        .iter()
+        .find(|&&(_, last_pass)| last_pass == 0)
+        .map_or(3i32, |&(downsample, _)| downsample.trailing_zeros() as i32);
+    if pass0_minshift != 0 {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+
+    let nb_meta = mod_header.layout().nb_meta_channels;
+    let all_specs = &mod_header.layout().specs;
+    if first_undecoded != nb_meta || all_specs.len() <= nb_meta {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+    let frame_w = geometry.width();
+    let frame_h = geometry.height();
+    for spec in all_specs.iter().skip(nb_meta) {
+        if spec.hshift != 0
+            || spec.vshift != 0
+            || spec.width != frame_w
+            || spec.height != frame_h
+            || (spec.width <= group_dim && spec.height <= group_dim)
+        {
+            return Ok(Ok(StreamRgb8Outcome::Fallback));
+        }
+    }
+    let tile_local_transforms = mod_header.transforms().iter().all(|tr| match tr {
+        Transform::Rct { .. } => true,
+        Transform::Palette(p) => p.nb_deltas == 0 && p.d_pred == 0,
+        Transform::Squeeze { .. } => false,
+    });
+    if !tile_local_transforms {
+        return Ok(Ok(StreamRgb8Outcome::Fallback));
+    }
+
+    let num_lf_groups = geometry.num_lf_groups();
+    let num_groups = geometry.num_groups();
+    let num_groups_usize = usize::try_from(num_groups)
+        .map_err(|_| unsupported("an oversized group grid", "18181-1 G.4"))?;
+    let gdim = group_dim as usize;
+    let width = frame_w as usize;
+    let height = frame_h as usize;
+    let groups_x = width.div_ceil(gdim);
+    let groups_y = height.div_ceil(gdim);
+    let group_ch_count = all_specs.len() - nb_meta;
+
+    let mut sections = Vec::with_capacity(num_groups_usize);
+    for group in 0..num_groups {
+        let rect = geometry
+            .group_rect(group)
+            .ok_or_else(|| unsupported("a group index past the grid", "18181-1 G.4"))?;
+        let stream_index = stream_index_of::modular_group(geometry, 0, group)?;
+        let section = 2 + num_lf_groups + group;
+        sections.push(GroupSection {
+            rect,
+            section: usize::try_from(section).unwrap_or(0),
+            stream_index,
+        });
+    }
+
+    // Two rolling RGB8 band buffers (~6 MB at 4096x256x3).
+    let max_band_bytes = gdim
+        .min(height)
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| DecodeError::out_of_range("modular rgb8 band size", "G.4", width as u64))?;
+    let slot_count = if groups_y > 1 { 2 } else { 1 };
+    guard.charge((slot_count as u64).saturating_mul(max_band_bytes as u64))?;
+    let band_slots: [Mutex<Vec<u8>>; 2] = [
+        Mutex::new(vec![0u8; max_band_bytes]),
+        Mutex::new(if slot_count == 2 {
+            vec![0u8; max_band_bytes]
+        } else {
+            Vec::new()
+        }),
+    ];
+    let band_remaining: Vec<AtomicUsize> =
+        (0..groups_y).map(|_| AtomicUsize::new(groups_x)).collect();
+    let next_emit_gy = AtomicUsize::new(0);
+    let next_group = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let total_charged = AtomicU64::new(0);
+    let first_error: Mutex<Option<(usize, DecodeError)>> = Mutex::new(None);
+    let mut sink_err: Option<E> = None;
+
+    let workers = crate::parallel::worker_count(num_groups_usize, 1).max(1);
+    let per_worker_budget = guard.remaining() / u64::try_from(workers + 1).unwrap_or(1).max(1);
+    let palette_ctx = PaletteContext {
+        bits_per_sample: options.bits_per_sample,
+        wp_header: mod_header.wp_header(),
+    };
+    let transforms = mod_header.transforms();
+    let prefix_ref = &prefix_channels;
+    let sections_ref = &sections;
+    let global_tree_ref = global_tree.as_ref();
+
+    type Rgb8RowCallback<'a, E> =
+        &'a mut dyn FnMut(u32, u32, u32, u32, &mut Vec<u8>) -> std::result::Result<(), E>;
+
+    let drain_ready_bands =
+        |on_rows_slot: &mut Option<Rgb8RowCallback<'_, E>>,
+         sink_err_slot: &mut Option<&mut Option<E>>| {
+            while !abort.load(Ordering::Acquire) {
+                let gy = next_emit_gy.load(Ordering::Acquire);
+                if gy >= groups_y {
+                    break;
+                }
+                if band_remaining
+                    .get(gy)
+                    .is_none_or(|rem| rem.load(Ordering::Acquire) != 0)
+                {
+                    break;
+                }
+                let y0 = gy * gdim;
+                let band_h = (height - y0).min(gdim);
+                if let Some(slot) = band_slots.get(gy & 1)
+                    && let Ok(mut buf) = slot.lock()
+                    && let Some(cb) = on_rows_slot.as_deref_mut()
+                    && let Err(e) = cb(
+                        frame_w,
+                        frame_h,
+                        u32::try_from(y0).unwrap_or(u32::MAX),
+                        u32::try_from(band_h).unwrap_or(u32::MAX),
+                        &mut buf,
+                    )
+                {
+                    if let Some(se) = sink_err_slot.as_deref_mut() {
+                        *se = Some(e);
+                    }
+                    abort.store(true, Ordering::Release);
+                    break;
+                }
+                next_emit_gy.store(gy + 1, Ordering::Release);
+            }
+        };
+
+    let run_worker = |worker_id: usize,
+                      mut on_rows_slot: Option<Rgb8RowCallback<'_, E>>,
+                      mut sink_err_slot: Option<&mut Option<E>>| {
+        let mut tile_rgb: Vec<u8> = Vec::new();
+        let mut tile_specs: Vec<ChannelSpec> = Vec::with_capacity(group_ch_count);
+
+        loop {
+            if worker_id == 0 {
+                drain_ready_bands(&mut on_rows_slot, &mut sink_err_slot);
+            }
+            if abort.load(Ordering::Acquire) {
+                break;
+            }
+            let group_idx = next_group.fetch_add(1, Ordering::Relaxed);
+            if group_idx >= num_groups_usize {
+                break;
+            }
+            let gy = group_idx / groups_x;
+
+            // Keep at most 2 bands in flight so `band_slots[gy & 1]` is never
+            // overwritten before `gy - 2` has been emitted.
+            while !abort.load(Ordering::Acquire) && gy >= next_emit_gy.load(Ordering::Acquire) + 2 {
+                if worker_id == 0 {
+                    drain_ready_bands(&mut on_rows_slot, &mut sink_err_slot);
+                }
+                std::thread::yield_now();
+            }
+            if abort.load(Ordering::Acquire) {
+                break;
+            }
+
+            let Some(job) = sections_ref.get(group_idx) else {
+                break;
+            };
+            let tile_w = job.rect.width as usize;
+            let tile_h = job.rect.height as usize;
+            tile_specs.clear();
+            for _ in 0..group_ch_count {
+                tile_specs.push(ChannelSpec::new(job.rect.width, job.rect.height));
+            }
+
+            let mut budget = AllocGuard::new(&Limits {
+                max_alloc_bytes: per_worker_budget,
+                ..Limits::relaxed()
+            });
+            let res = (|| -> Result<()> {
+                let mut tile_channels = if let Some(decoded) = decode_group_image(
+                    codestream,
+                    base,
+                    toc,
+                    job,
+                    &tile_specs,
+                    global_tree_ref,
+                    &options,
+                    &mut budget,
+                )? {
+                    decoded.into_channels()
+                } else {
+                    let mut zeros = Vec::with_capacity(tile_specs.len());
+                    for &spec in &tile_specs {
+                        zeros.push(Channel::new(spec, &mut budget)?);
+                    }
+                    zeros
+                };
+
+                if !transforms.is_empty() {
+                    if !prefix_ref.is_empty() {
+                        let mut full = Vec::with_capacity(prefix_ref.len() + tile_channels.len());
+                        full.extend(prefix_ref.iter().cloned());
+                        full.append(&mut tile_channels);
+                        tile_channels = full;
+                    }
+                    for tr in transforms.iter().rev() {
+                        crate::modular::transform::apply_inverse(
+                            &mut tile_channels,
+                            tr,
+                            &palette_ctx,
+                            &mut budget,
+                        )?;
+                    }
+                }
+
+                let [rc, gc, bc] = tile_channels.as_slice() else {
+                    return Err(DecodeError::out_of_range(
+                        "decoded channel count",
+                        "G.1.3",
+                        tile_channels.len() as u64,
+                    ));
+                };
+                let tile_pixels = tile_w * tile_h;
+                let tile_bytes = tile_pixels * 3;
+                if tile_rgb.len() != tile_bytes {
+                    tile_rgb.resize(tile_bytes, 0);
+                }
+                let rs = rc.samples();
+                let gs = gc.samples();
+                let bs = bc.samples();
+                #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=255")]
+                for (dst, ((&r, &g), &b)) in
+                    tile_rgb.chunks_exact_mut(3).zip(rs.iter().zip(gs).zip(bs))
+                {
+                    dst.copy_from_slice(&[
+                        r.clamp(0, 255) as u8,
+                        g.clamp(0, 255) as u8,
+                        b.clamp(0, 255) as u8,
+                    ]);
+                }
+
+                let band_h = (height - gy * gdim).min(gdim);
+                let band_bytes = band_h * width * 3;
+                let dst_x0_bytes = (job.rect.x0 as usize) * 3;
+                let row_bytes = tile_w * 3;
+                let band_stride = width * 3;
+                {
+                    let slot = band_slots
+                        .get(gy & 1)
+                        .ok_or_else(|| unsupported("invalid modular band slot", "18181-1 G.4"))?;
+                    let mut band_buf = slot.lock().map_err(|_| {
+                        unsupported("a poisoned modular band buffer", "18181-1 G.4")
+                    })?;
+                    if band_buf.len() != band_bytes {
+                        band_buf.resize(band_bytes, 0);
+                    }
+                    for r in 0..tile_h {
+                        let s = r * row_bytes;
+                        let d = r * band_stride + dst_x0_bytes;
+                        if let (Some(src), Some(dst)) = (
+                            tile_rgb.get(s..s + row_bytes),
+                            band_buf.get_mut(d..d + row_bytes),
+                        ) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+
+            match res {
+                Ok(()) => {
+                    total_charged.fetch_add(budget.charged(), Ordering::Relaxed);
+                    if let Some(rem) = band_remaining.get(gy) {
+                        rem.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut fe) = first_error.lock()
+                        && fe.as_ref().is_none_or(|&(idx, _)| group_idx < idx)
+                    {
+                        *fe = Some((group_idx, err));
+                    }
+                    abort.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+
+        if worker_id == 0 {
+            while !abort.load(Ordering::Acquire) && next_emit_gy.load(Ordering::Acquire) < groups_y
+            {
+                drain_ready_bands(&mut on_rows_slot, &mut sink_err_slot);
+                if next_emit_gy.load(Ordering::Acquire) < groups_y && !abort.load(Ordering::Acquire)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for wid in 1..workers {
+            scope.spawn(move || {
+                run_worker(wid, None, None);
+            });
+        }
+        run_worker(0, Some(on_rows), Some(&mut sink_err));
+    });
+
+    if let Ok(mut fe) = first_error.lock()
+        && let Some((_, err)) = fe.take()
+    {
+        return Err(err);
+    }
+    if let Some(err) = sink_err {
+        return Ok(Err(err));
+    }
+    guard.charge(total_charged.load(Ordering::Relaxed))?;
+
+    Ok(Ok(StreamRgb8Outcome::Streamed {
+        width: frame_w,
+        height: frame_h,
+    }))
+}
+
 /// H.6 plus G.4.2's last paragraph, over a frame's extra channels.
 ///
 /// The decoded integers are interpreted according to `ec_info[i].bit_depth`:
@@ -5750,18 +7734,19 @@ fn gather_lf_frame(
             let Some(dest) = planes.get_mut(c) else {
                 continue;
             };
-            for y in 0..source.height {
-                for x in 0..source.width {
-                    let (fx, fy) = (x0 + x, y0 + y);
-                    if fx >= width || fy >= height {
-                        continue;
-                    }
-                    if let Some(slot) = dest
-                        .samples
-                        .get_mut(fy as usize * width as usize + fx as usize)
-                    {
-                        *slot = source.get(x, y);
-                    }
+            let copy_w = (source.width as usize).min((width as usize).saturating_sub(x0 as usize));
+            let copy_h =
+                (source.height as usize).min((height as usize).saturating_sub(y0 as usize));
+            let sw = source.width as usize;
+            let dw = width as usize;
+            for y in 0..copy_h {
+                let s_off = y * sw;
+                let d_off = (y0 as usize + y) * dw + x0 as usize;
+                if let (Some(src), Some(dst)) = (
+                    source.samples.get(s_off..s_off + copy_w),
+                    dest.samples.get_mut(d_off..d_off + copy_w),
+                ) {
+                    dst.copy_from_slice(src);
                 }
             }
         }
@@ -5785,15 +7770,20 @@ fn scatter_lf_frame(
             let Some(source) = smoothed.get(c) else {
                 continue;
             };
-            for y in 0..dest.height {
-                for x in 0..dest.width {
-                    let value = source.get(x0 + x, y0 + y);
-                    if let Some(slot) = dest
-                        .samples
-                        .get_mut(y as usize * dest.width as usize + x as usize)
-                    {
-                        *slot = value;
-                    }
+            let copy_w =
+                (dest.width as usize).min((source.width as usize).saturating_sub(x0 as usize));
+            let copy_h =
+                (dest.height as usize).min((source.height as usize).saturating_sub(y0 as usize));
+            let sw = source.width as usize;
+            let dw = dest.width as usize;
+            for y in 0..copy_h {
+                let s_off = (y0 as usize + y) * sw + x0 as usize;
+                let d_off = y * dw;
+                if let (Some(src), Some(dst)) = (
+                    source.samples.get(s_off..s_off + copy_w),
+                    dest.samples.get_mut(d_off..d_off + copy_w),
+                ) {
+                    dst.copy_from_slice(src);
                 }
             }
         }
@@ -6104,6 +8094,102 @@ fn quantize_samples(samples: &[f32], max: f32) -> Vec<i32> {
     samples.iter().map(|v| quantize_sample(*v, max)).collect()
 }
 
+/// [`quantize_samples`] on the 8-bit fast path.
+fn quantize_samples_8bit(samples: &[f32]) -> Vec<i32> {
+    let mut out = vec![0; samples.len()];
+    quantize_band_into(samples, &mut out, 255.0);
+    out
+}
+
+/// Quantizes one band in place, choosing the 8-bit fast path when it applies.
+///
+/// The 8-bit path is AVX2 where the host supports it and the scalar reference
+/// everywhere else; both are exact (see [`quantize_8bit_avx2`]). Any other
+/// scale keeps the original scalar loop untouched.
+fn quantize_band_into(input: &[f32], output: &mut [i32], max: f32) {
+    if max == 255.0 {
+        #[cfg(target_arch = "x86_64")]
+        if jpxl_core::cpu::has_avx2() {
+            // SAFETY: `has_avx2` has just confirmed AVX2 on this host, which
+            // is the whole contract of `quantize_8bit_avx2`.
+            #[allow(unsafe_code)]
+            unsafe {
+                quantize_8bit_avx2(input, output);
+            }
+            return;
+        }
+    }
+    for (v, slot) in input.iter().zip(output.iter_mut()) {
+        *slot = quantize_sample(*v, max);
+    }
+}
+
+/// Width of one AVX2 lane group.
+#[cfg(target_arch = "x86_64")]
+const AVX2_LANES: usize = 8;
+
+/// AVX2 kernel for the 8-bit quantization, exact against [`quantize_sample`].
+///
+/// Per lane: `s = v * 255.0`; drop lanes where the ordered compares
+/// `s >= 0.0 && s <= f32::MAX` fail (NaN and both infinities); clamp to 255;
+/// truncate; convert back and bump when the residual is `>= 0.5`. That is
+/// `round`'s ties-away-from-zero rule for non-negative values without ever
+/// forming `s + 0.5`, which would round the predecessor of a half-integer up.
+/// The leftover `len % 8` lanes go through the scalar reference.
+///
+/// Calling it is `unsafe` unless the host supports AVX2 (see
+/// [`jpxl_core::cpu::has_avx2`]); that is the whole contract.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn quantize_8bit_avx2(input: &[f32], output: &mut [i32]) {
+    use core::arch::x86_64::{
+        _CMP_GE_OQ, _CMP_LE_OQ, _mm256_and_ps, _mm256_and_si256, _mm256_castps_si256,
+        _mm256_cmp_ps, _mm256_cvtepi32_ps, _mm256_cvttps_epi32, _mm256_loadu_ps, _mm256_min_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_ps,
+    };
+
+    let scale = _mm256_set1_ps(255.0);
+    let max = _mm256_set1_ps(255.0);
+    let zero = _mm256_set1_ps(0.0);
+    let largest = _mm256_set1_ps(f32::MAX);
+    let half = _mm256_set1_ps(0.5);
+
+    let mut done = 0usize;
+    for (src, dst) in input
+        .chunks_exact(AVX2_LANES)
+        .zip(output.chunks_exact_mut(AVX2_LANES))
+    {
+        done += AVX2_LANES;
+        // SAFETY: `src` is exactly one 8-lane chunk, and an unaligned load
+        // imposes no further alignment requirement.
+        #[allow(unsafe_code, reason = "exact 8-lane chunk, unaligned load")]
+        let quantized = unsafe {
+            let scaled = _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr()), scale);
+            let in_range = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_GE_OQ>(scaled, zero),
+                _mm256_cmp_ps::<_CMP_LE_OQ>(scaled, largest),
+            );
+            let clamped = _mm256_min_ps(scaled, max);
+            let truncated = _mm256_cvttps_epi32(clamped);
+            let residual = _mm256_sub_ps(clamped, _mm256_cvtepi32_ps(truncated));
+            let bump = _mm256_cmp_ps::<_CMP_GE_OQ>(residual, half);
+            let rounded = _mm256_sub_epi32(truncated, _mm256_castps_si256(bump));
+            _mm256_and_si256(rounded, _mm256_castps_si256(in_range))
+        };
+        // SAFETY: `dst` is exactly one 8-lane chunk, and an unaligned store
+        // imposes no further alignment requirement.
+        #[allow(unsafe_code, reason = "exact 8-lane chunk, unaligned store")]
+        unsafe {
+            _mm256_storeu_si256(dst.as_mut_ptr().cast(), quantized);
+        }
+    }
+    if let (Some(rest_in), Some(rest_out)) = (input.get(done..), output.get_mut(done..)) {
+        for (v, slot) in rest_in.iter().zip(rest_out.iter_mut()) {
+            *slot = quantize_sample(*v, 255.0);
+        }
+    }
+}
+
 /// [`quantize_samples`] banded over worker threads, written in place.
 ///
 /// Each sample quantizes independently, so the banded run matches the
@@ -6125,7 +8211,11 @@ fn quantize_plane_with_workers(samples: &[f32], max: f32, workers: usize) -> Vec
     let sample_bands = crate::parallel::bands(samples.len(), workers);
     let band_len = sample_bands.first().map_or(0, |band| band.len());
     if sample_bands.len() <= 1 || band_len == 0 {
-        return quantize_samples(samples, max);
+        return if max == 255.0 {
+            quantize_samples_8bit(samples)
+        } else {
+            quantize_samples(samples, max)
+        };
     }
     // One output allocation, banded like the input: workers write their
     // bands in place, so there is no per-band allocation and no concat copy.
@@ -6139,9 +8229,7 @@ fn quantize_plane_with_workers(samples: &[f32], max: f32, workers: usize) -> Vec
         );
         for (input, output) in samples.chunks(band_len).zip(&mut out_bands) {
             scope.spawn(move || {
-                for (v, slot) in input.iter().zip(output.iter_mut()) {
-                    *slot = quantize_sample(*v, max);
-                }
+                quantize_band_into(input, output, max);
             });
         }
     });
@@ -6291,6 +8379,90 @@ mod tests {
             ..p
         };
         assert_eq!(p.max_value(), u32::MAX);
+    }
+
+    #[test]
+    fn quantize_8bit_fast_path_matches_the_scalar_reference() {
+        // Every f32 neighbour of each scaled half-integer threshold, plus the
+        // pathological inputs and ragged sizes: the 8-bit slice path must
+        // agree with `quantize_sample` sample for sample.
+        let next_up = |x: f32| {
+            if x.is_nan() || x == f32::INFINITY {
+                return x;
+            }
+            if x == 0.0 {
+                return f32::from_bits(1);
+            }
+            let bits = x.to_bits();
+            if x > 0.0 {
+                f32::from_bits(bits + 1)
+            } else {
+                f32::from_bits(bits - 1)
+            }
+        };
+        let next_down = |x: f32| -next_up(-x);
+        let mut samples: Vec<f32> = Vec::new();
+        for k in 0..=255u32 {
+            let threshold = k as f32 + 0.5;
+            let v = threshold / 255.0;
+            samples.extend([next_down(v), v, next_up(v)]);
+            // The scaled product itself, exactly at and around the threshold.
+            samples.extend([next_down(threshold), threshold, next_up(threshold)]);
+        }
+        samples.extend([
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::MIN,
+            f32::EPSILON,
+            -f32::EPSILON,
+            1.0,
+            -1.0,
+            255.0 / 255.0,
+        ]);
+        // Odd sizes so bands are ragged.
+        for extra in 0..7 {
+            samples.push(0.25 * extra as f32);
+        }
+        let serial = quantize_samples(&samples, 255.0);
+        let fast = quantize_samples_8bit(&samples);
+        assert_eq!(fast, serial);
+        #[cfg(target_arch = "x86_64")]
+        if jpxl_core::cpu::has_avx2() {
+            let mut avx2 = vec![0; samples.len()];
+            // SAFETY: `has_avx2` has just confirmed AVX2 on this host.
+            #[allow(unsafe_code)]
+            unsafe {
+                quantize_8bit_avx2(&samples, &mut avx2);
+            }
+            assert_eq!(avx2, serial);
+        }
+        // A non-8-bit scale keeps the plain scalar path.
+        assert_eq!(
+            quantize_plane_with_workers(&samples, 1000.0, 4),
+            quantize_samples(&samples, 1000.0)
+        );
+        for workers in [0, 1, 2, 3, 8, 64] {
+            assert_eq!(
+                quantize_plane_with_workers(&samples, 255.0, workers),
+                serial,
+                "workers {workers}"
+            );
+        }
+        // Sample-by-sample detail on failure.
+        for (i, (&v, (&want, &got))) in samples
+            .iter()
+            .zip(serial.iter().zip(fast.iter()))
+            .enumerate()
+        {
+            assert_eq!(got, want, "sample {i} = {v:e} ({:#010x})", v.to_bits());
+        }
     }
 
     #[test]

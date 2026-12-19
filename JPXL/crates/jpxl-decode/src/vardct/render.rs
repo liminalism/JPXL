@@ -376,6 +376,36 @@ impl HfDequantParams<'_> {
     }
 }
 
+/// Half-width of the per-worker precomputed [`HfDequantParams::bias_adjust`]
+/// lookup table (`quant` in `-BIAS_LUT_RADIUS..=BIAS_LUT_RADIUS`).
+const BIAS_LUT_RADIUS: i32 = 32;
+const BIAS_LUT_LEN: usize = (BIAS_LUT_RADIUS as usize) * 2 + 1;
+
+/// Cache key identifying the frame-constant fields of [`HfDequantParams`] that
+/// govern `qm_multiplier` and `bias_adjust`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DequantCacheKey {
+    x_qm_scale: u32,
+    b_qm_scale: u32,
+    quant_bias_bits: [u32; NUM_CHANNELS],
+    quant_bias_num_bits: u32,
+}
+
+impl DequantCacheKey {
+    fn from_params(params: &HfDequantParams<'_>) -> Self {
+        Self {
+            x_qm_scale: params.x_qm_scale,
+            b_qm_scale: params.b_qm_scale,
+            quant_bias_bits: [
+                params.quant_bias[0].to_bits(),
+                params.quant_bias[1].to_bits(),
+                params.quant_bias[2].to_bits(),
+            ],
+            quant_bias_num_bits: params.quant_bias_numerator.to_bits(),
+        }
+    }
+}
+
 /// Reusable per-worker scratch for zero-allocation varblock rendering
 /// (I.5.3, I.6, I.8, I.9).
 #[derive(Debug)]
@@ -386,6 +416,9 @@ pub struct VarblockRenderScratch {
     lf_rect: Vec<f32>,
     llf_out: Vec<f32>,
     llf_scratch: Vec<f32>,
+    dequant_key: Option<DequantCacheKey>,
+    qm_mul: [f32; NUM_CHANNELS],
+    bias_lut: [[f32; BIAS_LUT_LEN]; NUM_CHANNELS],
 }
 
 impl Default for VarblockRenderScratch {
@@ -414,7 +447,31 @@ impl VarblockRenderScratch {
             lf_rect: Vec::new(),
             llf_out: Vec::new(),
             llf_scratch: Vec::new(),
+            dequant_key: None,
+            qm_mul: [1.0; NUM_CHANNELS],
+            bias_lut: [[0.0; BIAS_LUT_LEN]; NUM_CHANNELS],
         }
+    }
+
+    #[inline(always)]
+    fn refresh_dequant_cache(&mut self, params: &HfDequantParams<'_>) {
+        let key = DequantCacheKey::from_params(params);
+        if self.dequant_key == Some(key) {
+            return;
+        }
+        for (c, (qm, lut)) in self
+            .qm_mul
+            .iter_mut()
+            .zip(self.bias_lut.iter_mut())
+            .enumerate()
+        {
+            *qm = params.qm_multiplier(c);
+            for (idx, slot) in lut.iter_mut().enumerate() {
+                let q = i32::try_from(idx).unwrap_or(0) - BIAS_LUT_RADIUS;
+                *slot = params.bias_adjust(q, c);
+            }
+        }
+        self.dequant_key = Some(key);
     }
 
     /// The rendered sample blocks from the last [`render_varblock_into`] call.
@@ -428,6 +485,133 @@ impl VarblockRenderScratch {
     #[must_use]
     pub fn sample(&self, channel: usize) -> Option<&SampleBlock> {
         self.samples.get(channel)
+    }
+
+    /// Refreshes the cached frame-constant dequantization tables (`qm_mul` and
+    /// `bias_lut`) and returns `(qm_mul, bias_lut)` for fused single-pass HF
+    /// decoding.
+    #[inline(always)]
+    pub(crate) fn refresh_and_get_dequant(
+        &mut self,
+        params: &HfDequantParams<'_>,
+    ) -> ([f32; NUM_CHANNELS], &[[f32; BIAS_LUT_LEN]; NUM_CHANNELS]) {
+        self.refresh_dequant_cache(params);
+        (self.qm_mul, &self.bias_lut)
+    }
+
+    /// Evaluates [`HfDequantParams::bias_adjust`] via the precomputed table for
+    /// small quantized integers (`|q| <= 32`), falling back to `bias_adjust`.
+    #[inline(always)]
+    pub(crate) fn bias_adjust_with_lut(
+        lut: &[f32; BIAS_LUT_LEN],
+        params: &HfDequantParams<'_>,
+        q: i32,
+        channel: usize,
+    ) -> f32 {
+        if (-BIAS_LUT_RADIUS..=BIAS_LUT_RADIUS).contains(&q) {
+            let idx = (q + BIAS_LUT_RADIUS).cast_unsigned() as usize;
+            lut.get(idx).copied().unwrap_or(0.0)
+        } else {
+            params.bias_adjust(q, channel)
+        }
+    }
+
+    /// Mutable access to channel `channel`'s coefficient matrix for fused
+    /// single-pass HF decoding directly into `scratch.coeffs[channel]`.
+    #[inline(always)]
+    pub(crate) fn coeff_matrix_mut(&mut self, channel: usize) -> Option<&mut CoeffMatrix> {
+        self.coeffs.get_mut(channel)
+    }
+
+    /// Completes I.6 (HF CfL), I.8 (LLF write), and I.9 (IDCT) on coefficients
+    /// already dequantized directly into `self.coeffs`.
+    ///
+    /// For any channel with `has_hf[c] == false`, the caller skipped resetting
+    /// `self.coeffs[c]`; this method either fills `self.samples[c]` directly via
+    /// the bit-identical DC-only 8x8 shortcut, overwrites `self.coeffs[c]`
+    /// directly from CfL (`0.0 + k * d_y`), or resets it on demand before I.8/I.9.
+    #[inline(always)]
+    pub(crate) fn finish_dequantized_varblock(
+        &mut self,
+        transform: TransformType,
+        has_hf: [bool; NUM_CHANNELS],
+        cfl_factors: (f32, f32),
+        lf: [&DequantPlane; NUM_CHANNELS],
+        bx: u32,
+        by: u32,
+    ) {
+        let (k_x, k_b) = cfl_factors;
+        let (coeff_rows, coeff_cols) = (transform.coeff_rows(), transform.coeff_cols());
+        let x_cfl = (has_hf[1] && k_x != 0.0) || !k_x.is_finite();
+        let b_cfl = (has_hf[1] && k_b != 0.0) || !k_b.is_finite();
+
+        if x_cfl || b_cfl {
+            let [c0, c1, c2] = &mut self.coeffs;
+            if !has_hf[1] {
+                c1.reset(coeff_rows, coeff_cols);
+            }
+            let y_slice = c1.as_slice();
+            if x_cfl {
+                if has_hf[0] {
+                    for (x_slot, &d_y) in c0.as_mut_slice().iter_mut().zip(y_slice.iter()) {
+                        *x_slot += k_x * d_y;
+                    }
+                } else {
+                    c0.set_shape_dirty(coeff_rows, coeff_cols);
+                    for (x_slot, &d_y) in c0.as_mut_slice().iter_mut().zip(y_slice.iter()) {
+                        *x_slot = 0.0f32 + k_x * d_y;
+                    }
+                }
+            }
+            if b_cfl {
+                if has_hf[2] {
+                    for (b_slot, &d_y) in c2.as_mut_slice().iter_mut().zip(y_slice.iter()) {
+                        *b_slot += k_b * d_y;
+                    }
+                } else {
+                    c2.set_shape_dirty(coeff_rows, coeff_cols);
+                    for (b_slot, &d_y) in c2.as_mut_slice().iter_mut().zip(y_slice.iter()) {
+                        *b_slot = 0.0f32 + k_b * d_y;
+                    }
+                }
+            }
+        }
+
+        let is_dct8x8 = transform == TransformType::Dct8x8;
+        let ch_has_ac = [has_hf[0] || x_cfl, has_hf[1], has_hf[2] || b_cfl];
+        for c in 0..NUM_CHANNELS {
+            let Some(plane) = lf.get(c).copied() else {
+                continue;
+            };
+            let Some(out) = self.samples.get_mut(c) else {
+                continue;
+            };
+            if !ch_has_ac.get(c).copied().unwrap_or(true) {
+                if is_dct8x8 {
+                    let dc = plane.get(bx, by);
+                    if dc.is_finite() && (dc != 0.0 || !dc.is_sign_negative()) {
+                        out.fill_rect(8, 8, jpxl_core::dct::idct_8x8_dc_only_sample(dc));
+                        continue;
+                    }
+                }
+                if let Some(coeff) = self.coeffs.get_mut(c) {
+                    coeff.reset(coeff_rows, coeff_cols);
+                }
+            }
+            if let Some(coeff) = self.coeffs.get_mut(c) {
+                write_llf_into(
+                    coeff,
+                    transform,
+                    plane,
+                    bx,
+                    by,
+                    &mut self.lf_rect,
+                    &mut self.llf_out,
+                    &mut self.llf_scratch,
+                );
+                transform.samples_from_coefficients_into(coeff, out, &mut self.idct_scratch);
+            }
+        }
     }
 }
 
@@ -466,6 +650,9 @@ pub fn dequantize_hf_block_into(
     let scale = params.hf_multiplier(hf_mul) * params.qm_multiplier(channel);
 
     out.reset(rows, cols);
+    if !quant.has_nonzero() {
+        return Ok(());
+    }
     let q_slice = quant.as_slice();
     let m_slice = matrix.as_slice();
     let o_slice = out.as_mut_slice();
@@ -477,6 +664,63 @@ pub fn dequantize_hf_block_into(
             continue;
         }
         let adjusted = params.bias_adjust(q, channel);
+        *dst = adjusted * scale * m;
+    }
+    Ok(())
+}
+
+/// Cached sibling of [`dequantize_hf_block_into`] using precomputed per-channel
+/// `qm_mul` and small-integer `bias_lut` (bit-identical to `bias_adjust`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors dequantize_hf_block_into plus cached qm_mul and bias_lut"
+)]
+fn dequantize_hf_block_cached(
+    transform: TransformType,
+    channel: usize,
+    quant: QuantCoeffSlice<'_>,
+    hf_mul_f32: f32,
+    qm_mul: f32,
+    bias_lut: &[f32; BIAS_LUT_LEN],
+    params: &HfDequantParams<'_>,
+    out: &mut CoeffMatrix,
+) -> Result<()> {
+    let (rows, cols) = (transform.coeff_rows(), transform.coeff_cols());
+    if quant.rows() != rows || quant.cols() != cols {
+        return Err(DecodeError::out_of_range(
+            "quantized block shape",
+            "I.5.3",
+            quant.rows() as u64,
+        ));
+    }
+    let matrix = params.matrices.for_transform(transform, channel)?;
+    if matrix.rows() != rows || matrix.cols() != cols {
+        return Err(DecodeError::out_of_range(
+            "dequantization matrix shape",
+            "I.2.4",
+            matrix.rows() as u64,
+        ));
+    }
+
+    out.reset(rows, cols);
+    if !quant.has_nonzero() {
+        return Ok(());
+    }
+
+    let scale = hf_mul_f32 * qm_mul;
+    let q_slice = quant.as_slice();
+    let m_slice = matrix.as_slice();
+    let o_slice = out.as_mut_slice();
+    for ((&q, &m), dst) in q_slice.iter().zip(m_slice.iter()).zip(o_slice.iter_mut()) {
+        if q == 0 {
+            continue;
+        }
+        let adjusted = if (-BIAS_LUT_RADIUS..=BIAS_LUT_RADIUS).contains(&q) {
+            let idx = (q + BIAS_LUT_RADIUS).cast_unsigned() as usize;
+            bias_lut.get(idx).copied().unwrap_or(0.0)
+        } else {
+            params.bias_adjust(q, channel)
+        };
         *dst = adjusted * scale * m;
     }
     Ok(())
@@ -555,16 +799,40 @@ pub fn write_llf_into(
         return;
     }
     let n = block_rows * block_cols;
-    lf_rect.clear();
-    lf_rect.reserve(n);
-    for dy in 0..block_rows {
-        let row_y = by.saturating_add(narrow(dy));
-        for dx in 0..block_cols {
-            lf_rect.push(lf.get(bx.saturating_add(narrow(dx)), row_y));
+    if lf_rect.len() != n {
+        lf_rect.resize(n, 0.0);
+    }
+    let bx_u = bx as usize;
+    let by_u = by as usize;
+    let lf_w = lf.width as usize;
+    let lf_h = lf.height as usize;
+    if bx_u + block_cols <= lf_w && by_u + block_rows <= lf_h {
+        for dy in 0..block_rows {
+            let src_off = (by_u + dy) * lf_w + bx_u;
+            let dst_off = dy * block_cols;
+            if let (Some(src), Some(dst)) = (
+                lf.samples.get(src_off..src_off + block_cols),
+                lf_rect.get_mut(dst_off..dst_off + block_cols),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+    } else {
+        for dy in 0..block_rows {
+            let row_y = by.saturating_add(narrow(dy));
+            for dx in 0..block_cols {
+                if let Some(slot) = lf_rect.get_mut(dy * block_cols + dx) {
+                    *slot = lf.get(bx.saturating_add(narrow(dx)), row_y);
+                }
+            }
         }
     }
-    llf_out.resize(n, 0.0);
-    llf_scratch.resize(n, 0.0);
+    if llf_out.len() < n {
+        llf_out.resize(n, 0.0);
+    }
+    if llf_scratch.len() < n {
+        llf_scratch.resize(n, 0.0);
+    }
     if let (Some(lo), Some(ls)) = (llf_out.get_mut(..n), llf_scratch.get_mut(..n)) {
         llf_from_lf_into(lf_rect.as_slice(), block_cols, block_rows, lo, ls);
         let cy = block_rows.min(block_cols);
@@ -630,33 +898,43 @@ pub fn render_varblock_into(
     by: u32,
     scratch: &mut VarblockRenderScratch,
 ) -> Result<()> {
-    dequantize_hf_block_into(
+    scratch.refresh_dequant_cache(params);
+    let hf_mul_f32 = params.hf_multiplier(hf_mul);
+    dequantize_hf_block_cached(
         transform,
         0,
         quant[0],
-        hf_mul,
+        hf_mul_f32,
+        scratch.qm_mul[0],
+        &scratch.bias_lut[0],
         params,
         &mut scratch.coeffs[0],
     )?;
-    dequantize_hf_block_into(
+    dequantize_hf_block_cached(
         transform,
         1,
         quant[1],
-        hf_mul,
+        hf_mul_f32,
+        scratch.qm_mul[1],
+        &scratch.bias_lut[1],
         params,
         &mut scratch.coeffs[1],
     )?;
-    dequantize_hf_block_into(
+    dequantize_hf_block_cached(
         transform,
         2,
         quant[2],
-        hf_mul,
+        hf_mul_f32,
+        scratch.qm_mul[2],
+        &scratch.bias_lut[2],
         params,
         &mut scratch.coeffs[2],
     )?;
 
     let (k_x, k_b) = cfl_factors;
-    apply_hf_cfl(&mut scratch.coeffs, k_x, k_b);
+    if quant[1].has_nonzero() || !k_x.is_finite() || !k_b.is_finite() {
+        apply_hf_cfl(&mut scratch.coeffs, k_x, k_b);
+    }
 
     for (coeff, plane) in scratch.coeffs.iter_mut().zip(lf) {
         write_llf_into(

@@ -509,17 +509,20 @@ impl CoeffMatrix {
     }
 
     /// Row-major backing storage.
+    #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[f32] {
         &self.data
     }
 
     /// Mutable row-major backing storage.
+    #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
         &mut self.data
     }
 
     /// Coefficient at column `x`, row `y`; `0.0` outside the matrix.
+    #[inline(always)]
     #[must_use]
     pub fn at(&self, x: usize, y: usize) -> f32 {
         if x < self.cols && y < self.rows {
@@ -531,6 +534,7 @@ impl CoeffMatrix {
 
     /// Sets the coefficient at column `x`, row `y`. Out-of-range writes are
     /// dropped.
+    #[inline(always)]
     pub fn set(&mut self, x: usize, y: usize, value: f32) {
         if x < self.cols && y < self.rows {
             self.data[y * self.cols + x] = value;
@@ -542,10 +546,28 @@ impl CoeffMatrix {
     /// allocation.
     pub fn reset(&mut self, rows: usize, cols: usize) {
         debug_assert!(rows <= cols, "coefficient matrices are always landscape");
+        let n = rows * cols;
         self.rows = rows;
         self.cols = cols;
-        self.data.clear();
-        self.data.resize(rows * cols, 0.0f32);
+        if self.data.len() == n {
+            self.data.fill(0.0f32);
+        } else {
+            self.data.clear();
+            self.data.resize(n, 0.0f32);
+        }
+    }
+
+    /// Reshapes the matrix to `rows x cols` without clearing existing entries,
+    /// for callers that overwrite every cell immediately afterwards.
+    #[inline(always)]
+    pub fn set_shape_dirty(&mut self, rows: usize, cols: usize) {
+        debug_assert!(rows <= cols, "coefficient matrices are always landscape");
+        let n = rows * cols;
+        self.rows = rows;
+        self.cols = cols;
+        if self.data.len() != n {
+            self.data.resize(n, 0.0f32);
+        }
     }
 
     /// Copies `llf` into the top-left corner, as I.8 requires of the LLF
@@ -602,12 +624,14 @@ impl SampleBlock {
     }
 
     /// Number of columns (`C`).
+    #[inline(always)]
     #[must_use]
     pub const fn cols(&self) -> usize {
         self.cols
     }
 
     /// Row-major backing storage.
+    #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[f32] {
         &self.data
@@ -643,6 +667,20 @@ impl SampleBlock {
         self.cols = cols;
         self.data.clear();
         self.data.resize(rows * cols, 0.0f32);
+    }
+
+    /// Reshapes the block to `rows x cols` and fills every sample with `value`.
+    #[inline(always)]
+    pub fn fill_rect(&mut self, rows: usize, cols: usize, value: f32) {
+        let n = rows * cols;
+        self.rows = rows;
+        self.cols = cols;
+        if self.data.len() == n {
+            self.data.fill(value);
+        } else {
+            self.data.clear();
+            self.data.resize(n, value);
+        }
     }
 }
 
@@ -994,20 +1032,22 @@ fn aux_idct_2x2(block: &Block8, s: usize) -> Block8 {
     result
 }
 
-/// I.9.3 DCT2x2.
-fn samples_dct2x2(coeffs: &CoeffMatrix) -> SampleBlock {
+/// I.9.3 DCT2x2 into an 8x8 stack block (zero heap allocation).
+fn block8_dct2x2(coeffs: &CoeffMatrix) -> Block8 {
     let mut block = Block8::from_coeffs(coeffs);
     block = aux_idct_2x2(&block, 2);
     block = aux_idct_2x2(&block, 4);
     block = aux_idct_2x2(&block, 8);
-    block.into_samples()
+    block
 }
 
-/// I.9.4 DCT4x4.
-fn samples_dct4x4(coeffs: &CoeffMatrix) -> SampleBlock {
+/// I.9.4 DCT4x4 into an 8x8 stack block (zero heap allocation).
+fn block8_dct4x4(coeffs: &CoeffMatrix) -> Block8 {
     let c = Block8::from_coeffs(coeffs);
     let dcs = aux_idct_2x2(&c, 2);
     let mut out = Block8::zeros();
+    let mut sample = [0.0f32; 16];
+    let mut scratch = [0.0f32; 16];
     for y in 0..2 {
         for x in 0..2 {
             let mut block = [0.0f32; 16];
@@ -1017,7 +1057,7 @@ fn samples_dct4x4(coeffs: &CoeffMatrix) -> SampleBlock {
                 }
             }
             block[0] = dcs.at(x, y);
-            let sample = idct_2d_raw(&block, 4, 4);
+            idct_2d_into(&block, 4, 4, &mut sample, &mut scratch);
             // result(4*i + k, 4*j + l) = sample(i, j, k, l): `k` is the column
             // within the 4x4 and `l` the row.
             for l in 0..4 {
@@ -1027,11 +1067,11 @@ fn samples_dct4x4(coeffs: &CoeffMatrix) -> SampleBlock {
             }
         }
     }
-    out.into_samples()
+    out
 }
 
-/// I.9.5 Hornuss.
-fn samples_hornuss(coeffs: &CoeffMatrix) -> SampleBlock {
+/// I.9.5 Hornuss into an 8x8 stack block (zero heap allocation).
+fn block8_hornuss(coeffs: &CoeffMatrix) -> Block8 {
     let c = Block8::from_coeffs(coeffs);
     let dcs = aux_idct_2x2(&c, 2);
     let mut out = Block8::zeros();
@@ -1065,7 +1105,7 @@ fn samples_hornuss(coeffs: &CoeffMatrix) -> SampleBlock {
             out.set(4 * x, 4 * y, c.at(x + 2, y + 2) + centre);
         }
     }
-    out.into_samples()
+    out
 }
 
 /// Gathers I.9.6/I.9.7's half-block coefficients: a 4-row by 8-column matrix
@@ -1082,18 +1122,20 @@ fn gather_half_4x8(c: &Block8, half: usize, dc: f32) -> [f32; 32] {
     coeffs
 }
 
-/// I.9.6 DCT8x4 and I.9.7 DCT4x8.
+/// I.9.6 DCT8x4 and I.9.7 DCT4x8 into an 8x8 stack block (zero heap allocation).
 ///
 /// The two clauses share their gather verbatim; they differ only in the sample
 /// shape they ask `IDCT_2D` for and in where the halves land. `vertical` is
 /// true for DCT8x4 ("two 8x4 vertical blocks", side by side).
-fn samples_dct8x4_or_4x8(coeffs: &CoeffMatrix, vertical: bool) -> SampleBlock {
+fn block8_dct8x4_or_4x8(coeffs: &CoeffMatrix, vertical: bool) -> Block8 {
     let c = Block8::from_coeffs(coeffs);
     let coef0 = c.at(0, 0);
     let coef1 = c.at(0, 1);
     let dcs = [coef0 + coef1, coef0 - coef1];
 
     let mut out = Block8::zeros();
+    let mut s = [0.0f32; 32];
+    let mut scratch = [0.0f32; 32];
     for (half, dc) in dcs.iter().enumerate() {
         let gathered = gather_half_4x8(&c, half, *dc);
         let placed = if DCT8X4_HALF_INDEX_IS_LOW_COORDINATE {
@@ -1103,7 +1145,7 @@ fn samples_dct8x4_or_4x8(coeffs: &CoeffMatrix, vertical: bool) -> SampleBlock {
         };
         if vertical {
             // IDCT_2D with (R, C) = (8, 4): 8 rows by 4 columns of samples.
-            let s = idct_2d_raw(&gathered, 8, 4);
+            idct_2d_into(&gathered, 8, 4, &mut s, &mut scratch);
             for iy in 0..8 {
                 for ix in 0..4 {
                     out.set(4 * placed + ix, iy, s[iy * 4 + ix]);
@@ -1111,7 +1153,7 @@ fn samples_dct8x4_or_4x8(coeffs: &CoeffMatrix, vertical: bool) -> SampleBlock {
             }
         } else {
             // IDCT_2D with (R, C) = (4, 8): 4 rows by 8 columns of samples.
-            let s = idct_2d_raw(&gathered, 4, 8);
+            idct_2d_into(&gathered, 4, 8, &mut s, &mut scratch);
             for iy in 0..4 {
                 for ix in 0..8 {
                     out.set(ix, 4 * placed + iy, s[iy * 8 + ix]);
@@ -1119,7 +1161,7 @@ fn samples_dct8x4_or_4x8(coeffs: &CoeffMatrix, vertical: bool) -> SampleBlock {
             }
         }
     }
-    out.into_samples()
+    out
 }
 
 /// I.9.8's orthonormal AFV basis.
@@ -1227,8 +1269,8 @@ pub const AFV_BASIS: [[f64; 16]; 16] = [
     ],
 ];
 
-/// I.9.8 AFV0-AFV3.
-fn samples_afv(coeffs: &CoeffMatrix, n: usize) -> SampleBlock {
+/// I.9.8 AFV0-AFV3 into an 8x8 stack block (zero heap allocation).
+fn block8_afv(coeffs: &CoeffMatrix, n: usize) -> Block8 {
     let c = Block8::from_coeffs(coeffs);
     let flip_x = n & 1;
     let flip_y = n / 2;
@@ -1273,7 +1315,9 @@ fn samples_afv(coeffs: &CoeffMatrix, n: usize) -> SampleBlock {
         }
     }
     coeffs_4x4[0] = c.at(0, 0) - c.at(1, 0) + c.at(0, 1);
-    let samples_4x4 = idct_2d_raw(&coeffs_4x4, 4, 4);
+    let mut samples_4x4 = [0.0f32; 16];
+    let mut scratch_16 = [0.0f32; 16];
+    idct_2d_into(&coeffs_4x4, 4, 4, &mut samples_4x4, &mut scratch_16);
     let x_base = if flip_x == 1 { 0 } else { 4 };
     for iy in 0..4 {
         for ix in 0..4 {
@@ -1289,7 +1333,9 @@ fn samples_afv(coeffs: &CoeffMatrix, n: usize) -> SampleBlock {
         }
     }
     coeffs_4x8[0] = c.at(0, 0) - c.at(0, 1);
-    let samples_4x8 = idct_2d_raw(&coeffs_4x8, 4, 8);
+    let mut samples_4x8 = [0.0f32; 32];
+    let mut scratch_32 = [0.0f32; 32];
+    idct_2d_into(&coeffs_4x8, 4, 8, &mut samples_4x8, &mut scratch_32);
     let y_base = if flip_y == 1 { 0 } else { 4 };
     for iy in 0..4 {
         for ix in 0..8 {
@@ -1297,7 +1343,7 @@ fn samples_afv(coeffs: &CoeffMatrix, n: usize) -> SampleBlock {
         }
     }
 
-    out.into_samples()
+    out
 }
 
 impl TransformType {
@@ -1313,15 +1359,15 @@ impl TransformType {
             return SampleBlock::zeros(self.sample_rows(), self.sample_cols());
         }
         match self {
-            Self::Hornuss => samples_hornuss(coefficients),
-            Self::Dct2x2 => samples_dct2x2(coefficients),
-            Self::Dct4x4 => samples_dct4x4(coefficients),
-            Self::Dct8x4 => samples_dct8x4_or_4x8(coefficients, true),
-            Self::Dct4x8 => samples_dct8x4_or_4x8(coefficients, false),
-            Self::Afv0 => samples_afv(coefficients, 0),
-            Self::Afv1 => samples_afv(coefficients, 1),
-            Self::Afv2 => samples_afv(coefficients, 2),
-            Self::Afv3 => samples_afv(coefficients, 3),
+            Self::Hornuss => block8_hornuss(coefficients).into_samples(),
+            Self::Dct2x2 => block8_dct2x2(coefficients).into_samples(),
+            Self::Dct4x4 => block8_dct4x4(coefficients).into_samples(),
+            Self::Dct8x4 => block8_dct8x4_or_4x8(coefficients, true).into_samples(),
+            Self::Dct4x8 => block8_dct8x4_or_4x8(coefficients, false).into_samples(),
+            Self::Afv0 => block8_afv(coefficients, 0).into_samples(),
+            Self::Afv1 => block8_afv(coefficients, 1).into_samples(),
+            Self::Afv2 => block8_afv(coefficients, 2).into_samples(),
+            Self::Afv3 => block8_afv(coefficients, 3).into_samples(),
             _ => {
                 // I.9.2: every remaining type is a plain DCTRxC.
                 let (rows, cols) = self.dct_shape().unwrap_or((8, 8));
@@ -1341,7 +1387,8 @@ impl TransformType {
     /// Sample-for-sample identical to the owning form: the plain `DCTRxC`
     /// types run the same [`idct_2d_into`] the owning wrapper runs (which
     /// writes every output sample, so `out`'s stale contents cannot leak),
-    /// and the special I.9.3-I.9.8 types delegate to it outright.
+    /// and the special I.9.3-I.9.8 types compute into a stack `Block8` and
+    /// copy into `out` with zero heap allocations.
     pub fn samples_from_coefficients_into(
         self,
         coefficients: &CoeffMatrix,
@@ -1354,18 +1401,38 @@ impl TransformType {
             out.reset(rows, cols);
             return;
         }
-        if self.dct_shape().is_none() {
-            *out = self.samples_from_coefficients(coefficients);
-            return;
-        }
+        let n = rows * cols;
         out.rows = rows;
         out.cols = cols;
-        // No zero-fill of the samples: `idct_2d_into` overwrites all of them.
-        out.data.truncate(rows * cols);
-        out.data.resize(rows * cols, 0.0f32);
-        scratch.truncate(rows * cols);
-        scratch.resize(rows * cols, 0.0f32);
-        idct_2d_into(coefficients.as_slice(), rows, cols, &mut out.data, scratch);
+        if out.data.len() != n {
+            out.data.resize(n, 0.0f32);
+        }
+        let special = match self {
+            Self::Hornuss => Some(block8_hornuss(coefficients)),
+            Self::Dct2x2 => Some(block8_dct2x2(coefficients)),
+            Self::Dct4x4 => Some(block8_dct4x4(coefficients)),
+            Self::Dct8x4 => Some(block8_dct8x4_or_4x8(coefficients, true)),
+            Self::Dct4x8 => Some(block8_dct8x4_or_4x8(coefficients, false)),
+            Self::Afv0 => Some(block8_afv(coefficients, 0)),
+            Self::Afv1 => Some(block8_afv(coefficients, 1)),
+            Self::Afv2 => Some(block8_afv(coefficients, 2)),
+            Self::Afv3 => Some(block8_afv(coefficients, 3)),
+            _ => None,
+        };
+        if let Some(block) = special {
+            out.data.copy_from_slice(&block.v);
+            return;
+        }
+        if scratch.len() < n {
+            scratch.resize(n, 0.0f32);
+        }
+        idct_2d_into(
+            coefficients.as_slice(),
+            rows,
+            cols,
+            &mut out.data,
+            &mut scratch[..n],
+        );
     }
 
     /// Half of [`Self::sample_rows`]. Exact: sample dimensions are always

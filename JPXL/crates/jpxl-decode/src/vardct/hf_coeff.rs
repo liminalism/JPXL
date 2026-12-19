@@ -68,11 +68,13 @@
 use jpxl_bitstream::{BitReader, trace_field};
 use jpxl_core::limits::AllocGuard;
 use jpxl_core::varblock::TransformType;
-use jpxl_entropy::SymbolDecoder;
+use jpxl_entropy::{PlainAnsStream, SymbolDecoder};
 
 use crate::error::{DecodeError, Result};
 use crate::vardct::block_ctx::HfBlockContext;
+use crate::vardct::lf::DequantPlane;
 use crate::vardct::order::{NaturalOrders, OrderLookup, PassOrders, read_hf_coeff_orders};
+use crate::vardct::render::{HfDequantParams, VarblockRenderScratch};
 
 // ---------------------------------------------------------------------------
 // Constants of the context model (I.4)
@@ -247,6 +249,7 @@ impl QuantCoeffBlock {
             rows: self.rows,
             cols: self.cols,
             data: &self.data,
+            has_nonzero: true,
         }
     }
 }
@@ -258,9 +261,18 @@ pub struct QuantCoeffSlice<'a> {
     rows: usize,
     cols: usize,
     data: &'a [i32],
+    has_nonzero: bool,
 }
 
 impl<'a> QuantCoeffSlice<'a> {
+    /// Whether any HF coefficient in this block may be non-zero.
+    ///
+    /// When `false`, every element of [`Self::as_slice`] is guaranteed `0`,
+    /// allowing downstream dequantization and CfL to skip per-cell work.
+    #[must_use]
+    pub const fn has_nonzero(self) -> bool {
+        self.has_nonzero
+    }
     /// Number of rows (I.3.2's `bheight`).
     #[must_use]
     pub const fn rows(self) -> usize {
@@ -301,6 +313,7 @@ struct VarblockCoeffMeta {
     offset: usize,
     rows: usize,
     cols: usize,
+    has_nonzero: [bool; NUM_CHANNELS],
 }
 
 /// One varblock as I.4 needs to see it.
@@ -388,6 +401,7 @@ impl HfCoefficients {
                 offset: total_cells,
                 rows,
                 cols,
+                has_nonzero: [false; NUM_CHANNELS],
             });
             total_cells = next_cells;
         }
@@ -439,7 +453,16 @@ impl HfCoefficients {
             rows: meta.rows,
             cols: meta.cols,
             data,
+            has_nonzero: meta.has_nonzero[channel],
         })
+    }
+
+    fn mark_nonzero(&mut self, varblock: usize, channel: usize) {
+        if let Some(meta) = self.meta.get_mut(varblock)
+            && let Some(flag) = meta.has_nonzero.get_mut(channel)
+        {
+            *flag = true;
+        }
     }
 
     fn block_slice_mut(&mut self, varblock: usize, channel: usize) -> Result<&mut [i32]> {
@@ -651,6 +674,7 @@ const fn non_zeros_context(block_ctx: usize, nb_block_ctx: usize, predicted: u32
 /// means `non_zeros` exceeded what the remaining positions can hold — a
 /// malformed stream, and the only way either constant table could be indexed
 /// out of range.
+#[cfg(test)]
 #[inline(always)]
 fn coefficient_context(
     block_ctx: usize,
@@ -673,7 +697,30 @@ fn coefficient_context(
     Ok(within + block_ctx * COEFFICIENT_CONTEXTS + NON_ZEROS_CONTEXTS * nb_block_ctx)
 }
 
+/// Fast power-of-two `within` index for [`coefficient_context`], avoiding two
+/// 64-bit divisions per HF coefficient when `num_blocks` is a power of two (all
+/// Table I.1 transforms).
+#[inline(always)]
+fn coefficient_context_within_pow2(
+    k: usize,
+    non_zeros: u32,
+    nb_shift: u32,
+    nb_mask: usize,
+    prev: usize,
+) -> Result<usize> {
+    let nz = (non_zeros as usize + nb_mask) >> nb_shift;
+    let kk = k >> nb_shift;
+    if (nz | kk) >= COEFF_NUM_NONZERO_CONTEXT.len() {
+        return Err(DecodeError::out_of_range(
+            "non_zeros",
+            "I.4",
+            u64::from(non_zeros),
+        ));
+    }
+    Ok((COEFF_NUM_NONZERO_CONTEXT[nz] + COEFF_FREQ_CONTEXT[kk]) as usize * 2 + prev)
+}
 /// `UnpackSigned(u)` (18181-1 B.3): `u / 2` if even, `-(u + 1) / 2` if odd.
+#[inline(always)]
 const fn unpack_signed(u: u32) -> i32 {
     if u.is_multiple_of(2) {
         0i32.wrapping_add_unsigned(u / 2)
@@ -980,6 +1027,9 @@ fn decode_hf_group_with_prev_reading_scratch(
 
     // C.3.2: the histograms came from HfGlobal; the ANS state starts here.
     histograms.restart(reader)?;
+    let plain_ans = histograms.is_plain_ans();
+    let shift = params.shift;
+    let coeff_ctx_global_base = NON_ZEROS_CONTEXTS * nb_block_ctx + offset;
 
     let mut grid = NonZerosGrid::from_scratch(
         scratch,
@@ -1001,6 +1051,8 @@ fn decode_hf_group_with_prev_reading_scratch(
 
         let order_id = vb.transform.order_id();
         let num_blocks = vb.transform.num_blocks();
+        let nb_shift = num_blocks.trailing_zeros();
+        let nb_mask = num_blocks - 1;
         let size = vb.transform.coeff_rows() * vb.transform.coeff_cols();
         // Table I.1's largest varblock is 256x256 samples, so both fit u32.
         let num_blocks_u32 = u32::try_from(num_blocks)
@@ -1029,7 +1081,11 @@ fn decode_hf_group_with_prev_reading_scratch(
 
             let predicted = grid.predicted(channel, sx, sy);
             let ctx = non_zeros_context(block_ctx, nb_block_ctx, predicted) + offset;
-            let non_zeros = histograms.read_uint(reader, ctx)?;
+            let non_zeros = if plain_ans {
+                histograms.read_ans_uint(reader, ctx)?
+            } else {
+                histograms.read_uint(reader, ctx)?
+            };
 
             // A conforming stream cannot promise more non-zero coefficients
             // than the HF positions of the varblock can hold; the equality
@@ -1044,7 +1100,7 @@ fn decode_hf_group_with_prev_reading_scratch(
                 ));
             }
 
-            let per_block = non_zeros.div_ceil(num_blocks_u32);
+            let per_block = (non_zeros + num_blocks_u32 - 1) >> nb_shift;
             for j in 0..block_rows {
                 for i in 0..block_cols {
                     grid.set(channel, sx + i, sy + j, per_block);
@@ -1064,21 +1120,31 @@ fn decode_hf_group_with_prev_reading_scratch(
                 ));
             }
 
+            coefficients.mark_nonzero(index, channel);
             let block = coefficients.block_slice_mut(index, channel)?;
+            let ctx_base = block_ctx * COEFFICIENT_CONTEXTS + coeff_ctx_global_base;
             let mut remaining = non_zeros;
             let mut previous_was_nonzero = non_zeros <= size_u32 / 16;
             let mut k = num_blocks;
             while k < size {
                 let prev = usize::from(previous_was_nonzero);
-                let ctx =
-                    coefficient_context(block_ctx, nb_block_ctx, k, remaining, num_blocks, prev)?
-                        + offset;
-                let ucoeff = histograms.read_uint(reader, ctx)?;
+                let within =
+                    coefficient_context_within_pow2(k, remaining, nb_shift, nb_mask, prev)?;
+                let ctx = within + ctx_base;
+                let ucoeff = if plain_ans {
+                    histograms.read_ans_uint(reader, ctx)?
+                } else {
+                    histograms.read_uint(reader, ctx)?
+                };
                 if ucoeff != 0 {
                     let value = unpack_signed(ucoeff);
-                    let shifted = value.checked_shl(params.shift).ok_or_else(|| {
-                        DecodeError::out_of_range("pass shift", "F.2", u64::from(params.shift))
-                    })?;
+                    let shifted = if shift == 0 {
+                        value
+                    } else {
+                        value.checked_shl(shift).ok_or_else(|| {
+                            DecodeError::out_of_range("pass shift", "F.2", u64::from(shift))
+                        })?
+                    };
                     let cell = order[k] as usize;
                     let slot = block.get_mut(cell).ok_or_else(|| {
                         DecodeError::out_of_range("coefficient order entry", "I.3.1", cell as u64)
@@ -1116,6 +1182,297 @@ fn decode_hf_group_with_prev_reading_scratch(
 
     // C.3.2: the section's HF stream must land exactly on its terminal state.
     histograms.finish()?;
+    Ok(())
+}
+
+/// Entropy source for [`decode_and_render_hf_group_single_pass`]: prefers a
+/// zero-copy borrowed [`PlainAnsStream`] and falls back to an owned
+/// [`SymbolDecoder`] when LZ77 or prefix codes are active.
+pub(crate) enum HfEntropy<'a> {
+    Plain(PlainAnsStream<'a>),
+    General(&'a mut SymbolDecoder),
+}
+
+impl HfEntropy<'_> {
+    #[inline]
+    fn restart(&mut self, reader: &mut BitReader<'_>) -> Result<()> {
+        match self {
+            Self::Plain(s) => s.restart(reader)?,
+            Self::General(d) => d.restart(reader)?,
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn read_uint(&mut self, reader: &mut BitReader<'_>, ctx: usize) -> Result<u32> {
+        Ok(match self {
+            Self::Plain(s) => s.read_uint(reader, ctx)?,
+            Self::General(d) => d.read_uint(reader, ctx)?,
+        })
+    }
+
+    #[inline]
+    fn finish(&self) -> Result<()> {
+        match self {
+            Self::Plain(s) => s.finish()?,
+            Self::General(d) => d.finish()?,
+        }
+        Ok(())
+    }
+}
+
+/// Fused single-pass VarDCT group decoder + dequantizer + IDCT renderer.
+///
+/// Decodes each varblock's non-zero HF coefficients directly into L1-resident
+/// `render_scratch.coeffs` (skipping the 768 KiB per-group `HfCoefficients`
+/// arena and all zero-coefficient scans), immediately applies I.6 CfL (only
+/// when Y had non-zero HF), I.8 LLF, and I.9 IDCT, and invokes `on_varblock`
+/// with the rendered `[SampleBlock; 3]`. Bit-identical to running
+/// [`decode_hf_group`] followed by [`crate::vardct::render::render_varblock_into`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fuses I.4 HF decode with I.5.3/I.6/I.8/I.9 per-varblock rendering"
+)]
+pub(crate) fn decode_and_render_hf_group_single_pass<F, Cfl>(
+    reader: &mut BitReader<'_>,
+    params: &HfGroupParams,
+    varblocks: &[HfVarblock],
+    orders: &OrderLookup<'_>,
+    entropy: &mut HfEntropy<'_>,
+    model: &HfBlockContext,
+    dequant: &HfDequantParams<'_>,
+    origin_bx: u32,
+    origin_by: u32,
+    lf: [&DequantPlane; NUM_CHANNELS],
+    cfl_at: Cfl,
+    hf_scratch: &mut HfDecodeScratch,
+    render_scratch: &mut VarblockRenderScratch,
+    guard: &mut AllocGuard,
+    mut on_varblock: F,
+) -> Result<()>
+where
+    Cfl: Fn(u32, u32) -> (f32, f32),
+    F: FnMut(&HfVarblock, &[jpxl_core::varblock::SampleBlock; NUM_CHANNELS]) -> Result<()>,
+{
+    let nb_block_ctx = model.nb_block_ctx();
+    let preset_bits = ceil_log2(params.num_hf_presets.max(1));
+    let hfp = trace_field!(reader, "hf_coeff.hfp", reader.read_bits(preset_bits))?;
+    if hfp >= params.num_hf_presets.max(1) {
+        return Err(DecodeError::out_of_range("hfp", "I.4", u64::from(hfp)));
+    }
+    let offset = CONTEXTS_PER_BLOCK_CTX * nb_block_ctx * hfp as usize;
+
+    entropy.restart(reader)?;
+    let shift = params.shift;
+    let coeff_ctx_global_base = NON_ZEROS_CONTEXTS * nb_block_ctx + offset;
+
+    let (qm_mul, bias_luts_ref) = render_scratch.refresh_and_get_dequant(dequant);
+    let bias_luts = *bias_luts_ref;
+
+    let mut grid = NonZerosGrid::from_scratch(
+        hf_scratch,
+        params.blocks_w as usize,
+        params.blocks_h as usize,
+        guard,
+    )?;
+
+    for vb in varblocks {
+        let (bx, by) = (vb.bx as usize, vb.by as usize);
+        let (block_rows, block_cols) = vb.transform.block_dims();
+        if bx + block_cols > grid.width || by + block_rows > grid.height {
+            return Err(DecodeError::out_of_range(
+                "varblock outside the group grid",
+                "I.4",
+                vb.bx as u64,
+            ));
+        }
+
+        let order_id = vb.transform.order_id();
+        let num_blocks = vb.transform.num_blocks();
+        let nb_shift = num_blocks.trailing_zeros();
+        let nb_mask = num_blocks - 1;
+        let coeff_rows = vb.transform.coeff_rows();
+        let coeff_cols = vb.transform.coeff_cols();
+        let size = coeff_rows * coeff_cols;
+        let num_blocks_u32 = u32::try_from(num_blocks)
+            .map_err(|_| DecodeError::out_of_range("num_blocks", "I.4", num_blocks as u64))?;
+        let size_u32 = u32::try_from(size)
+            .map_err(|_| DecodeError::out_of_range("size", "I.4", size as u64))?;
+
+        let hf_mul_f32 = dequant.hf_multiplier(vb.hf_mul);
+        let mut has_hf = [false; NUM_CHANNELS];
+
+        for &channel in &CHANNEL_DECODE_ORDER {
+            let block_ctx = block_context(
+                model,
+                channel,
+                order_id,
+                vb.hf_mul,
+                vb.qdc,
+                params.lf_idx_is_zero,
+            )?;
+
+            let predicted = grid.predicted(channel, bx, by);
+            let ctx = non_zeros_context(block_ctx, nb_block_ctx, predicted) + offset;
+            let non_zeros = entropy.read_uint(reader, ctx)?;
+
+            let capacity = size_u32 - num_blocks_u32;
+            if non_zeros > capacity {
+                return Err(DecodeError::out_of_range(
+                    "non_zeros",
+                    "I.4",
+                    u64::from(non_zeros),
+                ));
+            }
+
+            let per_block = (non_zeros + num_blocks_u32 - 1) >> nb_shift;
+            for j in 0..block_rows {
+                for i in 0..block_cols {
+                    grid.set(channel, bx + i, by + j, per_block);
+                }
+            }
+
+            if non_zeros == 0 {
+                continue;
+            }
+            has_hf[channel] = true;
+
+            let matrix = dequant.matrices.for_transform(vb.transform, channel)?;
+            if matrix.rows() != coeff_rows || matrix.cols() != coeff_cols {
+                return Err(DecodeError::out_of_range(
+                    "dequantization matrix shape",
+                    "I.2.4",
+                    matrix.rows() as u64,
+                ));
+            }
+            let scale = hf_mul_f32 * qm_mul[channel];
+            let bias_lut = &bias_luts[channel];
+
+            let Some(coeff_mat) = render_scratch.coeff_matrix_mut(channel) else {
+                return Err(DecodeError::out_of_range(
+                    "coefficient channel index",
+                    "I.4",
+                    channel as u64,
+                ));
+            };
+            coeff_mat.reset(coeff_rows, coeff_cols);
+
+            let order = orders.order(order_id, channel)?;
+            if order.len() != size {
+                return Err(DecodeError::out_of_range(
+                    "coefficient order length",
+                    "I.3.1",
+                    order.len() as u64,
+                ));
+            }
+
+            let m_slice = matrix.as_slice();
+            let o_slice = coeff_mat.as_mut_slice();
+            let ctx_base = block_ctx * COEFFICIENT_CONTEXTS + coeff_ctx_global_base;
+            let mut remaining = non_zeros;
+            let mut previous_was_nonzero = non_zeros <= size_u32 / 16;
+            let mut k = num_blocks;
+
+            if shift == 0
+                && (size >> nb_shift) <= COEFF_FREQ_CONTEXT.len()
+                && let HfEntropy::Plain(plain) = entropy
+                && let Some(block_clusters) = plain
+                    .clusters()
+                    .get(ctx_base..ctx_base + COEFFICIENT_CONTEXTS)
+            {
+                while k < size {
+                    let nz = ((remaining as usize + nb_mask) >> nb_shift) & 63;
+                    let kk = (k >> nb_shift) & 63;
+                    let within = (COEFF_NUM_NONZERO_CONTEXT[nz] + COEFF_FREQ_CONTEXT[kk]) as usize
+                        * 2
+                        + usize::from(previous_was_nonzero);
+                    let cluster = usize::from(*block_clusters.get(within).ok_or_else(|| {
+                        DecodeError::out_of_range("coefficient context", "I.4", within as u64)
+                    })?);
+                    let ucoeff = plain.read_uint_for_cluster(reader, cluster)?;
+                    if ucoeff != 0 {
+                        let value = unpack_signed(ucoeff);
+                        let cell = order[k] as usize;
+                        let (Some(dst), Some(&m)) = (o_slice.get_mut(cell), m_slice.get(cell))
+                        else {
+                            return Err(DecodeError::out_of_range(
+                                "coefficient order entry",
+                                "I.3.1",
+                                cell as u64,
+                            ));
+                        };
+                        let adjusted = VarblockRenderScratch::bias_adjust_with_lut(
+                            bias_lut, dequant, value, channel,
+                        );
+                        *dst = adjusted * scale * m;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    previous_was_nonzero = ucoeff != 0;
+                    k += 1;
+                }
+            } else {
+                while k < size {
+                    let prev = usize::from(previous_was_nonzero);
+                    let within =
+                        coefficient_context_within_pow2(k, remaining, nb_shift, nb_mask, prev)?;
+                    let ucoeff = entropy.read_uint(reader, within + ctx_base)?;
+                    if ucoeff != 0 {
+                        let value = unpack_signed(ucoeff);
+                        let shifted = if shift == 0 {
+                            value
+                        } else {
+                            value.checked_shl(shift).ok_or_else(|| {
+                                DecodeError::out_of_range("pass shift", "F.2", u64::from(shift))
+                            })?
+                        };
+                        let cell = order[k] as usize;
+                        let (Some(dst), Some(&m)) = (o_slice.get_mut(cell), m_slice.get(cell))
+                        else {
+                            return Err(DecodeError::out_of_range(
+                                "coefficient order entry",
+                                "I.3.1",
+                                cell as u64,
+                            ));
+                        };
+                        let adjusted = VarblockRenderScratch::bias_adjust_with_lut(
+                            bias_lut, dequant, shifted, channel,
+                        );
+                        *dst = adjusted * scale * m;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    previous_was_nonzero = ucoeff != 0;
+                    k += 1;
+                }
+            }
+
+            if remaining != 0 {
+                return Err(DecodeError::out_of_range(
+                    "undelivered non-zero coefficients",
+                    "I.4",
+                    u64::from(remaining),
+                ));
+            }
+        }
+
+        let (lf_bx, lf_by) = (vb.bx + origin_bx, vb.by + origin_by);
+        render_scratch.finish_dequantized_varblock(
+            vb.transform,
+            has_hf,
+            cfl_at(lf_bx * 8, lf_by * 8),
+            lf,
+            lf_bx,
+            lf_by,
+        );
+        on_varblock(vb, render_scratch.samples())?;
+    }
+
+    entropy.finish()?;
     Ok(())
 }
 

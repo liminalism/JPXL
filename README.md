@@ -9,6 +9,7 @@ A clean-room, pure-Rust **JPEG XL (ISO/IEC 18181)** decoder, encoder, and lossle
 - **Byte-exact lossless JPEG-1 recompression & reconstruction:** `recompress_jpeg` / `reconstruct_jpeg` (and `jpxl encode --lossless-jpeg` / `jpxl decode --reconstruct-jpeg`) shrink existing JPEGs without re-encoding pixels and recover the exact original bytes — verified 100% bidirectionally against `cjxl`/`djxl` v0.13.0 across 172 valid JPEGs (baseline & progressive, 4:4:4/4:2:2/4:4:0/4:2:0, redundant 2× sampling, greyscale, 3-component RGB, `DRI`, multi-chunk ICC/EXIF/XMP/COM, `0xFF` fill bytes, and trailing bytes).
 - **Perceptual quality-floor lossy encoder:** `--quality N` (`0..=100`, `100` = lossless) finds the smallest codestream whose reconstructed pixels score at least `N` on the in-tree deterministic SSIMULACRA2 (`ssimulacra2-jpxl-2`), with default-on text/UI routing (`--no-text-routing` opts out), opt-in `--perceptual-metric hybrid` ringing guard, native RGB/RGBA/greyscale 8- and 16-bit support, and `--bpp` / `--global-scale` expert modes.
 - **High-density lossless Modular encoder:** beats `cjxl -d 0 -e 7` by **−7.2%** overall at `--effort 7` (up to −16% on UI, diagrams, RGBA, and 16-bit), while `--effort 1` runs at **4.2–4.7 MP/s** (faster than `cjxl -d 0 -e 7` on 3 of 4 anchors), preserving 16-bit precision and non-zero RGB under transparent alpha.
+- **Fast, low-memory 8-bit decoder:** fused zero-barrier VarDCT row bands, 2D tiled Gaborish/EPF restoration, AVX2 small IDCTs and XYB→sRGB8 conversion, and zero-barrier Modular RGB8 streaming beat `djxl v0.13.0` on **6/6 tested 8-bit PPM streams** (+4.7% to +63.0% throughput) with **−21% to −68% lower peak RSS** (`58–60 MB` vs `76 MB` on 11 MP VarDCT).
 - **Opt-in HDR display tone mapping:** BT.2100 PQ/HLG transfer functions, BT.2020/P3/sRGB gamut matrices, and `Rec2408` / `Reinhard` / `Hable` tone mapping (`Decoder::with_tone_mapping`, `with_display_nits`, CLI `--tone-map` / `--display-nits`), while default decoding stays as-stored per Part 3 §4.1.2.
 
 ## Install
@@ -92,32 +93,51 @@ assert_eq!(restored_jpg, orig_jpg);
 
 ## Benchmarks vs `libjxl` (`v0.13.0`)
 
-Measured on 4 pinned physical **AMD EPYC 7B12** cores (`taskset -c 0,1,2,3`, 4 threads, static musl release build at `ff065a042d5c` vs pinned `cjxl`/`djxl` v0.13.0 `196a43d9`). Every lossy output was decoded through `djxl v0.13.0` to canonical RGB8 PPM and scored by one immutable `jpxl-score` build (`ssimulacra2-jpxl-2`, independent rust-av `ssimulacra2`, `butteraugli_pnorm3`, `butteraugli` max). Lossless streams were verified sample-for-sample through `djxl`. Cloud VM timings are diagnostic comparative measurements; byte counts and quality scores are deterministic. Full methodology, per-image curves, CIs, and raw artifact hashes live in [JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md](JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md).
+Measured on 4 pinned physical **AMD EPYC 7B12** cores (`taskset -c 0,1,2,3`, 4 threads, release build vs pinned `cjxl`/`djxl` v0.13.0 `196a43d9`). Cloud VM timings are comparative measurements; byte counts and quality scores are deterministic. Full encoding methodology, per-image curves, CIs, and raw artifact hashes live in [JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md](JPXL/docs/experiments/2026-12-17-post-fix-colab-verification-and-jpeg-sweep.md).
 
-### Lossy VarDCT (9-image stratified set vs `cjxl -e 7`)
+### Encoding
 
-| Preset | Images | Bytes vs `cjxl -e 7` (SSIM2 BD-rate) | Butteraugli p3 BD-rate | Encode MP/s (4c) | Decode MP/s (4c)¹ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `jpxl --effort balanced` | 9 | **−0.6%** (vs `6dce0a3`: **−3.7%** med / −8.6% mean) | +7.4% | 0.47 | **16.3–26.6** (`djxl` 54–85) |
-| `jpxl --effort fast` | 9 | +11.2% (vs `6dce0a3`: **−3.3%**) | +25.3% | **2.2–6.0** (`cjxl` 5.2–6.8) | **16.3–26.6** (`djxl` 54–85) |
+Every lossy output was decoded through `djxl v0.13.0` to canonical RGB8 PPM and scored by one immutable `jpxl-score` build (`ssimulacra2-jpxl-2`, independent rust-av `ssimulacra2`, `butteraugli_pnorm3`, `butteraugli` max). Lossless streams were verified sample-for-sample through `djxl`.
 
-¹ *Pure-VarDCT `--bpp` curves without text routing. Under `--quality`, default-on text/UI routing additionally cuts UI/diagram bytes by **−57.4%** geometric mean with 0/12 photo false positives, and the retrained 75-case `ssimulacra2-jpxl-2` controller meets 96/96 self-verified floors (0 `rescued_fresh_structure`, 1.56 mean probes on `balanced`). Peak lossy decode RSS on 11 MP is `287 MB`.*
+**Lossy VarDCT** (9-image stratified set vs `cjxl -e 7`)
 
-### Lossless Modular (19 images across 9 classes vs `cjxl -d 0 -e 7`, 38/38 exact)
-
-| Corpus | JPXL effort | Bytes vs `cjxl -d 0 -e 7` | Encode MP/s (4c) | Decode MP/s (4c)² |
+| Preset | Images | Bytes vs `cjxl -e 7` (SSIM2 BD-rate) | Butteraugli p3 BD-rate | Encode MP/s (4c) |
 | --- | ---: | ---: | ---: | ---: |
-| All 19 images (fast tier) | 1 | +54.3% (`1.543×`) | **4.28** (`cjxl` 3.82) | 10.5–11.3 |
-| Photos (`natural` + `difficult`, `n=5`) | 7 | +6.2% (`1.062×`) | 0.36 (all-class med) | 10.5–11.3 |
-| UI & diagrams (`n=6`) | 7 | **−14.9%** (`0.851×`) | — | 11.0 |
-| Native 16-bit (`n=2`) | 7 | **−7.0%** (`0.930×`) | — | **7.57** (`djxl` 4.52) |
-| Expanded 8→16-bit (`n=2`) | 7 | **−16.1%** (`0.839×`) | — | — |
-| RGBA8 / RGBA16 (`n=2`) | 7 | **−13.2%** (`0.868×`) | — | — |
-| **All 19 images (geomean)** | **7** | **−7.2%** (`0.9285×`) | 0.36 | — |
+| `jpxl --effort balanced` | 9 | **−0.6%** (vs `6dce0a3`: **−3.7%** med / −8.6% mean) | +7.4% | 0.47 |
+| `jpxl --effort fast` | 9 | +11.2% (vs `6dce0a3`: **−3.3%**) | +25.3% | **2.2–6.0** (`cjxl` 5.2–6.8) |
 
-² *End-to-end CLI decode including PPM / PNG16 serialization. At effort 1, Modular encode (`4.2–4.7 MP/s` 8-bit, `3.18 MP/s` 16-bit) beats `cjxl -d 0 -e 7` on 3 of 4 anchors (`0.48×–0.76×` wall). On 16-bit lossless PNG16 decode, `jpxl decode` is **1.64× faster** than `djxl` on JPXL streams (`7.57` vs `4.52 MP/s`) and matches `djxl` on `cjxl` streams (`3.40` vs `3.42 MP/s`).*
+¹ *Pure-VarDCT `--bpp` curves without text routing. Under `--quality`, default-on text/UI routing additionally cuts UI/diagram bytes by **−57.4%** geometric mean with 0/12 photo false positives, and the retrained 75-case `ssimulacra2-jpxl-2` controller meets 96/96 self-verified floors (0 `rescued_fresh_structure`, 1.56 mean probes on `balanced`).*
 
-**Where `libjxl` still leads:** Butteraugli distortion (which `cjxl -d` directly optimizes), ~3× faster 8-bit decode throughput (`djxl` AVX2), and `Balanced` encode wall time. Local reproduction scripts live in `JPXL/tools/bench_vs_libjxl.sh` and `JPXL/tools/codec_compare.py`.
+**Lossless Modular** (19 images across 9 classes vs `cjxl -d 0 -e 7`, 38/38 exact)
+
+| Corpus | JPXL effort | Bytes vs `cjxl -d 0 -e 7` | Encode MP/s (4c)² |
+| --- | ---: | ---: | ---: |
+| All 19 images (fast tier) | 1 | +54.3% (`1.543×`) | **4.28** (`cjxl` 3.82) |
+| Photos (`natural` + `difficult`, `n=5`) | 7 | +6.2% (`1.062×`) | 0.36 (all-class med) |
+| UI & diagrams (`n=6`) | 7 | **−14.9%** (`0.851×`) | — |
+| Native 16-bit (`n=2`) | 7 | **−7.0%** (`0.930×`) | — |
+| Expanded 8→16-bit (`n=2`) | 7 | **−16.1%** (`0.839×`) | — |
+| RGBA8 / RGBA16 (`n=2`) | 7 | **−13.2%** (`0.868×`) | — |
+| **All 19 images (geomean)** | **7** | **−7.2%** (`0.9285×`) | 0.36 |
+
+² *At effort 1, Modular encode (`4.2–4.7 MP/s` 8-bit, `3.18 MP/s` 16-bit) beats `cjxl -d 0 -e 7` on 3 of 4 anchors (`0.48×–0.76×` wall).*
+
+### Decoding
+
+End-to-end 8-bit CLI decode to RGB8 PPM (12 balanced interleaved runs per stream on 4 pinned physical cores, median MP/s and peak RSS, byte-identical output verified on all 6 streams):
+
+| Stream | Pixels | JPXL MP/s | `djxl` MP/s | Speed vs `djxl` | JPXL RSS | `djxl` RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Modular JPXL photo | 10.99 MP | **88.5** | 54.3 | **+63.0%** | **49 MB** | 85 MB |
+| Modular JPXL UI | 1.75 MP | **62.6** | 46.2 | **+35.5%** | **23 MB** | 45 MB |
+| Modular `cjxl` photo | 10.99 MP | **14.8** | 13.9 | **+6.5%** | **26 MB** | 81 MB |
+| Modular `cjxl` UI | 1.75 MP | **19.0** | 16.7 | **+13.8%** | **14 MB** | 24 MB |
+| VarDCT JPXL | 10.99 MP | **79.0** | 75.3 | **+4.9%** | **60 MB** | 76 MB |
+| VarDCT `cjxl` | 10.99 MP | **75.8** | 72.4 | **+4.7%** | **58 MB** | 76 MB |
+
+On 16-bit lossless PNG16 decode, `jpxl decode` is **1.64× faster** than `djxl` on JPXL streams (**7.57** vs `4.52 MP/s`) and matches `djxl` on `cjxl` streams (`3.40` vs `3.42 MP/s`).
+
+**Where `libjxl` still leads:** Butteraugli distortion (which `cjxl -d` directly optimizes) and `Balanced` / effort-7 Modular encode wall time. Local reproduction scripts live in `JPXL/tools/bench_vs_libjxl.sh` and `JPXL/tools/codec_compare.py`.
 
 ## Scope & Limits
 

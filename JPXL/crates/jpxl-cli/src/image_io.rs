@@ -4,8 +4,10 @@
 //! `jpxl-decode`: applications using raw pixel buffers should not compile a
 //! PNG/JPEG/TIFF stack they never call.
 
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::mpsc;
 
 use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, Rgba};
 use jpxl_bitstream::BitReader;
@@ -358,6 +360,262 @@ fn alpha_info(encoded: &[u8], image: &jpxl_decode::DecodedImage) -> Option<Alpha
     })
 }
 
+const ALPHA_FORMAT_ERROR: &str =
+    "the output format cannot store alpha; pass `--background #RRGGBB` to flatten transparency";
+
+/// The fixed intermediate chunk of the serial [`write_ppm_stream`] path: one
+/// reusable ~64 KiB buffer, so peak RSS is independent of the frame size.
+const STREAM_CHUNK: usize = 64 * 1024;
+
+/// Pixels per job on the pipelined path; each worker owns one reusable buffer.
+const PARALLEL_CHUNK_PIXELS: usize = 128 * 1024;
+
+/// Below this side length the serial path wins: thread setup and the extra
+/// buffers would cost more than the overlap saves.
+const PARALLEL_MIN_SIDE: u32 = 512;
+
+/// Workers are capped; more would only add buffers without more I/O overlap.
+const MAX_WORKERS: usize = 3;
+
+/// A fully validated, allocation-free description of an 8-bit opaque native
+/// RGB PPM frame: the narrow streaming writer needs nothing else.
+pub struct PpmStreamPlan<'a> {
+    width: u32,
+    height: u32,
+    pixels: usize,
+    red: &'a jpxl_decode::Plane,
+    green: &'a jpxl_decode::Plane,
+    blue: &'a jpxl_decode::Plane,
+}
+
+/// Plans the narrow streaming fast path: exactly `PPM`, 3 colour planes and no
+/// extra plane (never alpha), every plane natively 8-bit, and dimensions that
+/// fit the plane lengths. Any other input keeps the buffered writers.
+///
+/// This runs before any output is opened, so an alpha-bearing or malformed
+/// frame is rejected without truncating an existing file.
+pub fn plan_stream_output<'a>(
+    encoded: &[u8],
+    image: &'a jpxl_decode::DecodedImage,
+    format: RasterFormat,
+    background: Option<Background>,
+) -> Result<Option<PpmStreamPlan<'a>>, String> {
+    let alpha = alpha_info(encoded, image);
+    if alpha.is_some() && !format.supports_alpha() && background.is_none() {
+        return Err(ALPHA_FORMAT_ERROR.to_owned());
+    }
+    let want_16 = format.supports_16_bit()
+        && image
+            .planes
+            .iter()
+            .take(image.num_colour_channels + usize::from(alpha.is_some()))
+            .any(|plane| plane.bits_per_sample > 8);
+    // Three planes is not enough: they must be the three colour channels, or a
+    // gray frame with two extras would be streamed as bogus R/G/B.
+    if format != RasterFormat::Ppm
+        || want_16
+        || alpha.is_some()
+        || image.num_colour_channels != 3
+        || image.planes.len() != 3
+    {
+        return Ok(None);
+    }
+    let pixels = pixel_count(image)?;
+    let [red, green, blue] = image.planes.as_slice() else {
+        return Ok(None);
+    };
+    let native = |plane: &jpxl_decode::Plane| {
+        plane.max_value() == u32::from(u8::MAX) && plane.samples.len() >= pixels
+    };
+    if !(native(red) && native(green) && native(blue)) {
+        return Ok(None);
+    }
+    Ok(Some(PpmStreamPlan {
+        width: image.width,
+        height: image.height,
+        pixels,
+        red,
+        green,
+        blue,
+    }))
+}
+
+/// Streams the planned frame: `P6` header, then interleaved clamped pixels.
+///
+/// Small frames and single-core hosts keep the serial 64 KiB path; otherwise
+/// the interleave runs on up to [`MAX_WORKERS`] scoped workers while the main
+/// thread writes their buffers in exact order, so only a handful of chunk
+/// buffers are ever live. Every sample is already 0..=255 at native depth, so
+/// the only work is the interleave, which the zipped iterators let LLVM
+/// auto-vectorize.
+pub fn write_ppm_stream<W: std::io::Write + ?Sized>(
+    plan: PpmStreamPlan<'_>,
+    out: &mut W,
+) -> std::io::Result<()> {
+    writeln!(out, "P6\n{} {}\n255", plan.width, plan.height)?;
+    let workers = pipeline_workers(plan.width, plan.height);
+    if workers == 0 {
+        write_ppm_serial(&plan, out)
+    } else {
+        write_ppm_pipelined(&plan, out, workers)
+    }
+}
+
+/// Worker count for the pipelined path; `0` keeps the serial path (small frame
+/// or a single core).
+fn pipeline_workers(width: u32, height: u32) -> usize {
+    if width < PARALLEL_MIN_SIDE || height < PARALLEL_MIN_SIDE {
+        return 0;
+    }
+    let available = match std::thread::available_parallelism() {
+        Ok(count) => count.get(),
+        Err(_) => 1,
+    };
+    available.saturating_sub(1).min(MAX_WORKERS)
+}
+
+/// Serial path: one reusable fixed buffer, RSS independent of the frame size.
+fn write_ppm_serial<W: std::io::Write + ?Sized>(
+    plan: &PpmStreamPlan<'_>,
+    out: &mut W,
+) -> std::io::Result<()> {
+    let mut chunk = [0u8; STREAM_CHUNK];
+    let mut start = 0;
+    while start < plan.pixels {
+        let take = (plan.pixels - start).min(STREAM_CHUNK / 3);
+        let body = chunk
+            .get_mut(..take * 3)
+            .ok_or_else(|| std::io::Error::other("stream chunk exceeds the fixed buffer"))?;
+        interleave(plan, start, body);
+        out.write_all(body)?;
+        start += take;
+    }
+    Ok(())
+}
+
+/// Interleaves and clamps the pixels starting at `start` into RGB triples.
+fn interleave(plan: &PpmStreamPlan<'_>, start: usize, body: &mut [u8]) {
+    let red = plan.red.samples.get(start..).unwrap_or_default();
+    let green = plan.green.samples.get(start..).unwrap_or_default();
+    let blue = plan.blue.samples.get(start..).unwrap_or_default();
+    for (rgb, ((&red, &green), &blue)) in body
+        .chunks_exact_mut(3)
+        .zip(red.iter().zip(green).zip(blue))
+    {
+        rgb.copy_from_slice(&[clamp8(red), clamp8(green), clamp8(blue)]);
+    }
+}
+
+/// One worker's channels: jobs in, filled buffers out, spent buffers back.
+struct StreamWorker {
+    work: mpsc::Sender<usize>,
+    done: mpsc::Receiver<Vec<u8>>,
+    recycle: mpsc::Sender<Vec<u8>>,
+}
+
+/// Pipelined path: workers interleave chunk `index` into their own reusable
+/// buffer; the main thread writes buffer `0`, `1`, ... in order and recycles
+/// each one. At most one job per worker is in flight, so memory stays bounded.
+fn write_ppm_pipelined<W: std::io::Write + ?Sized>(
+    plan: &PpmStreamPlan<'_>,
+    out: &mut W,
+    count: usize,
+) -> std::io::Result<()> {
+    if count == 0 {
+        return write_ppm_serial(plan, out);
+    }
+    let chunks = plan.pixels.div_ceil(PARALLEL_CHUNK_PIXELS);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (work, work_rx) = mpsc::channel();
+            let (done_tx, done) = mpsc::channel();
+            let (recycle, recycle_rx) = mpsc::channel();
+            scope.spawn(move || stream_worker(plan, &work_rx, &done_tx, &recycle_rx));
+            workers.push(StreamWorker {
+                work,
+                done,
+                recycle,
+            });
+        }
+        let mut pending = VecDeque::new();
+        let mut result = Ok(());
+        for index in 0..chunks {
+            let slot = index % count;
+            let Some(worker) = workers.get(slot) else {
+                break;
+            };
+            if worker.work.send(index).is_err() {
+                break;
+            }
+            pending.push_back(slot);
+            if pending.len() >= count
+                && let Err(error) = drain_stream(&mut workers, &mut pending, out)
+            {
+                result = Err(error);
+                break;
+            }
+        }
+        while result.is_ok() && !pending.is_empty() {
+            if let Err(error) = drain_stream(&mut workers, &mut pending, out) {
+                result = Err(error);
+            }
+        }
+        // `workers` drops here: every channel closes, so no worker can stay
+        // blocked in `recv`/`send` and `scope` joins them without deadlocking.
+        result
+    })
+}
+
+/// Writes the oldest in-flight buffer, then recycles it to its worker.
+fn drain_stream<W: std::io::Write + ?Sized>(
+    workers: &mut [StreamWorker],
+    pending: &mut VecDeque<usize>,
+    out: &mut W,
+) -> std::io::Result<()> {
+    let Some(slot) = pending.pop_front() else {
+        return Ok(());
+    };
+    let Some(worker) = workers.get_mut(slot) else {
+        return Ok(());
+    };
+    let buffer = worker
+        .done
+        .recv()
+        .map_err(|_| std::io::Error::other("PPM stream worker stopped"))?;
+    out.write_all(&buffer)?;
+    let _ = worker.recycle.send(buffer);
+    Ok(())
+}
+
+/// Worker body: fill the owned buffer, hand it over, wait for it back.
+fn stream_worker(
+    plan: &PpmStreamPlan<'_>,
+    work: &mpsc::Receiver<usize>,
+    done: &mpsc::Sender<Vec<u8>>,
+    recycle: &mpsc::Receiver<Vec<u8>>,
+) {
+    let mut buffer = Vec::new();
+    while let Ok(index) = work.recv() {
+        let start = index.saturating_mul(PARALLEL_CHUNK_PIXELS);
+        let len = plan.pixels.saturating_sub(start).min(PARALLEL_CHUNK_PIXELS);
+        buffer.resize(len.saturating_mul(3), 0);
+        interleave(plan, start, &mut buffer);
+        if done.send(buffer).is_err() {
+            return;
+        }
+        let Ok(spent) = recycle.recv() else {
+            return;
+        };
+        buffer = spent;
+    }
+}
+
+/// Clamps one decoded sample to an 8-bit output level.
+fn clamp8(value: i32) -> u8 {
+    u8::try_from(u32::try_from(value.max(0)).unwrap_or(0).min(255)).unwrap_or(u8::MAX)
+}
+
 /// Convert decoded JPEG XL pixels to a requested raster format in memory.
 pub fn encode_output(
     encoded: &[u8],
@@ -367,7 +625,7 @@ pub fn encode_output(
 ) -> Result<Vec<u8>, String> {
     let alpha = alpha_info(encoded, image);
     if alpha.is_some() && !format.supports_alpha() && background.is_none() {
-        return Err("the output format cannot store alpha; pass `--background #RRGGBB` to flatten transparency".to_owned());
+        return Err(ALPHA_FORMAT_ERROR.to_owned());
     }
 
     let want_16 = format.supports_16_bit()
@@ -484,20 +742,18 @@ fn encode_pnm_direct(
                 _ => unreachable!("output_channels validated to 1 or 3"),
             }
         } else {
-            let clamp8 = |v: i32| -> u8 {
-                u8::try_from(u32::try_from(v.max(0)).unwrap_or(0).min(255)).unwrap_or(u8::MAX)
-            };
             match planes {
                 [gray] => out.extend(gray.samples.iter().take(pixels).map(|&v| clamp8(v))),
                 [r, g, b] => {
-                    for ((&r, &g), &b) in r
-                        .samples
-                        .iter()
-                        .zip(&g.samples)
-                        .zip(&b.samples)
-                        .take(pixels)
+                    // A fixed-length destination lets LLVM interleave without a
+                    // per-pixel capacity check. The body size was checked above.
+                    out.resize(total_bytes, 0);
+                    let (_, body) = out.split_at_mut(header.len());
+                    for (rgb, ((&r, &g), &b)) in body
+                        .chunks_exact_mut(3)
+                        .zip(r.samples.iter().zip(&g.samples).zip(&b.samples))
                     {
-                        out.extend_from_slice(&[clamp8(r), clamp8(g), clamp8(b)]);
+                        rgb.copy_from_slice(&[clamp8(r), clamp8(g), clamp8(b)]);
                     }
                 }
                 _ => unreachable!("output_channels validated to 1 or 3"),
@@ -965,6 +1221,168 @@ mod tests {
             RasterFormat::Ppm,
             PnmSubtype::Pixmap(SampleEncoding::Binary),
         );
+    }
+
+    #[test]
+    fn streaming_ppm_matches_encode_output_across_chunks_and_clamp() {
+        // 24 000 pixels = 72 000 body bytes: more than one 64 KiB chunk, with a
+        // partial final chunk. Out-of-range samples exercise the clamp and the
+        // planes differ so a swapped channel would be caught.
+        let (width, height) = (200u32, 120u32);
+        let pixels = usize::try_from(width * height).expect("fits");
+        let plane = |offset: i32| -> Vec<i32> {
+            (0..pixels)
+                .map(|i| i32::try_from(i).unwrap_or(0) * 5 + offset - 7)
+                .collect()
+        };
+        let samples = [plane(0), plane(31), plane(200)];
+        let mut image = decoded_image(samples.to_vec(), 8);
+        image.width = width;
+        image.height = height;
+        for plane in &mut image.planes {
+            plane.width = width;
+            plane.height = height;
+        }
+        assert!(pixels * 3 > STREAM_CHUNK);
+        let red = image.planes.first().expect("red plane");
+        assert!(red.samples.iter().any(|&v| !(0..=255).contains(&v)));
+
+        let plan = plan_stream_output(&[], &image, RasterFormat::Ppm, None)
+            .expect("plan ppm")
+            .expect("stream plan");
+        let mut streamed = Vec::new();
+        write_ppm_stream(plan, &mut streamed).expect("stream ppm");
+        let header = format!("P6\n{width} {height}\n255\n");
+        assert!(streamed.starts_with(header.as_bytes()));
+        assert_eq!(streamed.len(), header.len() + pixels * 3);
+        assert_eq!(
+            streamed,
+            encode_output(&[], &image, RasterFormat::Ppm, None).expect("buffered ppm")
+        );
+
+        // Alpha-bearing frames never take the streaming path.
+        image.num_colour_channels = 4;
+        image.planes.push(jpxl_decode::Plane {
+            width,
+            height,
+            bits_per_sample: 8,
+            samples: vec![255; pixels],
+        });
+        assert!(
+            plan_stream_output(&[], &image, RasterFormat::Ppm, None)
+                .expect("plan with alpha")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stream_plan_rejects_gray_with_two_extra_channels() {
+        // 1 colour channel + 2 extras is still three planes, but not RGB.
+        let mut image = decoded_image(vec![vec![10, 20], vec![30, 40], vec![50, 60]], 8);
+        image.num_colour_channels = 1;
+        assert!(
+            plan_stream_output(&[], &image, RasterFormat::Ppm, None)
+                .expect("plan gray+extras")
+                .is_none()
+        );
+    }
+
+    /// A large RGB frame whose planes are native 8-bit, differ per channel and
+    /// include out-of-range samples, so a swapped channel or a missed clamp
+    /// would show up in the differential comparison.
+    fn rgb_image(width: u32, height: u32) -> jpxl_decode::DecodedImage {
+        let pixels = usize::try_from(width).expect("width fits")
+            * usize::try_from(height).expect("height fits");
+        let plane = |offset: i32| -> Vec<i32> {
+            (0..pixels)
+                .map(|i| i32::try_from(i % 4096).unwrap_or(0) * 3 + offset - 11)
+                .collect()
+        };
+        let mut image = decoded_image(vec![plane(0), plane(37), plane(211)], 8);
+        image.width = width;
+        image.height = height;
+        for plane in &mut image.planes {
+            plane.width = width;
+            plane.height = height;
+        }
+        image
+    }
+
+    fn ppm_plan(image: &jpxl_decode::DecodedImage) -> PpmStreamPlan<'_> {
+        plan_stream_output(&[], image, RasterFormat::Ppm, None)
+            .expect("plan ppm")
+            .expect("stream plan")
+    }
+
+    #[test]
+    fn pipelined_ppm_matches_serial_and_buffered_with_odd_final_chunk() {
+        // 600x520 = 312 000 pixels: two full 128k-pixel chunks plus an odd
+        // final one, above the 512x512 parallel threshold.
+        let (width, height) = (600u32, 520u32);
+        let image = rgb_image(width, height);
+        let plan = ppm_plan(&image);
+        assert_eq!(plan.pixels / PARALLEL_CHUNK_PIXELS, 2);
+        assert_ne!(plan.pixels % PARALLEL_CHUNK_PIXELS, 0);
+
+        let header = format!("P6\n{width} {height}\n255\n");
+        let mut serial = header.clone().into_bytes();
+        write_ppm_serial(&plan, &mut serial).expect("serial ppm");
+
+        let buffered = encode_output(&[], &image, RasterFormat::Ppm, None).expect("buffered ppm");
+        assert_eq!(serial, buffered);
+
+        for workers in [1usize, 2, 3] {
+            let mut pipelined = header.clone().into_bytes();
+            write_ppm_pipelined(&plan, &mut pipelined, workers).expect("pipelined ppm");
+            assert_eq!(pipelined, buffered, "{workers} worker(s)");
+        }
+    }
+
+    #[test]
+    fn pipelined_path_is_reserved_for_large_multicore_frames() {
+        assert_eq!(pipeline_workers(511, 4096), 0);
+        assert_eq!(pipeline_workers(4096, 511), 0);
+        assert!(pipeline_workers(1024, 1024) <= MAX_WORKERS);
+    }
+
+    #[test]
+    fn streaming_ppm_writes_to_locked_stdout_through_a_dyn_writer() {
+        // Mirrors `main`: the plan is streamed into `&mut dyn Write`, here the
+        // locked stdout (captured by the test harness). The frame is large
+        // enough to take the pipelined path on a multicore host.
+        let image = rgb_image(600, 520);
+        let plan = ppm_plan(&image);
+        let mut stdout = std::io::stdout().lock();
+        let out: &mut dyn std::io::Write = &mut stdout;
+        write_ppm_stream(plan, out).expect("stdout ppm");
+    }
+
+    #[test]
+    fn pipelined_ppm_propagates_writer_errors_without_deadlock() {
+        struct FailingWriter {
+            remaining: usize,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                let take = buf.len().min(self.remaining);
+                self.remaining -= take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Enough pixels for the threaded path; the writer fails part-way
+        // through the first buffer, while the other workers still hold jobs.
+        let image = rgb_image(600, 520);
+        let plan = ppm_plan(&image);
+        let mut writer = FailingWriter { remaining: 64 };
+        let error = write_ppm_pipelined(&plan, &mut writer, 3).expect_err("writer must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
     }
 
     #[test]

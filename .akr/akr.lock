@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:c64169e7f68cadb926bb7f7cd5fc3a04a4de4356efb9cd65ae922f6763b712d6"
+    source_graph "sha256:1be5671a7687b06d9ffb9dc89addaaede0abb708af1f692c6e3b1dec78b5b360"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/jpegxl-rs/decisions.akr" {
 }
 
 source ".akr/records/jpegxl-rs/evidence.akr" {
-    hash "sha256:becfbcdf8895276fc64d8d18599ec19459986cc4dcefd1a4f5eac022e9de7c16"
-    records 713
+    hash "sha256:8565d0ebca8c8f77b3ad3d44ba12c9e9f2346de5241e756be56759f32e58a8de"
+    records 726
 }
 
 source ".akr/records/jpegxl-rs/milestones.akr" {
@@ -69,7 +69,7 @@ source ".akr/records/jpegxl-rs/tracks.akr" {
 }
 
 source ".akr/records/jpegxl-rs/work.akr" {
-    hash "sha256:1b491b90e4e18295b8b89f36e69b9427b078174e7b07a9de9df04f19fc56830d"
+    hash "sha256:57c1d472bcfabeeb955677bdf917e5e798f2004e757a4d7efc2aa4dc8cb671cd"
     records 229
 }
 
@@ -5891,6 +5891,11 @@ seal @jpegxl-rs.evidence.cli-netpbm-workspace-gates-2026-08-21/1 {
     hash "sha256:48a5ec34bc10a4d82dd2cb325034c1caa683b5672c0361ce0f2fd629641e23e5"
 }
 
+seal @jpegxl-rs.evidence.colab-output-format-2026-12-18/1 {
+    state verified
+    hash "sha256:cf3ed7e185a18bc5cb9fb12b5d7d1fc86ebb89fd4240eb4b436194132ff16626"
+}
+
 seal @jpegxl-rs.evidence.colab-track-a-vardct-rd-2026-12-17/1 {
     state verified
     hash "sha256:057de3139807963ee1e5c0af7f956e8b446df916fffd2e50bd80f698fe233300"
@@ -5959,6 +5964,41 @@ seal @jpegxl-rs.evidence.contract-b-trial-thread-identity-2026-09-02/1 {
 seal @jpegxl-rs.evidence.contract-b-trial-workspace-gates-2026-09-02/1 {
     state verified
     hash "sha256:b0934ee625fb476e258b7b1d31a7c0e000e160d66bb6bc564edcf29ea736dc21"
+}
+
+seal @jpegxl-rs.evidence.decode-8bit-final-gates-2026-12-19/1 {
+    state verified
+    hash "sha256:edbf5c081a1f3b4bbdd54cdd4ae9cacb91037a62bee2cd3bf3615e83d82dca01"
+}
+
+seal @jpegxl-rs.evidence.decode-8bit-ma-weighted-final-2026-12-18/1 {
+    state verified
+    hash "sha256:b77cbbd13affa7441012a56468968af914530866fc38e0bf17a3cc2e8f30bc79"
+}
+
+seal @jpegxl-rs.evidence.decode-8bit-sealed-6stream-win-2026-12-19/1 {
+    state verified
+    hash "sha256:39f05ef9b18f3c160161d2cf31457aa58c2b850159b07fe5a82f82ceb227091e"
+}
+
+seal @jpegxl-rs.evidence.decode-8bit-weighted-png-final-2026-12-18/1 {
+    state verified
+    hash "sha256:3977663b480d1072bbdaff8fdafba7b6966690a4df2e0ce22d3860439ad8af5f"
+}
+
+seal @jpegxl-rs.evidence.decode-guarded-2026-12-18/1 {
+    state verified
+    hash "sha256:f986d33435a840fe68c7bd665932280ffb526981f46054b64cd47396ca44377e"
+}
+
+seal @jpegxl-rs.evidence.decode-guarded-repeat-2026-12-18/1 {
+    state verified
+    hash "sha256:33e707b300d1345a07e1f771982532bd38b189f02b9df4026981de476a08d58f"
+}
+
+seal @jpegxl-rs.evidence.decode-png8-repeat-2026-12-18/1 {
+    state verified
+    hash "sha256:6b2457affc518b3ebfd5752c44c0b738417ead02cfadd94ede4870ba5e5a5778"
 }
 
 seal @jpegxl-rs.evidence.e1a-relaxed-cap-below-10pct-2026-08-30/1 {
@@ -6384,6 +6424,16 @@ seal @jpegxl-rs.evidence.markdown-cutover/2 {
 seal @jpegxl-rs.evidence.mit-only-licensing-audit-2026-08-25/1 {
     state verified
     hash "sha256:657d25081fa678e05ee0a58ae07779836eb24161441877d7b8078ec0f6ff03cc"
+}
+
+seal @jpegxl-rs.evidence.modular-colab-batched-2026-12-18/1 {
+    state verified
+    hash "sha256:8c3399cb294bf09a96d212149d5e991c5135bcf529e81eb06e5d36474f4539fe"
+}
+
+seal @jpegxl-rs.evidence.modular-colab-move-and-scatter-2026-12-18/1 {
+    state verified
+    hash "sha256:767e7a8cb62f5fd1519d0bf73594b18cbfc3b9ffed6799bb674401e829202a62"
 }
 
 seal @jpegxl-rs.evidence.modular-effort-ramp-landed-2026-08-10/1 {
@@ -9236,6 +9286,21 @@ seal @jpegxl-rs.evidence.wall-ab3-landed-cuts-2026-08-30/2 {
     hash "sha256:db0125b84f8f25088bb5523c11ba52be4cd8042c1a3cd9f68dca8aad1cd8a9c6"
 }
 
+seal @jpegxl-rs.evidence.weighted-four-core-baseline-2026-12-18/1 {
+    state verified
+    hash "sha256:be8eba39f014a0ca0341623f9fb0232e3e68bad720f4ba78033893be36ca408c"
+}
+
+seal @jpegxl-rs.evidence.weighted-ma-prefix-paired-2026-12-18/1 {
+    state verified
+    hash "sha256:5b11e7bac35009b833be14e633edbbf41832853dd04037975645205476a714d3"
+}
+
+seal @jpegxl-rs.evidence.weighted-table-paired-2026-12-18/1 {
+    state verified
+    hash "sha256:579674167ddefa4e7f3d3fbe7938bc89f206b8ea0d6321db53cbd2b22b1d480e"
+}
+
 seal @jpegxl-rs.evidence.workspace-gates-2026-08-25/1 {
     state verified
     hash "sha256:153332cecba0e30394a6f437136d4b713462bec9a737dab6abf96acffa6dabe6"
@@ -11159,6 +11224,11 @@ seal @jpegxl-rs.work.clean-room-encoder-methods-remediation-waves1-8/1 {
 seal @jpegxl-rs.work.cli-netpbm-subtype-contract/1 {
     state completed
     hash "sha256:767cb0dd3daa9d7033de394225f51279b88ae8aec26b68fe4c06ee07a079a9e2"
+}
+
+seal @jpegxl-rs.work.decode-8bit-throughput-pass-2026-12-18/1 {
+    state completed
+    hash "sha256:3eab18f5fcf97530d13fec2c8a6c91d93b8499d9adf06c3b951d04afbf53fdfa"
 }
 
 seal @jpegxl-rs.work.dispose-performance-md/1 {

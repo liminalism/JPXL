@@ -90,6 +90,12 @@ impl ClusterMap {
         self.num_clusters
     }
 
+    /// Raw context-to-cluster slice (`clusters[ctx]`).
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.clusters
+    }
+
     /// Number of pre-clustering contexts.
     #[must_use]
     pub fn num_dist(&self) -> usize {

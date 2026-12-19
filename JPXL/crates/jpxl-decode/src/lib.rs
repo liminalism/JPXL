@@ -103,8 +103,9 @@ pub mod vardct;
 mod testsupport;
 
 pub use decode::{
-    DecodedFrame, DecodedImage, DecodedSequence, FrameDecoder, FrameDuration, Plane, decode,
-    decode_first_frame, decode_frames, decode_lf, decode_preview, lf_serves,
+    DecodedFrame, DecodedImage, DecodedSequence, FrameDecoder, FrameDuration, Plane,
+    StreamRgb8Outcome, decode, decode_first_frame, decode_frames, decode_lf, decode_preview,
+    lf_serves, try_decode_rgb8_bands, try_decode_rgb8_bands_reusing,
 };
 pub use error::{DecodeError, Result};
 pub use headers::animation::AnimationHeader;

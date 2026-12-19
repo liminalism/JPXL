@@ -125,6 +125,17 @@ impl Predictor {
     pub const fn uses_weighted(self) -> bool {
         matches!(self, Self::SelfCorrecting)
     }
+
+    /// Whether [`predict_from_rows`] can evaluate this predictor.
+    ///
+    /// `SelfCorrecting` needs the H.5 state and `AvgAll` reads two rows back
+    /// through the `NEE`/`NN` substitutions, so both are left to the general
+    /// path. Kept in one place so the two matches cannot drift; the test
+    /// `supports_rows_agrees_with_predict_from_rows` checks that.
+    #[must_use]
+    pub(crate) const fn supports_rows(self) -> bool {
+        !matches!(self, Self::SelfCorrecting | Self::AvgAll)
+    }
 }
 
 /// The seven neighbours of Table H.2, with the H.3 edge cases already applied.
@@ -257,6 +268,79 @@ impl Neighbours {
             Predictor::AvgAll => (6 * n - 2 * nn + 7 * w + ww + nee + 3 * ne + 8) / 16,
         }
     }
+}
+
+/// [`Neighbours::predict`] for the predictors [`Predictor::supports_rows`]
+/// admits, read straight from the rows of a raster scan.
+///
+/// `above` and `current` are rows `y - 1` and `y`; `above` is `None` on the
+/// first row. `x` indexes `current` and the result is identical to gathering
+/// the H.3 neighbours and predicting from them, edge cases included:
+///
+/// * `W` is `current[x-1]`, or `above[x]` in column 0, or 0 at the origin.
+/// * `N` is `above[x]`, or `W` on the first row.
+/// * `NW` is `above[x-1]`, or `W` at the left edge or on the first row.
+/// * `NE` is `above[x+1]`, or `N` past the right edge or on the first row.
+/// * `WW` is `current[x-2]`, or `W` when there is only one sample to the left.
+///
+/// Returns `None` for a predictor [`Predictor::supports_rows`] rejects.
+#[must_use]
+pub(crate) fn predict_from_rows(
+    predictor: Predictor,
+    above: Option<&[i32]>,
+    current: &[i32],
+    x: usize,
+) -> Option<i64> {
+    if !predictor.supports_rows() {
+        return None;
+    }
+    let left = x.checked_sub(1);
+    let w = match left.and_then(|l| current.get(l)) {
+        Some(&w) => i64::from(w),
+        None => above
+            .and_then(|row| row.get(x))
+            .map_or(0, |&n| i64::from(n)),
+    };
+    let n = above.map_or(w, |row| i64::from(row.get(x).copied().unwrap_or(0)));
+    let nw = match (left, above) {
+        (Some(l), Some(row)) => i64::from(row.get(l).copied().unwrap_or(0)),
+        _ => w,
+    };
+    let ne = match above {
+        Some(row) => {
+            // Past the right edge NE falls back to N, which is above[x].
+            let fallback = row.get(x).copied().unwrap_or(0);
+            i64::from(row.get(x + 1).copied().unwrap_or(fallback))
+        }
+        None => n,
+    };
+    let value = match predictor {
+        Predictor::Zero => 0,
+        Predictor::West => w,
+        Predictor::North => n,
+        Predictor::AvgWn => (w + n) / 2,
+        Predictor::Select => {
+            if (n - nw).abs() < (w - nw).abs() {
+                w
+            } else {
+                n
+            }
+        }
+        Predictor::Gradient => Neighbours::gradient(w, n, nw),
+        Predictor::NorthEast => ne,
+        Predictor::NorthWest => nw,
+        Predictor::WestWest => left
+            .and_then(|l| l.checked_sub(1))
+            .and_then(|ll| current.get(ll))
+            .map_or(w, |&ww| i64::from(ww)),
+        Predictor::AvgWnw => (w + nw) / 2,
+        Predictor::AvgNnw => (n + nw) / 2,
+        Predictor::AvgNne => (n + ne) / 2,
+        // Excluded by `supports_rows`: the self-correcting predictor needs H.5
+        // state and AvgAll reads NEE and NN, two rows back.
+        Predictor::SelfCorrecting | Predictor::AvgAll => return None,
+    };
+    Some(value)
 }
 
 #[cfg(test)]
@@ -487,6 +571,103 @@ mod tests {
     fn value_round_trips() {
         for k in 0..NUM_PREDICTORS {
             assert_eq!(Predictor::from_value(k).expect("valid").value(), k);
+        }
+    }
+
+    /// The scalar path this differential test compares against: gather the H.3
+    /// neighbours exactly as the decoder's general loop does, then predict.
+    fn scalar(channel: &Channel, x: u32, y: u32, predictor: Predictor) -> i64 {
+        Neighbours::gather(channel, x, y).predict(predictor, 0)
+    }
+
+    /// Runs `predict_from_rows` over every sample of `channel` in raster
+    /// order and compares each prediction against the scalar gather on a
+    /// second copy of the channel updated in lockstep, so both see exactly the
+    /// same partially-decoded input.
+    fn check_against_scalar(channel: &mut Channel, predictor: Predictor) {
+        let mut reference = channel.clone();
+        let height = channel.height();
+        for y in 0..height {
+            for x in 0..channel.width() {
+                let fast = {
+                    let (above, row) = channel.row_window_mut(y).expect("row exists");
+                    predict_from_rows(predictor, above, row, x as usize)
+                        .expect("predictor is row-local")
+                };
+                let expected = scalar(&reference, x, y, predictor);
+                assert_eq!(fast, expected, "{predictor:?} at ({x}, {y})");
+                let value = expected as i32;
+                let (_, row) = channel.row_window_mut(y).expect("row exists");
+                row[x as usize] = value;
+                reference.set(x, y, value);
+            }
+        }
+    }
+
+    #[test]
+    fn row_predictors_match_the_scalar_gather_on_every_predictor() {
+        // Several rows so the second-row fallbacks are exercised, and a 1-wide
+        // channel so W, NW and WW all fall back to the sample above.
+        for (w, h) in [(4u32, 5u32), (1, 4), (2, 3), (7, 2)] {
+            let samples: Vec<i32> = (0..w * h)
+                .map(|v| i32::try_from(v).expect("small channel") * 7 - 11)
+                .collect();
+            for k in 0..NUM_PREDICTORS {
+                let predictor = Predictor::from_value(k).expect("valid");
+                if !predictor.supports_rows() {
+                    continue;
+                }
+                let mut channel =
+                    Channel::from_samples(ChannelSpec::new(w, h), samples.clone()).expect("shape");
+                check_against_scalar(&mut channel, predictor);
+            }
+        }
+    }
+
+    #[test]
+    fn row_predictors_match_the_scalar_gather_at_the_i32_extremes() {
+        // i32::MIN/MAX in every position: the row path stays in i64 exactly
+        // like the scalar one, including Gradient's clamp.
+        let samples = [
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MIN,
+            i32::MIN,
+            i32::MAX,
+            i32::MAX,
+        ];
+        for k in 0..NUM_PREDICTORS {
+            let predictor = Predictor::from_value(k).expect("valid");
+            if !predictor.supports_rows() {
+                continue;
+            }
+            let mut channel =
+                Channel::from_samples(ChannelSpec::new(4, 3), samples.to_vec()).expect("4x3");
+            check_against_scalar(&mut channel, predictor);
+        }
+    }
+
+    #[test]
+    fn supports_rows_agrees_with_predict_from_rows() {
+        // The self-correcting predictor needs H.5 state and AvgAll reads two
+        // rows back, so both must be rejected; every other predictor must be
+        // accepted. This keeps `supports_rows` and `predict_from_rows`'s match
+        // from drifting apart.
+        let current = [1i32, 2, 3];
+        for k in 0..NUM_PREDICTORS {
+            let predictor = Predictor::from_value(k).expect("valid");
+            let via_rows = predict_from_rows(predictor, Some(&current[..]), &current[..], 1);
+            assert_eq!(
+                via_rows.is_some(),
+                predictor.supports_rows(),
+                "{predictor:?}"
+            );
         }
     }
 }

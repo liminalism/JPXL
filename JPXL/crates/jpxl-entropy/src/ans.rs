@@ -93,13 +93,69 @@ pub struct AnsDistribution {
     /// Per-symbol probabilities; `1 << log_alphabet_size` entries summing to
     /// [`PROBABILITY_TOTAL`].
     probabilities: Vec<u32>,
-    /// Alias table: the second symbol sharing each bucket.
-    symbols: Vec<u32>,
-    /// Alias table: offset added for the aliased half of each bucket.
-    offsets: Vec<u32>,
-    /// Alias table: split point within each bucket.
-    cutoffs: Vec<u32>,
+    /// One packed 8-byte record per bucket, so decoding a slot is a single
+    /// 64-bit load with shift addressing and zero cache-line splits.
+    entries: Vec<PackedAliasEntry>,
 }
+
+/// One bucket of the C.2.6 alias mapping, packed into a single 8-byte `u64`
+/// for power-of-two addressing and single-load cache-line alignment.
+///
+/// Bit layout (63 bits total):
+/// - `0..13`  (`13` bits): `cutoff` (`0..=4096`)
+/// - `13..25` (`12` bits): `symbol` (`0..4096`)
+/// - `25..37` (`12` bits): `offset` (`0..4096`)
+/// - `37..50` (`13` bits): `primary` probability mass (`0..=4096`)
+/// - `50..63` (`13` bits): `secondary` probability mass (`0..=4096`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub(crate) struct PackedAliasEntry(u64);
+
+impl PackedAliasEntry {
+    fn pack(cutoff: u16, symbol: u16, offset: u32, primary: u16, secondary: u16) -> Result<Self> {
+        if u32::from(cutoff) > PROBABILITY_TOTAL
+            || u32::from(symbol) >= PROBABILITY_TOTAL
+            || offset >= PROBABILITY_TOTAL
+            || u32::from(primary) > PROBABILITY_TOTAL
+            || u32::from(secondary) > PROBABILITY_TOTAL
+        {
+            return Err(malformed!(
+                "C.2.6: alias entry out of 12-bit probability space"
+            ));
+        }
+        let bits = u64::from(cutoff)
+            | (u64::from(symbol) << 13)
+            | (u64::from(offset) << 25)
+            | (u64::from(primary) << 37)
+            | (u64::from(secondary) << 50);
+        Ok(Self(bits))
+    }
+
+    #[inline(always)]
+    const fn unpack(self) -> (u32, u32, u32, u32, u32) {
+        let v = self.0;
+        let cutoff = (v & 0x1FFF) as u32;
+        let symbol = ((v >> 13) & 0xFFF) as u32;
+        let offset = ((v >> 25) & 0xFFF) as u32;
+        let primary = ((v >> 37) & 0x1FFF) as u32;
+        let secondary = ((v >> 50) & 0x1FFF) as u32;
+        (cutoff, symbol, offset, primary, secondary)
+    }
+}
+
+/// Working build record during C.2.6 alias construction, packed into
+/// [`PackedAliasEntry`] at the end of [`AnsDistribution::from_probabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AliasEntry {
+    offset: u32,
+    cutoff: u16,
+    symbol: u16,
+    primary: u16,
+    secondary: u16,
+}
+
+/// Bytes charged to the allocation guard for one [`PackedAliasEntry`].
+const ALIAS_ENTRY_BYTES: u64 = core::mem::size_of::<PackedAliasEntry>() as u64;
 
 impl AnsDistribution {
     /// Reads a distribution (18181-1 C.2.5) and builds its alias mapping
@@ -116,6 +172,10 @@ impl AnsDistribution {
         guard: &mut AllocGuard,
     ) -> Result<Self> {
         let (probabilities, alphabet_size) = read_probabilities(reader, log_alphabet_size, guard)?;
+        // `read_probabilities` has already validated `log_alphabet_size <= 12`
+        // and allocated exactly `1 << log_alphabet_size` entries, so the fused
+        // alias table is charged against a known-good size before it is built.
+        guard.charge(probabilities.len() as u64 * ALIAS_ENTRY_BYTES)?;
         Self::from_probabilities(probabilities, alphabet_size, log_alphabet_size)
     }
 
@@ -162,39 +222,56 @@ impl AnsDistribution {
 
         let log_bucket_size = 12 - log_alphabet_size;
         let bucket_size = 1u32 << log_bucket_size;
+        let bucket = i64::from(bucket_size);
 
-        let mut symbols = vec![0u32; table_size];
-        let mut offsets = vec![0i64; table_size];
-        let mut cutoffs = vec![0i64; table_size];
+        // The C.2.6 construction only ever touches `(cutoff, symbol, offset)`,
+        // and every intermediate value stays inside the 12-bit probability
+        // space, so it runs directly on the fused records: no separate working
+        // arrays exist to be alive alongside the final table.
+        let mut entries = vec![
+            AliasEntry {
+                offset: 0,
+                cutoff: 0,
+                symbol: 0,
+                primary: 0,
+                secondary: 0,
+            };
+            table_size
+        ];
 
         // C.2.6 single-symbol shortcut: one symbol owns the whole table.
         let mut nonzero = probabilities.iter().filter(|&&p| p != 0);
         let first_nonzero = nonzero.next();
-        if let Some(_) = first_nonzero
-            && nonzero.next().is_none()
-        {
+        if first_nonzero.is_some() && nonzero.next().is_none() {
             let s = probabilities
                 .iter()
                 .position(|&p| p != 0)
                 .ok_or_else(|| malformed!("C.2.6: no nonzero probability"))?;
-            let s = u32::try_from(s).map_err(|_| malformed!("C.2.6: symbol out of range"))?;
-            for (i, (sym, off)) in symbols.iter_mut().zip(offsets.iter_mut()).enumerate() {
-                *sym = s;
-                *off = i64::from(bucket_size) * i as i64;
+            let symbol = narrow(i64::try_from(s).unwrap_or(i64::MAX))?;
+            for (i, entry) in entries.iter_mut().enumerate() {
+                let offset = i64::try_from(i)
+                    .ok()
+                    .and_then(|i| i.checked_mul(bucket))
+                    .ok_or_else(|| malformed!("C.2.6: alias offset out of range"))?;
+                entry.symbol = symbol;
+                // The offset field is 32 bits wide: offsets reach
+                // `bucket_size * table_size`, past the 12-bit space that the
+                // other fields live in.
+                entry.offset = u32::try_from(offset)
+                    .map_err(|_| malformed!("C.2.6: alias table entry {offset} is out of range"))?;
             }
+            fill_probabilities(&probabilities, &mut entries)?;
+            let packed = pack_entries(&entries)?;
             return Ok(Self {
                 log_bucket_size,
                 bucket_size,
                 probabilities,
-                symbols,
-                offsets: to_u32_vec(offsets)?,
-                cutoffs: to_u32_vec(cutoffs)?,
+                entries: packed,
             });
         }
 
         let mut overfull: Vec<usize> = Vec::new();
         let mut underfull: Vec<usize> = Vec::new();
-        let bucket = i64::from(bucket_size);
 
         for i in 0..alphabet_size {
             let p = i64::from(
@@ -202,8 +279,7 @@ impl AnsDistribution {
                     .get(i)
                     .ok_or_else(|| malformed!("C.2.6: probability index {i} out of range"))?,
             );
-            set(&mut cutoffs, i, p)?;
-            set(&mut symbols, i, u32::try_from(i).unwrap_or(u32::MAX))?;
+            entry_mut(&mut entries, i)?.cutoff = narrow(p)?;
             if p > bucket {
                 overfull.push(i);
             } else if p < bucket {
@@ -211,7 +287,6 @@ impl AnsDistribution {
             }
         }
         for i in alphabet_size..table_size {
-            set(&mut cutoffs, i, 0)?;
             underfull.push(i);
         }
 
@@ -219,22 +294,22 @@ impl AnsDistribution {
             let u = underfull.pop().ok_or_else(|| {
                 malformed!("C.2.6: overfull bucket {o} with no underfull bucket to pair with")
             })?;
-            let by = bucket - get(&cutoffs, u)?;
-            let new_o = get(&cutoffs, o)? - by;
-            set(&mut cutoffs, o, new_o)?;
+            let by = bucket - i64::from(entry(&entries, u)?.cutoff);
+            let new_o = i64::from(entry(&entries, o)?.cutoff) - by;
+            let new_o = narrow(new_o)?;
+            entry_mut(&mut entries, o)?.cutoff = new_o;
             // The LaTeX transcription renders this as `symbols[u] = 0`; the
             // markdown OCR has `symbols[u] = o`, which is the only reading
             // consistent with the alias construction (bucket `u` is completed
             // with the surplus of symbol `o`).
-            set(
-                &mut symbols,
-                u,
-                u32::try_from(o).map_err(|_| malformed!("C.2.6: symbol {o} out of range"))?,
-            )?;
-            set(&mut offsets, u, new_o)?;
-            if new_o < bucket {
+            let symbol = narrow(i64::try_from(o).unwrap_or(i64::MAX))?;
+            let partner = entry_mut(&mut entries, u)?;
+            partner.symbol = symbol;
+            // `new_o` is already a `u16`-bounded cutoff, so this widens.
+            partner.offset = u32::from(new_o);
+            if i64::from(new_o) < bucket {
                 underfull.push(o);
-            } else if new_o > bucket {
+            } else if i64::from(new_o) > bucket {
                 overfull.push(o);
             }
         }
@@ -246,23 +321,30 @@ impl AnsDistribution {
         }
 
         for i in 0..table_size {
-            if get(&cutoffs, i)? == bucket {
-                set(&mut symbols, i, u32::try_from(i).unwrap_or(u32::MAX))?;
-                set(&mut offsets, i, 0)?;
-                set(&mut cutoffs, i, 0)?;
+            let e = entry(&entries, i)?;
+            if i64::from(e.cutoff) == bucket {
+                let symbol = narrow(i64::try_from(i).unwrap_or(i64::MAX))?;
+                let slot = entry_mut(&mut entries, i)?;
+                slot.symbol = symbol;
+                slot.offset = 0;
+                slot.cutoff = 0;
             } else {
-                let v = get(&offsets, i)? - get(&cutoffs, i)?;
-                set(&mut offsets, i, v)?;
+                // `offset - cutoff` is the final base offset; a negative value
+                // means the construction produced an inconsistent table, which
+                // the conversion reports rather than wrapping.
+                let v = i64::from(e.offset) - i64::from(e.cutoff);
+                entry_mut(&mut entries, i)?.offset = u32::try_from(v)
+                    .map_err(|_| malformed!("C.2.6: alias table entry {v} is out of range"))?;
             }
         }
+        fill_probabilities(&probabilities, &mut entries)?;
+        let packed = pack_entries(&entries)?;
 
         Ok(Self {
             log_bucket_size,
             bucket_size,
             probabilities,
-            symbols,
-            offsets: to_u32_vec(offsets)?,
-            cutoffs: to_u32_vec(cutoffs)?,
+            entries: packed,
         })
     }
 
@@ -275,6 +357,7 @@ impl AnsDistribution {
     /// Probability mass of `symbol`; out-of-range indices read as 0, as
     /// 18181-1 C.2.5 requires.
     #[must_use]
+    #[inline]
     pub fn probability(&self, symbol: u32) -> u32 {
         self.probabilities
             .get(symbol as usize)
@@ -289,55 +372,150 @@ impl AnsDistribution {
     ///
     /// [`EntropyError::Malformed`](crate::EntropyError::Malformed) if `x` is
     /// outside `[0, 1 << 12)`.
+    #[inline]
     pub fn alias_mapping(&self, x: u32) -> Result<(u32, u32)> {
+        let (symbol, offset, _) = self.slot(x)?;
+        Ok((symbol, offset))
+    }
+
+    /// Resolves one 12-bit slot to `(symbol, offset, probability)` in a single
+    /// contiguous lookup.
+    ///
+    /// This is [`alias_mapping`](Self::alias_mapping) fused with the
+    /// probability lookup that the ANS state update needs: the selection
+    /// between the bucket's own symbol and its aliased partner is done with a
+    /// mask rather than a branch, and both masses ride along in the same
+    /// [`AliasEntry`].
+    #[inline(always)]
+    pub(crate) fn slot(&self, x: u32) -> Result<(u32, u32, u32)> {
         let i = (x >> self.log_bucket_size) as usize;
         let pos = x & (self.bucket_size - 1);
-        let cutoff = *self
-            .cutoffs
+        let packed = *self
+            .entries
             .get(i)
             .ok_or_else(|| malformed!("C.2.6: alias index {i} out of range"))?;
-        if pos >= cutoff {
-            let symbol = *self
-                .symbols
-                .get(i)
-                .ok_or_else(|| malformed!("C.2.6: alias index {i} out of range"))?;
-            let offset = self
-                .offsets
-                .get(i)
-                .copied()
-                .ok_or_else(|| malformed!("C.2.6: alias index {i} out of range"))?
-                + pos;
-            Ok((symbol, offset))
-        } else {
-            let symbol =
-                u32::try_from(i).map_err(|_| malformed!("C.2.6: alias index {i} out of range"))?;
-            Ok((symbol, pos))
-        }
+        let (cutoff, sym, off, prim, sec) = packed.unpack();
+        // All-ones when the slot falls in the aliased (secondary) half.
+        let mask = 0u32.wrapping_sub(u32::from(pos >= cutoff));
+        // `x < 4096` (or `i < entries.len() <= 4096`), so `i` always fits in `u32`.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "entries.len() <= 1 << 12, so any valid index i fits in u32"
+        )]
+        let primary = i as u32;
+        let symbol = (sym & mask) | (primary & !mask);
+        let offset = pos + (off & mask);
+        let probability = (sec & mask) | (prim & !mask);
+        Ok((symbol, offset, probability))
+    }
+
+    /// Branchless, zero-bounds-check alias lookup for a 12-bit slot (`x & 0xFFF`).
+    ///
+    /// Construction guarantees `self.entries.len() == 1 << (12 - log_bucket_size)`
+    /// (always a non-zero power of two), so masking with `entries.len() - 1` is
+    /// exact and in-bounds for every `x < 4096`.
+    #[inline(always)]
+    pub(crate) fn slot_masked(&self, x: u32) -> (u32, u32, u32) {
+        let entries = self.entries.as_slice();
+        debug_assert!(!entries.is_empty() && entries.len().is_power_of_two());
+        let i = ((x & 0xFFF) >> self.log_bucket_size) as usize & (entries.len() - 1);
+        let pos = x & (self.bucket_size - 1);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "entries.len() is a non-zero power of two and i is masked by entries.len() - 1"
+        )]
+        let packed = entries[i];
+        let (cutoff, sym, off, prim, sec) = packed.unpack();
+        let mask = 0u32.wrapping_sub(u32::from(pos >= cutoff));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "entries.len() <= 1 << 12, so any valid index i fits in u32"
+        )]
+        let primary = i as u32;
+        let symbol = (sym & mask) | (primary & !mask);
+        let offset = pos + (off & mask);
+        let probability = (sec & mask) | (prim & !mask);
+        (symbol, offset, probability)
+    }
+
+    /// Packed 8-byte alias entries for flattening into a shared multi-cluster arena.
+    #[must_use]
+    pub(crate) fn entries_slice(&self) -> &[PackedAliasEntry] {
+        &self.entries
+    }
+
+    /// Decodes a single 12-bit slot `x` from a per-cluster slice of packed alias
+    /// entries sharing `log_bucket_size` and `bucket_mask = (1 << log_bucket_size) - 1`.
+    #[inline(always)]
+    pub(crate) fn slot_from_packed(
+        entries: &[PackedAliasEntry],
+        log_bucket_size: u32,
+        bucket_mask: u32,
+        x: u32,
+    ) -> Result<(u32, u32, u32)> {
+        let i = ((x & 0xFFF) >> log_bucket_size) as usize;
+        let pos = x & bucket_mask;
+        let packed = *entries
+            .get(i)
+            .ok_or_else(|| malformed!("C.2.6: bucket {i} out of range"))?;
+        let (cutoff, sym, off, prim, sec) = packed.unpack();
+        let mask = 0u32.wrapping_sub(u32::from(pos >= cutoff));
+        #[expect(clippy::cast_possible_truncation, reason = "i < 1 << 12 fits in u32")]
+        let primary = i as u32;
+        let symbol = (sym & mask) | (primary & !mask);
+        let offset = pos + (off & mask);
+        let probability = (sec & mask) | (prim & !mask);
+        Ok((symbol, offset, probability))
     }
 }
 
-/// Reads element `i`, reporting an out-of-range index rather than panicking.
-fn get(v: &[i64], i: usize) -> Result<i64> {
-    v.get(i)
+/// Reads entry `i`, reporting an out-of-range index rather than panicking.
+fn entry(entries: &[AliasEntry], i: usize) -> Result<AliasEntry> {
+    entries
+        .get(i)
         .copied()
         .ok_or_else(|| malformed!("C.2.6: index {i} out of range"))
 }
 
-/// Writes element `i`, reporting an out-of-range index rather than panicking.
-fn set<T>(v: &mut [T], i: usize, value: T) -> Result<()> {
-    *v.get_mut(i)
-        .ok_or_else(|| malformed!("C.2.6: index {i} out of range"))? = value;
-    Ok(())
+/// Writes access to entry `i`, reporting an out-of-range index rather than
+/// panicking.
+fn entry_mut(entries: &mut [AliasEntry], i: usize) -> Result<&mut AliasEntry> {
+    entries
+        .get_mut(i)
+        .ok_or_else(|| malformed!("C.2.6: index {i} out of range"))
 }
 
-/// Narrows a signed working vector, rejecting the negative values that a
-/// malformed distribution could otherwise smuggle through.
-fn to_u32_vec(v: Vec<i64>) -> Result<Vec<u32>> {
-    v.into_iter()
-        .map(|x| {
-            u32::try_from(x).map_err(|_| malformed!("C.2.6: alias table entry {x} is out of range"))
-        })
-        .collect()
+/// Narrows an intermediate value into the 12-bit field space of
+/// [`AliasEntry`], rejecting anything that would not fit rather than
+/// truncating it.
+fn narrow(v: i64) -> Result<u16> {
+    u16::try_from(v).map_err(|_| malformed!("C.2.6: alias table entry {v} is out of range"))
+}
+
+/// Packs built [`AliasEntry`] records into 8-byte [`PackedAliasEntry`] words.
+fn pack_entries(entries: &[AliasEntry]) -> Result<Vec<PackedAliasEntry>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        out.push(PackedAliasEntry::pack(
+            e.cutoff,
+            e.symbol,
+            e.offset,
+            e.primary,
+            e.secondary,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Caches the two probability masses each bucket can select between.
+fn fill_probabilities(probabilities: &[u32], entries: &mut [AliasEntry]) -> Result<()> {
+    for (i, e) in entries.iter_mut().enumerate() {
+        e.primary = narrow(i64::from(probabilities.get(i).copied().unwrap_or(0)))?;
+        e.secondary = narrow(i64::from(
+            probabilities.get(e.symbol as usize).copied().unwrap_or(0),
+        ))?;
+    }
+    Ok(())
 }
 
 /// Reads the raw probability array of 18181-1 C.2.5.
@@ -562,17 +740,69 @@ impl AnsState {
     /// [`EntropyError::Malformed`](crate::EntropyError::Malformed) if the
     /// state update leaves the 32-bit range, or a bitstream error if the
     /// renormalization has no bits to read.
+    #[inline(always)]
     pub fn decode(&mut self, reader: &mut BitReader<'_>, dist: &AnsDistribution) -> Result<u32> {
-        let index = self.state & 0xFFF;
-        let (symbol, offset) = dist.alias_mapping(index)?;
-        let next =
-            u64::from(dist.probability(symbol)) * u64::from(self.state >> 12) + u64::from(offset);
-        let mut next = u32::try_from(next)
-            .map_err(|_| malformed!("C.3.2: ANS state update {next} leaves the 32-bit range"))?;
+        let (symbol, offset, probability) = dist.slot_masked(self.state);
+        self.advance_bounded(probability, offset, reader)?;
+        Ok(symbol)
+    }
+
+    /// Fast C.3.2 state update when the caller guarantees `frequency <= 4096`
+    /// and `offset < frequency` (proven for every validated [`AnsDistribution`]):
+    /// `frequency * (state >> 12) + offset <= 4096 * (2^20 - 1) + 4095 = u32::MAX`,
+    /// so the update can never overflow 32 bits.
+    #[inline(always)]
+    pub(crate) fn advance_bounded(
+        &mut self,
+        frequency: u32,
+        offset: u32,
+        reader: &mut BitReader<'_>,
+    ) -> Result<()> {
+        debug_assert!(frequency <= PROBABILITY_TOTAL && offset < frequency.max(1));
+        let mut next = frequency
+            .wrapping_mul(self.state >> 12)
+            .wrapping_add(offset);
         if next < (1 << 16) {
-            next = (next << 16) | reader.read_bits(16)?;
+            next = (next << 16) | reader.read_u16_bits()?;
         }
         self.state = next;
+        Ok(())
+    }
+
+    /// Decodes one symbol directly from a power-of-two-padded flat multi-cluster
+    /// `PackedAliasEntry` arena, avoiding a bounds check and error-formatting
+    /// path on the hot decode loop.
+    #[inline(always)]
+    pub(crate) fn decode_from_arena_masked(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        arena: &[PackedAliasEntry],
+        cluster: usize,
+        log_alphabet_size: u32,
+        log_bucket_size: u32,
+        bucket_mask: u32,
+    ) -> Result<u32> {
+        debug_assert!(!arena.is_empty() && arena.len().is_power_of_two());
+        let x = self.state & 0xFFF;
+        let i = (x >> log_bucket_size) as usize;
+        let pos = x & bucket_mask;
+        let idx = ((cluster << log_alphabet_size) | i) & (arena.len() - 1);
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "arena.len() is a non-zero power of two and idx is masked by arena.len() - 1"
+        )]
+        let packed = arena[idx];
+        let (cutoff, sym, off, prim, sec) = packed.unpack();
+        let mask = 0u32.wrapping_sub(u32::from(pos >= cutoff));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "i < 1 << log_alphabet_size <= 4096"
+        )]
+        let primary = i as u32;
+        let symbol = (sym & mask) | (primary & !mask);
+        let offset = pos + (off & mask);
+        let probability = (sec & mask) | (prim & !mask);
+        self.advance_bounded(probability, offset, reader)?;
         Ok(symbol)
     }
 }
@@ -673,6 +903,183 @@ mod tests {
         let mut probs = vec![0u32; 32];
         probs[0] = 4095;
         assert!(AnsDistribution::from_probabilities(probs, 1, 5).is_err());
+    }
+
+    /// A direct transcription of the C.2.6 pseudocode over plain vectors, with
+    /// no reference to the fused table. Used as the oracle for the optimized
+    /// representation.
+    #[allow(clippy::needless_range_loop)]
+    fn reference_alias_mapping(
+        probabilities: &[u32],
+        alphabet_size: usize,
+        log_alphabet_size: u32,
+    ) -> Vec<(u32, u32)> {
+        let table_size = 1usize << log_alphabet_size;
+        let bucket = 1i64 << (12 - log_alphabet_size);
+        let mut symbols: Vec<i64> = vec![0; table_size];
+        let mut offsets: Vec<i64> = vec![0; table_size];
+        let mut cutoffs: Vec<i64> = vec![0; table_size];
+
+        let nonzero: Vec<usize> = (0..table_size).filter(|&i| probabilities[i] != 0).collect();
+        if nonzero.len() == 1 {
+            let s = i64::try_from(nonzero[0]).expect("fits");
+            for i in 0..table_size {
+                symbols[i] = s;
+                offsets[i] = bucket * i64::try_from(i).expect("fits");
+            }
+        } else {
+            let mut overfull: Vec<usize> = Vec::new();
+            let mut underfull: Vec<usize> = Vec::new();
+            for i in 0..alphabet_size {
+                let p = i64::from(probabilities[i]);
+                cutoffs[i] = p;
+                symbols[i] = i64::try_from(i).expect("fits");
+                if p > bucket {
+                    overfull.push(i);
+                } else if p < bucket {
+                    underfull.push(i);
+                }
+            }
+            for i in alphabet_size..table_size {
+                underfull.push(i);
+            }
+            while let Some(o) = overfull.pop() {
+                let u = underfull.pop().expect("balanced");
+                let by = bucket - cutoffs[u];
+                let new_o = cutoffs[o] - by;
+                cutoffs[o] = new_o;
+                symbols[u] = i64::try_from(o).expect("fits");
+                offsets[u] = new_o;
+                if new_o < bucket {
+                    underfull.push(o);
+                } else if new_o > bucket {
+                    overfull.push(o);
+                }
+            }
+            assert!(underfull.is_empty(), "reference construction must balance");
+            for i in 0..table_size {
+                if cutoffs[i] == bucket {
+                    symbols[i] = i64::try_from(i).expect("fits");
+                    offsets[i] = 0;
+                    cutoffs[i] = 0;
+                } else {
+                    offsets[i] -= cutoffs[i];
+                }
+            }
+        }
+
+        (0..PROBABILITY_TOTAL)
+            .map(|x| {
+                let i = (x >> (12 - log_alphabet_size)) as usize;
+                let pos = i64::from(x & (u32::try_from(bucket).expect("fits") - 1));
+                if pos >= cutoffs[i] {
+                    (
+                        u32::try_from(symbols[i]).expect("fits"),
+                        u32::try_from(offsets[i] + pos).expect("fits"),
+                    )
+                } else {
+                    (
+                        u32::try_from(i).expect("fits"),
+                        u32::try_from(pos).expect("fits"),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// The fused entry must reproduce the C.2.6 mapping exactly, including the
+    /// probability it caches, for every slot of several shapes of
+    /// distribution: lumpy, flat, single-symbol, and an even split.
+    #[test]
+    fn fused_entries_match_the_alias_mapping_exactly() {
+        let shapes: [Vec<u32>; 4] = [
+            vec![2000, 1000, 500, 400, 100, 96],
+            vec![1024, 1024, 1024, 1024],
+            vec![4096],
+            vec![683, 683, 683, 683, 683, 681],
+        ];
+        for counts in shapes {
+            let log_alphabet_size = 5;
+            let table_size = 1usize << log_alphabet_size;
+            let mut probs = vec![0u32; table_size];
+            probs[..counts.len()].copy_from_slice(&counts);
+            let dist =
+                AnsDistribution::from_probabilities(probs.clone(), counts.len(), log_alphabet_size)
+                    .expect("valid distribution");
+            let reference = reference_alias_mapping(&probs, counts.len(), log_alphabet_size);
+
+            for x in 0..PROBABILITY_TOTAL {
+                let expected = reference[x as usize];
+                assert_eq!(
+                    dist.alias_mapping(x).expect("in range"),
+                    expected,
+                    "slot {x}"
+                );
+                let (symbol, offset, probability) = dist.slot(x).expect("in range");
+                assert_eq!((symbol, offset), expected, "slot {x}");
+                assert_eq!(
+                    probability, probs[symbol as usize],
+                    "cached mass of slot {x} must be D[symbol]"
+                );
+            }
+        }
+    }
+
+    /// The decode loop's fused update must equal the unfused formula
+    /// (`D[symbol] * (state >> 12) + offset`) at every state, including both
+    /// sides of the renormalization threshold.
+    #[test]
+    fn fused_decode_matches_the_unfused_update() {
+        let log_alphabet_size = 5;
+        let mut probs = vec![0u32; 1 << log_alphabet_size];
+        probs[0] = 1500;
+        probs[1] = 1200;
+        probs[2] = 900;
+        probs[3] = 496;
+        let dist =
+            AnsDistribution::from_probabilities(probs.clone(), 4, log_alphabet_size).expect("ok");
+
+        // Small high parts drive the update below 2^16 so the renormalizing
+        // branch is exercised too; the largest covers the whole state range.
+        for high in [0u32, 1, 2, 3, 4, 8, 16, 17, 4096, (1 << 20) - 1] {
+            for slot in (0..PROBABILITY_TOTAL).step_by(37) {
+                let start = (high << 12) | slot;
+                let (symbol, offset) = dist.alias_mapping(slot).expect("in range");
+                let expected = u32::try_from(
+                    u64::from(probs[symbol as usize]) * u64::from(start >> 12) + u64::from(offset),
+                )
+                .expect("the C.3.2 update always fits in 32 bits");
+
+                let mut state = AnsState::from_raw(start);
+                let mut r = BitReader::new(&[0xAB; 4]);
+                assert_eq!(state.decode(&mut r, &dist).expect("symbol"), symbol);
+
+                if expected < (1 << 16) {
+                    assert_eq!(state.raw(), (expected << 16) | 0xABAB);
+                    assert_eq!(r.total_bits_read(), 16);
+                } else {
+                    assert_eq!(state.raw(), expected);
+                    assert_eq!(r.total_bits_read(), 0);
+                }
+            }
+        }
+    }
+
+    /// A malformed distribution with a nonzero probability for a symbol that
+    /// the alias table never references still yields a consistent fused entry:
+    /// the cached secondary mass is that symbol's own probability.
+    #[test]
+    fn secondary_mass_is_the_aliased_symbol_probability() {
+        let log_alphabet_size = 5;
+        let mut probs = vec![0u32; 1 << log_alphabet_size];
+        probs[2] = 3000;
+        probs[9] = 1096;
+        let dist = AnsDistribution::from_probabilities(probs, 10, log_alphabet_size).expect("ok");
+        for (i, entry) in dist.entries.iter().enumerate() {
+            let (_, symbol, _, primary, secondary) = entry.unpack();
+            assert_eq!(secondary, dist.probability(symbol));
+            assert_eq!(primary, dist.probability(u32::try_from(i).expect("fits")));
+        }
     }
 
     #[test]
