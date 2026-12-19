@@ -3,7 +3,7 @@
 /reference-codecs/
 
 # Copyrighted ISO standard scans and derived conversions — must never enter history.
-# Agents read these from disk; see AGENTS.md and STANDARDS_INDEX.md.
+# Agents read these from disk; see AGENTS.md and JPXL/docs/STANDARDS_INDEX.md.
 # Prefer the sources/ layout; keep legacy root paths ignored too.
 /original-pdfs-do-not-read-first-if-markdown-exists/
 /markdowns/
@@ -38,7 +38,7 @@ target/
 .akr/secrets/
 .agent/scratch/
 
-# Source-export bundle produced by copy-code-only.py (regenerable).
+# Legacy source-export bundle (regenerable).
 JPXL/JPXL.zip
 
 # Python bytecode caches from the tools/ test suites.

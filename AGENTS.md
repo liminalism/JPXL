@@ -48,7 +48,7 @@ operations needs a Part 3 peak-error grade instead.
 licensed `AGPL-3.0-only OR LicenseRef-Imazen-Commercial`. It is not present in
 this repository. Keep it that way. Never open it, never copy source, tests,
 comments, tables, or documentation from it. Its durable *lessons* are already
-extracted into `JPEG_XL_CLEAN_IMPLEMENTATION_LESSONS.md` — that file is the
+extracted into `JPXL/docs/JPEG_XL_CLEAN_IMPLEMENTATION_LESSONS.md` — that file is the
 only permitted channel of inheritance.
 
 **`libjxl/` is a black-box oracle.** The checkout is BSD-3-Clause, which is
@@ -98,7 +98,7 @@ down this list and stop at the first that answers:
 PDFs in this repo are image-only scans. Reading one costs a rendered page image
 per page — orders of magnitude more tokens than the equivalent markdown. So:
 
-- **Always check `STANDARDS_INDEX.md` first** for where each source lives and
+- **Always check `JPXL/docs/STANDARDS_INDEX.md` first** for where each source lives and
   its status. All four parts are converted; Part 1 additionally has
   `latex/part1.tex`.
 - **For Part 1, read `latex/part1.tex`.** Grep `part1.md` to find the clause
@@ -120,7 +120,7 @@ per page — orders of magnitude more tokens than the equivalent markdown. So:
 
 | Document | Purpose |
 | --- | --- |
-| `STANDARDS_INDEX.md` | Which spec part is where, its conversion status, what it covers, and the clause → crate crosswalk. |
+| `JPXL/docs/STANDARDS_INDEX.md` | Which spec part is where, its conversion status, what it covers, and the clause → crate crosswalk. |
 | `JPXL/docs/PLAN.md` | Vertical-slice implementation plan, blocking graph, bit-exactness contract, out-of-scope list. |
 | `JPXL/docs/CHANGELOG.md` | Released, user-visible changes only. Nothing else. |
 | `JPXL/docs/CONFORMANCE.md` | Which clauses/features are supported and the status of the tests that prove it. |
