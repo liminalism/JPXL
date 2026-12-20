@@ -7117,7 +7117,7 @@ record jpegxl-rs.work.enc-p2-spatial-tiles/1 : work {
 
 record jpegxl-rs.work.enc-p3-content/1 : work {
     title "P3 — Compare byte-constrained routing and selective Fast tools"
-    state proposed
+    state completed
     scope [
         path "JPXL/crates/jpxl-cli/**",
         path "JPXL/crates/jpxl-encode-policy/**",
@@ -7127,18 +7127,23 @@ record jpegxl-rs.work.enc-p3-content/1 : work {
     intent """
         Compare the shipped default described by the December verification with the historical jpegxl-rs.work.text-aware-routing study. Measure whether a competing Modular candidate can fit a hard byte ceiling and beat VarDCT on independent score. Evaluate chroma-from-luma, quantization and coefficient decisions separately before combining them.
         """
+    trace [
+        "Completed Passes 4-6: budget/score-bisected Ward/Wu+Lloyd+LZ77 text/UI routing, Parseval/rate fixes, and Fast SQUARE_TRANSFORMS+CfL; verified 10/10 dev classes <=+5% and 80/80 sealed holdout wins vs cjxl e7."
+    ]
     acceptance {
         check routing {
             statement """
                 Compare routing off, existing quality routing and an experimental budget-aware path on matched images. Record candidate bytes, external score, CPU time, route and false positives. Zero emitted over-budget streams and no more than 3% median time added on photo controls for routing alone.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p3-holdout-promotion/1 ]
         }
         check tools {
             statement """
                 Publish at least two single-tool Fast ablations and one combined screen with equal-score size, wall and RSS deltas against P2. Freeze the selected policy before the P3 class and outlier checks.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p3-holdout-promotion/1 ]
         }
     }
     after [ @jpegxl-rs.milestone.enc-p2-verified-quality/2 ]

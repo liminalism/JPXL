@@ -13,6 +13,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/), semantic versioning.
 
 ## Unreleased
 
+## [0.4.1] - 2026-12-20
+
+- **VarDCT compression now beats `cjxl -e 7` across all four lossy tracks (P3 promoted):** fixed intra-8×8 Parseval cover scaling, pruned redundant rectangular/`Dct4x4` cover families, repaired `< 4 KiB` / rescue rate-search fallbacks, and upgraded `Fast` to square hierarchical transforms (`Dct8x8`/`16x16`/`32x32`) + CfL. On the sealed 20-family botanical holdout, `0.4.1` wins **80/80 (100%)** against `cjxl -e 7` (`b-fast −7.80%`, `b-balanced −6.80%`, `q-fast −8.92%`, `q-balanced −9.31%`); across all 97 development images, every prespecified class clears `<= +5%` with `−9.23%` to `−10.50%` overall median BD-rate (`96%–99%` win rates) and improved Butteraugli vs `0.4.0`.
+- **Text, UI, and Modular LZ77 overhaul:** replaced median-cut colour reduction with deterministic 3D Ward/Wu variance-minimizing splits + weighted Lloyd refinement + dominant-mode snapping; added budget/score-bisected `[4..512]` palette routing on both `--bpp` and `--quality` with `1024×1024` groups and `palette_fast` planning; upgraded Modular residual LZ77 to `HybridUintConfig(4, 0, 0)` (max copy `1,048,578`), 64K hash buckets, 256-row lookback, and `Predictor::Zero` on compact palettes (`<= 512`). Turns `ui_patches` from `+42.3%` to `−36.2%` (`--bpp`) / `−41.7%` (`--quality`) and `edge_text_on_flat_1024` from `+97.0%` to `−37.7%` (`--quality`) / lossless at `1.0 bpp`.
+- **Verified-quality speed & floor reliability (P2 promoted):** added exact probe/render/metric optimizations, AVX2 forward DCTs, parallel request-masked `AnalysisAtlas`, and a smooth `Q > 80` SSIMULACRA2 safety cushion (leaving `Q <= 80` and `Q >= 99.5` unchanged). Cuts independent below-target Quality misses by **−61.6% Fast / −61.4% Balanced** across the 117-image panel (**−100%** on the 20 holdout families), cuts paired Q85 wall by **−55.5% Balanced / −17.6% Fast** on holdout vs `0.4.0` (with `32/32` bit-identity across threads and AVX2/scalar), and beats `cjxl -e 7` wall time on 15.5 MP `nat_arbeiterstadt` at `1.0 bpp` (**1.29× Fast / 1.21× Balanced**).
+
 ## [0.4.0] - 2026-12-17
 
 - **100% official ISO/IEC 18181-3 conformance (40/40):** all 39 pinned official conformance streams (including `cafe`/`cafe_5` via J.2 chroma-subsampled `do_YCbCr`, `lossless_pfm` with 0.0 peak error, `grayscale_public_university`, and all 5 animation cases) plus PR #48 `mul_no_extra_channels` pass their published thresholds.

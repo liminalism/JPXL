@@ -1323,6 +1323,23 @@ record jpegxl-rs.evidence.enc-p2-calibration/1 : evidence {
     author "dk"
 }
 
+record jpegxl-rs.evidence.enc-p2-cost-verified/1 : evidence {
+    title "P2 cost: verified Q85 speedup and Contract B on Passes 1-6 + sealed holdout"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/crates/jpxl-plan-render/**",
+        path "JPXL/crates/jpxl/src/lib.rs",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p2-exact-speed/README.md",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p3-holdout/README.md"
+    ]
+    result pass
+    method observation
+    observed_at git:c548949b0f4a74ea66921af5f7403f0fd2349904
+    author "dk"
+}
+
 record jpegxl-rs.evidence.enc-p2-coverage/1 : evidence {
     title "P2 one-probe gate is unreachable for the fixed cushion even with perfect holdout coverage"
     state verified
@@ -1438,6 +1455,21 @@ record jpegxl-rs.evidence.enc-p2-finalist-replay/1 : evidence {
     summary """
         High-memory CPU Colab, one host. All 756 production streams matched pinned references across 63 fitting families, six targets and two presets. The rebuilt executable differed in hash from the preceding experiment. All 5,880 pilot plan checks matched the fixed anchor within request. First replay rung and score matched the actual priced winner in both arms. Of 569 fixed repeats, 487 had an exact one-probe replay without drift, 49 required a wider band, 18 still repeated and 15 had different fixed and production streams. Including overlaps, normal replay removed 499 and wider replay removed 548 repeats. All remaining 21 fixed winners had reached the search work cap.
         """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-floor-verified/1 : evidence {
+    title "P2 floor: -61.6% Fast / -61.4% Balanced independent misses (-100% on holdout)"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        path "JPXL/crates/jpxl/src/lib.rs",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p3-holdout/README.md",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p3-pass6/README.md"
+    ]
+    result pass
+    method observation
+    observed_at git:c548949b0f4a74ea66921af5f7403f0fd2349904
     author "dk"
 }
 
@@ -1789,6 +1821,23 @@ record jpegxl-rs.evidence.enc-p2-utility-time/1 : evidence {
     summary """
         Across 488 balanced order blocks with pinned stream hashes on the same high-memory runtime, active/production Q85 family time ratio 0.9973, 95% interval 0.9922–1.0118, p95 1006 to 1040 ms. Versus the same pilot disabled, ratio 1.0072 across 54 eligible requests. Frozen P1 Q85 ratio 0.9438 with p95 987 to 1020 ms. No promotion. Previous planner savings cannot be attributed to this gate.
         """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p3-holdout-promotion/1 : evidence {
+    title "P3 holdout promotion: 80/80 holdout wins and 10/10 dev classes <=+5% across all 4 tracks"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/crates/jpxl/src/lib.rs",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p3-holdout/README.md",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p3-pass6/README.md"
+    ]
+    result pass
+    method observation
+    observed_at git:c548949b0f4a74ea66921af5f7403f0fd2349904
     author "dk"
 }
 

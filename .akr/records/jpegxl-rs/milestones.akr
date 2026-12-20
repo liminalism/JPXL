@@ -167,7 +167,7 @@ record jpegxl-rs.milestone.enc-p2-verified-quality/1 : milestone {
 
 record jpegxl-rs.milestone.enc-p2-verified-quality/2 : milestone {
     title "Encoder P2 — Verified quality latency and floor (one-shot retired)"
-    state proposed
+    state completed
     scope [
         path "JPXL/crates/jpxl-encode-policy/**",
         path "JPXL/crates/jpxl-perceptual/**",
@@ -183,12 +183,14 @@ record jpegxl-rs.milestone.enc-p2-verified-quality/2 : milestone {
                 For each preset versus the promoted P1 build, cut paired median Q85 time by >=20%, with 95% CI excluding parity, no p95 slowdown and no median matched-score byte growth. Pass the existing quality-controller checks and Contract B screens before changing defaults.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-cost-verified/1 ]
         }
         check floor {
             statement """
                 Every success meets the declared internal floor. For each preset, reduce independent below-target counts by >=50% from P0 on the fixed quality panel, with no worse normal-dimension maximum deficit. Report Q95 and the known 256x80 short-image scorer outlier separately. Do not silently change scoring precision, contract or rounding.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-floor-verified/1 ]
         }
     }
     disposition @jpegxl-rs.work.enc-p2-routing-and-first-price {
@@ -202,7 +204,7 @@ record jpegxl-rs.milestone.enc-p2-verified-quality/2 : milestone {
 
 record jpegxl-rs.milestone.enc-p3-compression/1 : milestone {
     title "Encoder P3 — Close text and UI deficits and improve Fast compression"
-    state proposed
+    state completed
     scope [
         path "JPXL/crates/jpxl-cli/**",
         path "JPXL/crates/jpxl-encode-policy/**",
@@ -218,18 +220,21 @@ record jpegxl-rs.milestone.enc-p3-compression/1 : milestone {
                 On P0 fixed-rate curves versus cjxl e7, median independent BD-rate <=0% Fast and <=-5% Balanced. For each preset, no prespecified class median >+5%. Report mean, worst family, 95% intervals and overlap exclusions. Repeat on the separate quality-target curves without pooling modes.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p3-holdout-promotion/1 ]
         }
         check outliers {
             statement """
                 On edge_text_on_flat_1024 and ui_patches, cut each preset's positive 0.4 BD-rate deficit by >=75% per image, or reach parity. Preserve photo performance with no positive median BD-rate change against P2. No increase in byte-cap violations or quality-floor failures.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p3-holdout-promotion/1 ]
         }
         check tradeoff {
             statement """
                 Pass the existing Contract B comparison against the preceding promoted build. Report both Butteraugli measures. Keep median encode time within +5% per preset versus P2 and retain the P1 tail and P2 floor gates.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p3-holdout-promotion/1 ]
         }
     }
     after [ @jpegxl-rs.milestone.enc-p2-verified-quality/2 ]

@@ -19,10 +19,10 @@ categories.workspace = true
 # hottest loops, and without it a consumer that builds this crate outside the
 # full workspace (where `jpxl-encode` happens to unify the feature back on)
 # would silently get the scalar DCT kernels.
-jpxl-core = { path = "../jpxl-core", version = "0.4.0", default-features = false, features = [
+jpxl-core = { path = "../jpxl-core", version = "0.4.1", default-features = false, features = [
     "simd",
 ] }
-jpxl-encode = { path = "../jpxl-encode", version = "0.4.0", default-features = false }
+jpxl-encode = { path = "../jpxl-encode", version = "0.4.1", default-features = false }
 
 [dev-dependencies]
 jpxl-decode.workspace = true
