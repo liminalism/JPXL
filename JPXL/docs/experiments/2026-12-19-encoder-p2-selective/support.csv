@@ -1,0 +1,15 @@
+effort,large,q,direction,families,pooled_trials,local_trials,local_safe,fit_moves,fit_saved,moves,lost,gained,saved
+fast,0,65,finer,56,41,37,True,2,2,0,0,0,0
+fast,0,85,finer,56,48,45,True,22,9,9,1,5,7
+fast,0,90,finer,56,50,47,True,26,20,11,1,7,10
+fast,1,65,finer,7,41,4,False,2,1,2,0,2,2
+fast,1,85,finer,7,48,3,False,2,2,3,0,3,4
+fast,1,90,finer,7,50,3,False,1,1,2,0,1,1
+balanced,0,75,coarser,56,45,38,True,0,0,0,0,0,0
+balanced,0,85,coarser,56,30,26,True,0,0,0,0,0,0
+balanced,0,85,finer,56,14,14,True,0,0,0,0,0,0
+balanced,0,90,finer,56,25,23,True,0,0,0,0,0,0
+balanced,1,75,coarser,7,45,7,False,2,-1,2,2,0,-3
+balanced,1,85,coarser,7,30,4,False,2,-1,0,0,0,0
+balanced,1,85,finer,7,14,0,False,0,0,1,1,0,-2
+balanced,1,90,finer,7,25,2,False,0,0,1,1,0,-2

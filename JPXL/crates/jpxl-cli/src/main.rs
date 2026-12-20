@@ -1629,6 +1629,8 @@ fn cmd_encode(args: &[String]) -> u8 {
         match encode_lossy_to_target(
             &image,
             target,
+            &options,
+            text_routing,
             LossyOverrides {
                 aq_mode,
                 aq_tuning,
@@ -1707,8 +1709,10 @@ fn cmd_encode(args: &[String]) -> u8 {
                 }
                 // Research aid: `JPXL_RATE_TRACE=1` dumps every priced rung so a
                 // rate-search miss can be attributed to the ladder shape.
-                if let Some(path) = std::env::var_os("JPXL_COVER_DUMP") {
-                    dump_cover_map(&report.plan, &path.to_string_lossy());
+                if let Some(path) = std::env::var_os("JPXL_COVER_DUMP")
+                    && let Some(ref plan) = report.plan
+                {
+                    dump_cover_map(plan, &path.to_string_lossy());
                 }
                 if std::env::var_os("JPXL_RATE_TRACE").is_some() {
                     status_line(
@@ -2672,8 +2676,9 @@ struct LossyReport {
     full_prices: u32,
     /// Every priced candidate, for the `JPXL_RATE_TRACE` research dump.
     trace: Vec<jpxl_encode_policy::RateStep>,
-    /// The chosen plan, for the `JPXL_COVER_DUMP` research dump.
-    plan: jpxl_encode::vardct::ValidatedEmissionPlan,
+    /// The chosen plan, for the `JPXL_COVER_DUMP` research dump (`None` when
+    /// text/UI Modular routing supplied the stream).
+    plan: Option<jpxl_encode::vardct::ValidatedEmissionPlan>,
     /// The search's multiplicity counters, for the `JPXL_RATE_TRACE` dump.
     stats: jpxl_encode_policy::RateProbeStats,
 }
@@ -3353,6 +3358,8 @@ struct LossyOverrides {
 fn encode_lossy_to_target(
     image: &jpxl_encode::Image,
     target: jpxl_encode_policy::RateTarget,
+    options: &jpxl_encode::EncodeOptions,
+    text_routing: bool,
     overrides: LossyOverrides,
 ) -> Result<LossyReport, String> {
     let channels = image.num_channels();
@@ -3362,8 +3369,22 @@ fn encode_lossy_to_target(
             image.bits_per_sample()
         ));
     }
-    let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(image)?;
+    let has_research_override = overrides.aq_mode.is_some()
+        || overrides.fixed_quant_lf.is_some()
+        || overrides.x_qm_scale.is_some()
+        || overrides.b_qm_scale.is_some()
+        || overrides.epf_iters.is_some()
+        || overrides.epf_sharpness.is_some()
+        || overrides.cover_size_penalty.is_some()
+        || overrides.cover_frequency_weight.is_some()
+        || overrides.cover_rate_model.is_some()
+        || overrides.quantizer_choice.is_some()
+        || overrides.lambda_scale.is_some()
+        || overrides.dead_zone_scale.is_some()
+        || overrides.zero_token_bits.is_some();
+
     let mut request = jpxl_encode_policy::EncodeRequest::for_target(target);
+    request.resources = options.resources;
     if let Some(preset) = overrides.rate_preset {
         request.rate_preset = preset;
     }
@@ -3427,6 +3448,150 @@ fn encode_lossy_to_target(
             fraction,
         };
     }
+
+    let modular_report =
+        |codestream: Vec<u8>, target_bytes: u64, stats: jpxl_encode_policy::RateProbeStats| {
+            let achieved = u64::try_from(codestream.len()).unwrap_or(u64::MAX);
+            LossyReport {
+                target_bytes,
+                achieved,
+                allowed_undershoot: request
+                    .rate_preset
+                    .tolerance(request.tolerance)
+                    .bytes_for(target_bytes),
+                status: jpxl_encode_policy::RateStatus::InsideBand,
+                fast_prices: stats.fast_prices,
+                full_prices: stats.full_prices,
+                stats,
+                sizing: jpxl_encode::vardct::CodestreamSizing {
+                    total: achieved,
+                    image_headers: 0,
+                    frame_header_bits: 0,
+                    toc_bits: 0,
+                    sections: Box::new([]),
+                },
+                trace: Vec::new(),
+                plan: None,
+                codestream,
+            }
+        };
+
+    if image.bits_per_sample() == 8 {
+        let (width, height, interleaved) = image_to_interleaved8(image)?;
+        request.bits_per_sample = 8;
+        let target_bytes = target.bytes_for(width, height);
+        let precheck = if channels == 3 && text_routing && !has_research_override {
+            jpxl::rate_text_precheck_srgb8(
+                width,
+                height,
+                &interleaved,
+                target_bytes,
+                options.resources,
+                options.colour_space,
+            )
+        } else {
+            jpxl::RateTextPrecheck::Skip
+        };
+        if let jpxl::RateTextPrecheck::LosslessFits(codestream) = precheck {
+            return Ok(modular_report(
+                codestream,
+                target_bytes,
+                jpxl_encode_policy::RateProbeStats::default(),
+            ));
+        }
+
+        let outcome = match channels {
+            1 => jpxl_encode_policy::encode_gray8_to_target(
+                width,
+                height,
+                &interleaved,
+                &request,
+                target,
+            ),
+            3 => jpxl_encode_policy::encode_srgb8_to_target(
+                width,
+                height,
+                &interleaved,
+                &request,
+                target,
+            ),
+            4 => jpxl_encode_policy::encode_rgba8_to_target(
+                width,
+                height,
+                &interleaved,
+                false,
+                &request,
+                target,
+            ),
+            _ => unreachable!(),
+        };
+        return match (precheck, outcome) {
+            (
+                jpxl::RateTextPrecheck::PaletteCandidate {
+                    codestream: pal_cs,
+                    rgb: pal_rgb,
+                },
+                Ok(outcome),
+            ) => {
+                if jpxl::rate_text_palette_wins_srgb8(
+                    width,
+                    height,
+                    &interleaved,
+                    &pal_rgb,
+                    &outcome.plan,
+                    options.resources,
+                ) {
+                    Ok(modular_report(pal_cs, target_bytes, outcome.stats))
+                } else {
+                    Ok(LossyReport {
+                        target_bytes: outcome.target,
+                        achieved: outcome.achieved(),
+                        allowed_undershoot: request
+                            .rate_preset
+                            .tolerance(request.tolerance)
+                            .bytes_for(outcome.target),
+                        status: outcome.status,
+                        fast_prices: outcome.stats.fast_prices,
+                        full_prices: outcome.stats.full_prices,
+                        stats: outcome.stats,
+                        sizing: outcome.sizing,
+                        trace: outcome.trace,
+                        plan: Some(outcome.plan),
+                        codestream: outcome.codestream,
+                    })
+                }
+            }
+            (
+                jpxl::RateTextPrecheck::PaletteCandidate {
+                    codestream: pal_cs, ..
+                },
+                Err(_),
+            ) => Ok(modular_report(
+                pal_cs,
+                target_bytes,
+                jpxl_encode_policy::RateProbeStats::default(),
+            )),
+            (_, Ok(outcome)) => Ok(LossyReport {
+                target_bytes: outcome.target,
+                achieved: outcome.achieved(),
+                allowed_undershoot: request
+                    .rate_preset
+                    .tolerance(request.tolerance)
+                    .bytes_for(outcome.target),
+                status: outcome.status,
+                fast_prices: outcome.stats.fast_prices,
+                full_prices: outcome.stats.full_prices,
+                stats: outcome.stats,
+                sizing: outcome.sizing,
+                trace: outcome.trace,
+                plan: Some(outcome.plan),
+                codestream: outcome.codestream,
+            }),
+            (_, Err(e)) => Err(e.to_string()),
+        };
+    }
+
+    let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(image)?;
     let outcome = match channels {
         1 => jpxl_encode_policy::encode_gray16_to_target(
             width,
@@ -3469,7 +3634,7 @@ fn encode_lossy_to_target(
             stats: outcome.stats,
             sizing: outcome.sizing,
             trace: outcome.trace,
-            plan: outcome.plan,
+            plan: Some(outcome.plan),
             codestream: outcome.codestream,
         })
         .map_err(|e| e.to_string())
@@ -3554,6 +3719,55 @@ fn image_to_rgb16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, Vec<u16>
     image_to_interleaved16(image)
 }
 
+/// Builds an interleaved `u8` buffer from an 8-bit 1-, 3-, or 4-channel image.
+fn image_to_interleaved8(image: &jpxl_encode::Image) -> Result<(u32, u32, Vec<u8>), String> {
+    let channels = image.num_channels();
+    if !matches!(channels, 1 | 3 | 4) {
+        return Err(format!(
+            "lossy encoding needs greyscale, RGB, or RGBA input; this is {channels} channel(s) at {} bits",
+            image.bits_per_sample()
+        ));
+    }
+    let planes = image.planes();
+    let Some(first) = planes.first() else {
+        return Err("lossy encoding needs at least one colour plane".to_owned());
+    };
+    let pixels = first.len();
+    let mut out = Vec::with_capacity(pixels.saturating_mul(channels));
+    match (channels, planes) {
+        (1, [g, ..]) => {
+            out.extend(
+                g.iter()
+                    .map(|&v| u8::try_from(v.clamp(0, 255)).unwrap_or(0)),
+            );
+        }
+        (3, [r, g, b, ..]) => {
+            for ((&rv, &gv), &bv) in r.iter().zip(g.iter()).zip(b.iter()) {
+                out.push(u8::try_from(rv.clamp(0, 255)).unwrap_or(0));
+                out.push(u8::try_from(gv.clamp(0, 255)).unwrap_or(0));
+                out.push(u8::try_from(bv.clamp(0, 255)).unwrap_or(0));
+            }
+        }
+        (4, [r, g, b, a, ..]) => {
+            for (((&rv, &gv), &bv), &av) in r.iter().zip(g.iter()).zip(b.iter()).zip(a.iter()) {
+                out.push(u8::try_from(rv.clamp(0, 255)).unwrap_or(0));
+                out.push(u8::try_from(gv.clamp(0, 255)).unwrap_or(0));
+                out.push(u8::try_from(bv.clamp(0, 255)).unwrap_or(0));
+                out.push(u8::try_from(av.clamp(0, 255)).unwrap_or(0));
+            }
+        }
+        _ => {
+            for i in 0..pixels {
+                for plane in planes.iter().take(channels) {
+                    let v = plane.get(i).copied().unwrap_or(0).clamp(0, 255);
+                    out.push(u8::try_from(v).unwrap_or(0));
+                }
+            }
+        }
+    }
+    Ok((image.width(), image.height(), out))
+}
+
 /// Builds an interleaved `u16` buffer from a 1-, 3-, or 4-channel image.
 ///
 /// Returns `(width, height, bits_per_sample, interleaved)`.
@@ -3602,7 +3816,6 @@ fn encode_quality(
     text_routing: bool,
 ) -> Result<(Vec<u8>, String, String), String> {
     let channels = image.num_channels();
-    let (width, height, bits_per_sample, samples) = image_to_interleaved16(image)?;
     let builder = jpxl::Encoder::new()
         .with_resources(options.resources)
         .with_container(options.container)
@@ -3623,11 +3836,22 @@ fn encode_quality(
         jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2 => "ssimulacra2",
         jpxl_encode_policy::request::PerceptualMetric::Hybrid => "hybrid",
     };
-    let result = match channels {
-        1 => encoder.encode_gray16_reported(width, height, bits_per_sample, &samples),
-        3 => encoder.encode_rgb16_reported(width, height, bits_per_sample, &samples),
-        4 => encoder.encode_rgba16_reported(width, height, bits_per_sample, &samples),
-        _ => unreachable!(),
+    let result = if image.bits_per_sample() == 8 {
+        let (width, height, samples) = image_to_interleaved8(image)?;
+        match channels {
+            1 => encoder.encode_gray8_reported(width, height, &samples),
+            3 => encoder.encode_rgb8_reported(width, height, &samples),
+            4 => encoder.encode_rgba8_reported(width, height, &samples),
+            _ => unreachable!(),
+        }
+    } else {
+        let (width, height, bits_per_sample, samples) = image_to_interleaved16(image)?;
+        match channels {
+            1 => encoder.encode_gray16_reported(width, height, bits_per_sample, &samples),
+            3 => encoder.encode_rgb16_reported(width, height, bits_per_sample, &samples),
+            4 => encoder.encode_rgba16_reported(width, height, bits_per_sample, &samples),
+            _ => unreachable!(),
+        }
     };
     match result {
         Ok((bytes, jpxl::EncodeReport::Perceptual(outcome))) => {

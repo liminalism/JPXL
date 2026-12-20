@@ -279,6 +279,12 @@ pub struct EncodeOptions {
     /// When encoding 4-channel RGBA, marks the `kAlpha` extra channel as
     /// premultiplied (`alpha_associated = true` in Table D.8).
     pub premultiplied_alpha: bool,
+    /// Internal fast path for palette-reduced text/UI Modular candidates: try
+    /// exact/delta palette planning first and return immediately when a palette
+    /// fits, skipping 3-plane RCT/MA-tree/squeeze search and redundant exact
+    /// pricing.
+    #[doc(hidden)]
+    pub palette_fast: bool,
 }
 
 /// Per-lever overrides of the [`Effort`]-selected modular search budget.

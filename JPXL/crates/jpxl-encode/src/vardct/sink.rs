@@ -92,8 +92,13 @@ impl RawHistogram {
     }
 
     fn merge_from(&mut self, other: Self) {
-        for (value, count) in other.iter() {
-            self.add_count(value, count);
+        for (dst, &src) in self.small.iter_mut().zip(&other.small) {
+            *dst = dst.saturating_add(src);
+        }
+        for (value, count) in other.tail {
+            if count != 0 {
+                self.add_count(value, count);
+            }
         }
     }
 

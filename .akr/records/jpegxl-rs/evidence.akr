@@ -1103,6 +1103,695 @@ record jpegxl-rs.evidence.e1g-direct-depth-classification-2026-08-30/2 : evidenc
     author "dk"
 }
 
+record jpegxl-rs.evidence.enc-p0-balanced-diagnostics/1 : evidence {
+    title "Balanced rebuilt structure in 22/63 original cells accounting for 80.3% of diagnostic wall"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p0/p0-phases.csv"
+    summary """
+        All 88 trace stream hashes matched uninstrumented outputs. On the original 63 Balanced cells, 22 fresh-structure rescues accounted for 166.24 of 206.98 seconds. All 15 results outside the undershoot band were rescues, no final byte ceiling was exceeded. Five high-rate graphics cells consumed 125.38 s. Single-pass p95 13.38 s is diagnostic. Remeasure in paired P1 runs before crediting savings. Across 819 Balanced bitrate cells, 228 missed the fill band, versus 18 Fast. The phase table includes rate-stage counters, perceptual render and score attribution, and four non-P6 Modular counter replays with exact streams from a separate diagnostic CLI. Process overhead and uninstrumented time remain unassigned.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-colab-baseline/1 : evidence {
+    title "JPXL 0.4 Colab baseline against cjxl v0.13.0 separates fixed budgets from verified quality"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p0/README.md"
+    summary """
+        Two high-memory CPU Colab sessions ran the 0.4.0 encoder on 117 RGB8 inputs and 121 lossless inputs. No cross-host speed ratios. Against e7 independent SSIMULACRA2 median BD-rate was -5.18% Fast (114/116 families) and +5.50% Balanced (111/116) on fixed bpp, -5.64% Fast and -1.25% Balanced (109/116 each) on verified quality. The 87 small botanical and painting inputs shift medians relative to the legacy photos. Text/UI tail losses drive positive means. Holdout is botanical only. Full e3/5/7/9 curves, lossless e1–9 matrix, per-family exclusions, paired time and isolated RSS, hashes and protocol are in the report. Precision passed on all 16 anchors with three lower-distance rematches. All 8,359 primary and 52 supplementary outputs passed both decoders. All four Rust workspace gates passed remotely. Remaining limitations include sparse same-time overlap and metric divergence. The original 63 Balanced diagnostic cells provide the P1 input, without any optimization change.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-historical-replay/1 : evidence {
+    title "Colab reproduces the December nine-image independent score comparison"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/tools/p0/summarize.py"
+    summary """
+        On the high-memory CPU runtime, scipy monotone Hermite interpolation and the original 200-point integration grid reproduced median independent BD-rate of +11.22918% Fast and -0.62213% Balanced against cjxl e7. The replay used previous scored outputs and the original nine images. It measures analyzer agreement only. P0 computes the new results separately, with exact Hermite integrals and source-family grouping.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-matrix-audit/1 : evidence {
+    title "All 8,359 primary grid encodes passed dual decode and 102 independent replays matched"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p0/p0-fixtures.csv"
+    summary """
+        The audit accounted for every one of 6,786 lossy and 1,573 lossless rows without hash, resource pressure, decode, scorer or exact-sample failure. All 52 separate lossless class checks were exact too. All 102 overlapping calibration outputs across 16 anchors matched grid stream hashes and independent scores with delta 0, including the 4.3 and 15.5 MP cases. All 1,404 quality calls self-reported floor success. On djxl pixels the internal metric missed 24 Fast and 19 Balanced, while rust-av missed 99 and 101. The worst external gap was -19.4343 at Balanced Q85 on art_13_ac4be6ee. Score disagreements are findings, not missing cells. No byte ceiling exceeded. Prior analyzer replay is recorded in jpegxl-rs.evidence.enc-p0-historical-replay. Raw lossy capture SHA-256 821695afec3d6176a7f2773e60831b0c5d26539b6fc747b01462012fa0eba47a.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-modular-matrix/1 : evidence {
+    title "P0 Modular grid reproduces December density but the expanded panel is near parity"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    summary """
+        High-memory Colab produced 1,573/1,573 valid encodes for 121 inputs x 13 settings. JPXL and djxl both reproduced source samples, including 16-bit and hidden RGB. Across 117 families, geometric mean byte ratio to cjxl -d 0 -e 7 was 1.44464 at e1, 1.04324 at e5, 0.99707 at e7 (95% bootstrap 0.89730 to 1.08914), 0.97898 at e8 and 0.97655 at e9. E7 was 0.92846 on the 19 legacy images and 1.01143 on 20 held-out flower photos. The overall result is sensitive to synthetic outliers. Raw lossless.jsonl SHA-256 8e504e802c0482c9655509fe59da0080c20e73760d955f6546cae14e3672d979. No interleaved timing claim from grid measurements.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-paired-wall/1 : evidence {
+    title "Sixteen matched Colab anchors with independent cold-process controls"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/tools/p0/paired.py"
+    summary """
+        Sixteen anchors on one high-memory Colab AMD EPYC 7B12 CPU VM reached the 0.5-point independent tolerance or exact sample equality. All final 95% paired block intervals had half-width <=5% of median paired JPXL/cjxl time. Across the original 16 and 3 separately extended comparisons, 744 timed outputs matched calibration hashes and 38 single-thread controls were byte-identical. The matched subset has 324 pairs. The initial UI, flowchart and gradient comparisons were outside tolerance and remain diagnostic only. Measuring lower distances yielded e7 matches at 0.375, 0.01 and 0.01. Median paired wall ratios were 1.922 on cafe Fast Q85, 2.265 on crowns Balanced Q85, 0.676 on 15.5 MP Fast 1 bpp and 5.709 on UI Balanced 1 bpp. Fresh CLI processes used warm file cache. Memory is assessed separately.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-protocol/1 : evidence {
+    title "P0 protocol frozen on two 50 GiB Colab CPU runtimes"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/tools/p0/PROTOCOL.md"
+    summary """
+        Both high-memory EPYC 7B12 hosts matched SHA-256 0075ef6424fe2c84d0bbce28085966f94e136342f8b9c3ba8ce853d131657236 across 134 canonical images. The family map joins December crops and expanded samples. There are 102 development and 20 held-out families after excluding auxiliary cases, with no split overlap. Held-out images come from 20 distinct TF Flowers accounts and represent a narrow domain. All 32 December hashes matched. Four smoke cases on each VM passed both decoders and the scored or exact-sample checks, including transparent 16-bit RGBA. The schedule contains 117 RGB8 images x 58 settings and 121 lossless images x 13 settings. The 14 timing anchors use interleaved paired runs with separate controls. See run.py, fixtures.py and paired.py alongside the protocol.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p0-timing-audit/1 : evidence {
+    title "Colab paired timing and independent resident-memory pass on the same streams"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/tools/p0/memory.py"
+    summary """
+        All 16 anchors match independently to 0.5 point or exactly. The original 16 plus three separate calibrations produced 456 isolated GNU time measurements with 12 pairs each, all checked against the timed binary and stream hashes. Replacing inherited Python-process peaks reveals 15.66 versus 12.34 MiB on the painting control and 16.59 versus 12.34 MiB on daisy. Matched cafe Fast Q85 used 402.69 versus 143.58 MiB, crowns Balanced Q85 used 958.89 versus 248.02 MiB, and Balanced UI 1 bpp used 238.85 versus 94.40 MiB. Timing evidence is in jpegxl-rs.evidence.enc-p0-paired-wall. The primary comparisons use the same EPYC host and a pinned four-core set with a separate single-thread control, rechecking hashes before each run. Reported paired 95% CI relative half-widths all passed 5%.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-attribution/1 : evidence {
+    title "Balanced rescue latency is dominated by repeated histogram pricing"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/profile.csv"
+    summary """
+        Four cores on Colab high-memory, stock bench vardct-rate with diagnostics and one measured iteration after warmup. Full-phase entropy spans 91.5 to 98.2 percent of each of five slow calls. Cover costs 81 to 140 ms on the first four probes, far below entropy. Each has two structure builds, four full prices, nine full-phase training passes. Controls cafe and UI 1.5 have one full-phase training. Internal counts nest inside entropy. Instrumented 3 bpp high-contrast training spent 6.88 to 10.89 s per alternative just enforcing the distribution ceiling, with two concurrent alternatives.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-boundaries/1 : evidence {
+    title "Exact byte ceilings and failure signaling on both frame sizes"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/edges.csv"
+    summary """
+        Across 18 CLI probes 0.4 and the candidate gave identical bytes or explicit impossible-budget errors. The single and multi-group floors were 69 and 99 B. A known feasible 841 B from the small pattern at 2048 B fell to 69 B at an 841 B cap in both. No cap violations or new failures. Release tests cover nonmonotone pockets, overshoot, saturation, rate target API equivalence, worker widths and oracle decoding. The 63 development traces include feasible anchors followed by overshoot. P1 kept exact pricing and unchanged rescue decisions.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-grid/1 : evidence {
+    title "Frozen Balanced comparison matches every stream and independent score"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/grid.csv"
+    summary """
+        On Colab high memory all 819 Balanced bpp cells match the original P0 stream, JPXL and djxl pixel hashes and every metric after djxl. All decoded to NPY with jxl-oxide 0.12.6. No failures or over-cap results. Development misses 193/679 and p95 underfill 79.85773%. Sealed botanical misses 35/140 and p95 underfill 85.41912%. These are unchanged. 114 families had integrable paired P1-to-0.4 curves with exactly zero delta in each class. See bd.csv for all source curves including exclusions.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-promotion/1 : evidence {
+    title "P1 promotion retains all 4,167 measured streams and passes workspace gates"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/README.md"
+    summary """
+        High-memory Colab only. 804 paired measurements across 63 cells and controls for exact byte targets, 1/4 threads and scalar/AVX2 all match the frozen streams. All 819 Balanced bitrate streams decoded with JPXL, djxl and jxl-oxide. Every independent metric matched. Median SSIMULACRA 2 BD-rate changed 0% from 0.4, unchanged +5.50% versus cjxl e7. All 819 Fast bitrate, 1404 quality and 1125 lossless controls matched P0. Rust 1.97.1 locked workspace build, format, strict Clippy and release suite passed with 1820 tests passing, 12 ignored. Final report includes replay, rollback, artifacts, remaining rate misses and hashes.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-replay/1 : evidence {
+    title "Balanced 0.4 replay on A-v2"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/trace.csv"
+    summary """
+        On high-memory Colab the pinned 0.4 binary reproduced all 63 P0 streams, candidate steps and controller counters exactly. 22 fresh rescues, 15 band misses, no cap violations. Ten selected streams were smaller than a feasible probe. For UI patches at 3 bpp the correction reached 638963 B under 657600 B, outside slack. Only in-band finals survive to selection, so the fresh pair 613301 and 663754 left 613301. A different entropy model makes greater fill alone insufficient evidence of better distortion.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-rescue/1 : evidence {
+    title "Exact entropy reuse eliminates most Balanced rescue time"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/rescue.csv"
+    summary """
+        High-memory Colab, unchanged complete prices, same inputs as the 22 frozen rescue rows. Fresh search entry to chosen stream across five slow calls fell from 122.306 s to 19.456 s (84.1%) with unchanged outputs. Development 22-case wall fell from 168.60 to 48.48 s. See ablation.csv. Forced-fold cache alone left 65.84 s across five versus 126.71 s. FinalFast-only rescue changed all 22, lost 0.077 independent points on average and was rejected. Full model remains eligible for every rescue.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p1-timing/1 : evidence {
+    title "Paired Balanced wall time clears both P1 tail gates"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p1/timing.csv"
+    summary """
+        On two dedicated Colab high-memory CPU machines each of 63 cells stayed on one host. 804 ABBA/BAAB pairs, all met 5% relative CI half-width and matched P0 outputs. Five median times summed to 126.690 versus 22.972 seconds, 81.87% lower (paired 95% interval 81.76 to 82.03%). Panel p95 fell from 13.372 to 4.120 seconds, 69.19% lower (68.01 to 70.25%). Median paired ratio 0.797 over 41 nonrescued controls. The 22 rescued cells summed to 168.61 versus 49.18 seconds, 70.83% lower.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-ablation/1 : evidence {
+    title "P2 development ablations — verified probes, bytes, time and RSS"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2/screen-balanced.csv"
+    summary """
+        Two high-memory CPU sessions. Four cumulative changes on the same 25 development images (24 families disjoint from 72 fit families). Per effort, 150 requests per arm, all internal floors held with zero failed encodes and zero fresh rescues on this slice. Acceptance alone moves Fast/Balanced one-shot counts from 32/47 to 37/91. Adding a fixed cushion yields 138/137 at mean 1.113 each. Independent misses drop 24 to 6 and 27 to 7, but median bytes rise 20.7%/22.5% at the same target. Reducing the cluster window and using target-dependent margins gives 137/133 wins and +0.475%/−0.194% median matched-score BD-rate. See screen-fast.csv, screen-balanced.csv and per-case tables for full probes, wall and wait4 RSS. Successful ablation measurement only. Neither candidate is accepted.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-calibration/1 : evidence {
+    title "P2 calibration — 96 December cases and controlled pixel comparisons"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2/december.csv"
+    summary """
+        All 1,164 P1 development quality streams matched P0. On the eight December images all internal floors held. Fast and Balanced each missed 13/48 independently, including 6/8 and 7/8 Q95. On djxl pixels JPXL still met 25/26 missed targets, so scorer disagreement alone flips those outcomes. One Balanced case was also under on external reconstruction. See sibling class tables and calibration.csv. Conversion and linear16 rounding moved synthetic scores by <0.01, blur32 by up to 0.725. Only the short-pyramid weight stride trial reproduced opposite sign discrepancies at 256x80 (art 85.824 to 65.585 vs 65.566 independent). No production metric change.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-coverage/1 : evidence {
+    title "P2 one-probe gate is unreachable for the fixed cushion even with perfect holdout coverage"
+    state verified
+    result fail
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2/README.md"
+    summary """
+        Colab high-memory development measurements, same classifier and verification. First 150 requests yielded 138/137 Fast/Balanced wins. The other 378 non-routed cases added 363/373. All six first-exact routes were shortcuts. The 48 unscreened non-exact routes require both a VarDCT and a palette score by construction. With all 120 holdout requests optimistically counted as wins the upper bounds are 621/630 against 632 required. No holdout was opened. The first non-exact palette matched P1's winner on 32 Fast and 29 Balanced cases. Build, release workspace tests, fmt and Clippy succeeded on restored P1.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-distortion-pilot/1 : evidence {
+    title "Candidate DCT pilot reaches the feature cost target with bounded sampling"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-distortion/stats-combined.csv"
+    summary """
+        After the DC regression fix, refit each version using 378 requests per effort and leave-one-family-out residuals among 63 non-routed families in the 72-family fitting split. On 22 separate screen families, full pilot median/p95 microseconds Fast 1888/22953 and Balanced 1979/22153. Bounded pilot 288/384 and 277/366. The timer excludes weight loading. Single-score wins versus P1 move 32 to 54 isolated and 57 combined Fast, 47 to 34 and 33 Balanced. All arms keep capped acceptance and canonical verification.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-distortion-quality/1 : evidence {
+    title "Verified distortion controller screen rejects both arms"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-distortion/README.md"
+    summary """
+        Refit after correcting skipped DC slot. All 552 trials met internal floor. Fast/Balanced external misses P1 22/26, isolated 21/24, combined 14/19 per 138. Isolated nominal bytes +1.71/+0.46%, matched BD-rate -0.034/+0.026%. Combined +2.29/+1.20%, BD +0.017/+0.313%, worst score changes -2.402/-1.938. Evaluation complete, neither arm qualifies.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-distortion-rejected/1 : evidence {
+    title "P2 promotion blocked by repeat probes and quality regressions"
+    state verified
+    result fail
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-distortion/timing.csv"
+    summary """
+        Combined Q85 paired Fast/P1 0.912 (0.849–0.985), Balanced 0.973 (0.914–1.160). Already 81/105 repeat requests on development, at most 621/597 one-shot versus 632/702 required. Both median BD-rates positive and individual losses exceed one point. Holdout sealed.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-exact-speed-cost/1 : evidence {
+    title "Exact Passes 1-3c cut fitting Q85 wall 29.0% Fast and 34.0% Balanced versus frozen P1"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-20-encoder-p2-exact-speed/pass3c_vs_p1_summary.csv"
+    summary """
+        On one 51 GiB high-memory CPU Colab host (CPUs 0-3 on four distinct physical cores, swap 0), mirrored ABBA/BAAB paired Q85 wall across all 63 non-routed fitting families versus frozen P1 (jp) fell to 0.7104 on Fast (95% CI 0.6975-0.7204, median 84.5 to 60.4 ms, p95 1163.9 to 1076.9 ms, 62/63 wins; small 0.7055, large 0.9317) and 0.6596 on Balanced (95% CI 0.6457-0.6671, median 186.5 to 121.8 ms, p95 2445.7 to 2042.1 ms, peak RSS 5337 to 5103 MiB, 63/63 wins; small 0.6533, large 0.9252). Incremental Pass 3c vs Pass 2 saved 2.3% Fast all (CI 0.9687-0.9849), 1.2% Balanced all (CI 0.9747-0.9973), and 543 ms on 15.5 MP Balanced. Same-host spot check vs cjxl e7 put Fast Q85 Cafe at 1.64x wall (0.897x bytes), Balanced Q85 Crowns at 2.17x wall (0.980x bytes), and Fast 1 bpp Arbeiterstadt at 0.700x wall (0.960x bytes). Development screen and 20-family botanical holdout remained sealed.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-exact-speed-identity/1 : evidence {
+    title "Exact Passes 1-3c preserved all 756 fitting streams, 16 thread/AVX2 checks, and full release tests"
+    state verified
+    result pass
+    method command
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    command "verify 756 fitting requests + 16 t1/t4/no-AVX2 checks on Colab; cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo build --workspace && cargo test --locked --workspace --release"
+    artifact "JPXL/docs/experiments/2026-12-20-encoder-p2-exact-speed/README.md"
+    summary """
+        All 756/756 fitting requests (63 families x 6 Q targets x Fast and Balanced) matched frozen P1 stream SHA-256 bit-for-bit, with zero byte or quality deltas. All 16/16 1-thread/4-thread and JPXL_DISABLE_AVX2=1 checks matched bit-for-bit. Locked workspace release tests passed on Colab and locally, alongside fmt --check, strict all-target Clippy, and workspace build.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-finalist-limits/1 : evidence {
+    title "Hindsight Q85 replay saved 10.3% Fast and 18.3% Balanced on fitting families"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-finalist/README.md"
+    summary """
+        Across 3,150 untraced timed encodes, Q85 normal replay over current production had family median ratios 0.897 Fast (95% interval 0.887–0.910) and 0.817 Balanced (0.697–0.898). On the strict preserving subsets ratios were 0.897 and 0.861. Original and replacement plans were charged. Obtaining the known winner was excluded. Median absolute seed error in octaves was 0.189 Fast and 0.144 Balanced. Local central slopes were nonpositive on 43 cases. Retain defaults. Workspace format, build, strict Clippy, 1,823 release tests and 191 pilot tests passed, 12 and two ignored. Same-host final receipt passed.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-finalist-preservation/1 : evidence {
+    title "Verified starts improved coverage but raw replays introduced two independent misses"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-finalist/effects.csv"
+    summary """
+        All 3,024 main encodes met the internal floor. Normal replay reached 323/378 Fast and 363/378 Balanced one-probe results. Enforcing the independent target and matching bytes and independent scores against both controls left 268 and 299. Unfiltered replay introduced a Fast Q95 miss and a Balanced Q75 miss. Q95 independent misses rose from 37 to 38 Fast and stayed 36 Balanced, both with worse maximum deficit. At original predictions, 25 of 26 cap-sensitive requests grew and four lost score. All 181 distinct outcomes across 82 changed requests reproduced sizes, streams, decoded hashes and scores.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-finalist-replay/1 : evidence {
+    title "Exact fixed-cover winners removed 499 of 569 repeats under ordinary navigation"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-finalist/causes.csv"
+    summary """
+        High-memory CPU Colab, one host. All 756 production streams matched pinned references across 63 fitting families, six targets and two presets. The rebuilt executable differed in hash from the preceding experiment. All 5,880 pilot plan checks matched the fixed anchor within request. First replay rung and score matched the actual priced winner in both arms. Of 569 fixed repeats, 487 had an exact one-probe replay without drift, 49 required a wider band, 18 still repeated and 15 had different fixed and production streams. Including overlaps, normal replay removed 499 and wider replay removed 548 repeats. All remaining 21 fixed winners had reached the search work cap.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-guide-scan/1 : evidence {
+    title "Linear guide construction preserves all P1 development quality streams"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-seed/README.md"
+    summary """
+        All 2,097,152 endpoints agree with independent searches at depths 1 through 16. Renderer-only release replay matched all 1,164 P1 streams, probe paths and palette scores and sizes. Traced first-render ratios 0.500 Fast and 0.625 Balanced on 22 non-routed development families at Q85. Separate untraced production ABBA ratios Fast 0.9751 (95% family interval 0.9621–0.9902), Balanced 0.9919 (0.9793–1.0013, inconclusive). Colab high memory only. Workspace build, release suite, fmt and strict Clippy passed. This exact change preserves controller defaults and does not close P2.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-highq-gaps/1 : evidence {
+    title "The Q95 in-loop score matches JPXL self-decode within export precision"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-spatial/gaps.csv"
+    summary """
+        On 126 Q95 production replays JPXL self-decode rescored within 0.0000005 points of the internal score. Comparing JPXL and djxl export scores with JPXL's scorer accounted for a median 0.106 points on both presets. Comparing scorers on identical djxl pixels yielded median 0.172 Fast and 0.199 Balanced, up to 3.106/3.084 for 62 normal families and 9.875/12.436 for the short one. This measurement alone cannot identify the specific pixel or arithmetic mechanism.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-highq-guard/1 : evidence {
+    title "Out-of-family high-Q protection reduced floor misses at a compression and probe cost"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-spatial/guard_summary.csv"
+    summary """
+        At Q90 and Q95, nonnegative 75th-quantile fits excluded the evaluated family at both targets. All 252 independent guard encodes cleared their internal guard. No new external misses and unchanged worst deficits. Fitting totals fell 56→25 Fast and 57→30 Balanced. Q95 misses fell 37→12 and 36→14 at +5.26%/+5.44% median same-target bytes and 30 more probes per preset. Matched-score BD-rate rose +0.026%/+0.018% over all six targets. The guard binary reproduced all 504 lower-target streams. Keep the existing zero guard.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-neighbors-cover/1 : evidence {
+    title "Balanced fitting sweep reproduced all 189 first probes and held cover and CfL fixed"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-neighbors/sweep.csv"
+    summary """
+        One high-memory CPU Colab host, 63 fitting families at Q75/85/90. Current production reproduced every pinned stream. The fixed zero control matched every initial rung and score. Each request had nine distinct fixed starts. All 5,395 pilot plan fingerprints matched their request's zero anchor, with one structure build per fixed run. Production built again on eight requests. Zero changed six streams and introduced one independent miss. The 1,890 rows include 1,702 distinct request-stream decodes through JPXL and djxl.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-neighbors-opportunity/1 : evidence {
+    title "Fewer probes saved time on 16 selected small requests but the fixed starts cannot close P2"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-neighbors/README.md"
+    summary """
+        Twenty qualifying moves covered 16 requests in 15 families. With production fallback, hindsight choices reduced probes 418 to 395, saved 1,805 bytes, improved every changed independent score and resolved two of 19 independent misses. Repeated controls and trials matched. Paired trial/production time on those 16 was 0.922 (95% family interval 0.761–0.958), trial/zero 0.927 (0.756–0.954). All 16 won at least three of four pairs per control. No selector or whole-panel speed claim. Workspace format, build, Clippy and release suite passed, 1,823 passed and 12 ignored. Pilot policy tests 191 passed, two ignored. No promotion.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-neighbors-quality/1 : evidence {
+    title "Nine additional one-probe starts preserved both bytes and independent quality"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-neighbors/funnel.csv"
+    summary """
+        Both controls used one probe on 54/189. Of the 135 repeats, 88 had a one-probe neighbor meeting the internal floor and 82 also cleared the independent target. Of those, 45 had a size-preserving start, 56 an independent-score-preserving start and only nine had a single start doing both. No literal adjacent index won. Requiring internal score nondecrease as well leaves eight. No uniform move preserved size and independent SSIMULACRA 2 across all requests. Nineteen production streams were independently below target despite passing internally.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-paired-cost/1 : evidence {
+    title "P2 lift misses both Q85 cost gates on the paired development screen"
+    state verified
+    result fail
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2/timing-fast.csv"
+    summary """
+        100 ordered pairs per effort, 25 images in 24 development families, stream identity within arm. Median time ratios Fast 0.922 (family bootstrap 95% 0.880–0.942), Balanced 0.919 (0.791–0.973). Family p95 times rose from 2857 to 2871 ms and 3092 to 3140 ms. P2 requires at least 20% median savings and no p95 slowdown. Replan/reblur controls matched P1 bytes. Removing pixel-plan reuse slowed Balanced 9.7%. See sibling timing-balanced.csv and raw pairs. Early rejection, no full-panel timing.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-postquant-pilot/1 : evidence {
+    title "Selected plan predicts first score better but adds planning work"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-postquant/audit.csv"
+    summary """
+        High-memory Colab. At 138 non-routed requests per effort Fast/Balanced one-probe hits 32/47 to 76/54. Full probes 269/286 to 203/263, plus 118/98 discarded anchors. Prediction absolute median error 0.983/0.820 points, p90 4.57/5.07. All 60 unchanged rungs reproduced the original streams. Lost 13/18 existing hits.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-postquant-quality/1 : evidence {
+    title "Development screen measures distortion correction against frozen P1"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-postquant/stats-post.csv"
+    summary """
+        All 276 canonical successes at floor. Fast/Balanced independent misses 22/26 to 14/21, Q95 14/14 to 7/10 on this slice. Median nominal bytes +0.766%/0.000%, median family matched BD-rate -0.098%/+0.115%. Largest losses 3.076/1.856 points at Q50. Trial evaluation complete. Preserve default policy and sealed holdout.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-postquant-rejected/1 : evidence {
+    title "Selected-plan correction misses P2 speed and quality gates"
+    state verified
+    result fail
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-postquant/timing.csv"
+    summary """
+        Q85 paired ratios 0.9008/0.9776 with Balanced pooled p95 1743 to 1819 ms. Balanced already has 84 repeat cases on this development subset alone. Fast worst independent deficit increased. Eleven Fast and five Balanced outputs lost over a point. No change to defaults.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-replan-cost/1 : evidence {
+    title "Balanced small-image replanning fell from 4.55 to 0.83 ms"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-replan/README.md"
+    summary """
+        On one 50 GiB EPYC Colab host, median planning in 136 small reuses fell 81.8%. Across 450 fitting reuses the plan share fell from 45.0% to 12.8%. Uninstrumented paired time ratios were 0.9395 on 81 requests with reuse (95% CI 0.9233–0.9632), 0.9566 on all 108 small requests, and 0.9472 on 74 small Q85 images. Mixed Q85 p95 initially rose 2.6%. The equal-order repeat saved 3.3% at median and 1.9% at p95 with no clear larger-image gain. Against P1 the screen saved 4.6%, below the P2 gate.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-replan-identity/1 : evidence {
+    title "Replanning preserved 151 scored streams and 18 additional checks"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-replan/identity.csv"
+    summary """
+        On the same high-memory CPU Colab host all 151 development requests matched previous production on stream SHA-256, size, navigation and internal score. Every internal floor passed. JPXL and djxl decoded each common stream, with independent SSIMULACRA 2 on the djxl output. Balanced still has 47/138 one-probe requests and 26 independent misses. December Q95 still has 13/16 misses across both efforts. All 18 thread, dispatch and rate checks matched bytes. Locked workspace build, formatting, Clippy and release tests passed with 1823 passed, 12 ignored and zero failures.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-reprice-cost/1 : evidence {
+    title "Balanced at 12.8% saves thirteen probes but misses the wall target"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-reprice/wall9.csv"
+    summary """
+        Same high-memory Colab CPU, paired ABBA and BAAB with stream checks. Versus cached production, the 23 Q85 requests took 1.0110 times as long at the family median (95% interval 1.0033–1.0226), p95 1524 to 1625 ms. On 54 eligible cases the ratio was 1.0100, and 1.0024 against the same binary switched off. The gate moved 17 requests, raised one-probe successes from 47 to 51 of 138, cut full probes from 286 to 273 and raised minimum plans from 286 to 290. Q85 versus P1 was 0.9669, short of the 0.80 target.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-reprice-quality/1 : evidence {
+    title "Stricter Balanced price cutoffs cannot preserve both bytes and independent scores"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-reprice/README.md"
+    summary """
+        Decision replay matched all 151 requests and every internal floor passed. Seventeen corrections grew the screen by 2,536 bytes (+0.0214%), mean family BD-rate +0.0429%, median zero. Independent misses rose from 26 to 27 of 138. A Q85 case dropped from 85.1983 to 84.9526 externally while passing internally at 85.0194. All 34 same-host repeat streams, djxl hashes and scores matched. December Q95 controls were unchanged. The measured 15.68% charge would retain the miss. All twelve nonempty action sets at 12.8% or higher grew total bytes. Pilot policy tests and all clean production workspace gates passed. No promotion.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-residual-seed/1 : evidence {
+    title "Calibrated log-scale offsets still spend excess bytes on non-routed quality requests"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-seed/summary-0.28.csv"
+    summary """
+        High-memory Colab, 23 images in 22 screen families, 138 requests per preset, no internal misses. With 0.14 log reserve Fast/Balanced one-shot 98/108, median same-target byte growth 4.56/4.39%. With 0.28 reserve wins rise to 129/134, independent misses drop from 22/26 to 9/12 but files grow 13.10/12.17%, worst individual score changes −1.495/−0.801 and median BD-rate +0.078/−0.410%. No default seed change. See sibling lower-margin table and per-image curves.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-route-first/1 : evidence {
+    title "Guarded palette-first replay preserves P1 and restores a feasible one-probe ceiling"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-routing/README.md"
+    summary """
+        Colab high-memory development only. The broad Q75+ cutoff changed two Balanced exact escapes by +8.20% and +23.54% bytes. Guarded palette-first with token caching reproduced 72/72 affected P1 streams. Across 66 routed requests per effort, 77 palette scores each, full scores fell 242 to 158 Fast and 227 to 148 Balanced. Exact shortcuts 11/8 excluded. Each gained 19 wins, one in two screen families and 18 in nine other families. Broad Q85 ABBA ratios 0.7445/0.7211 on nine eligible images. Projected with prior non-routed lift only, ceilings 640/649 exceed 632. This is feasibility arithmetic, not a locked combined run. Prior lift still overspends. No holdout or default change.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-selective-cost/1 : evidence {
+    title "Selective correction fails P2 speed, tail and one-shot requirements"
+    state verified
+    result fail
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-selective/timing.csv"
+    summary """
+        Untraced paired Q85 versus frozen P1 on 22 development families, 4 physical Colab cores. Fast 0.9748 (0.9267–0.9958), Balanced 0.9850 (0.9793–0.9972). Balanced p95 1563 to 1584 ms. Both comparisons to ungated postquant span parity. At least 90 Fast and 95 Balanced repeat requests already preclude 632/702 wins. Do not promote.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-selective-drift/1 : evidence {
+    title "Identical P1 streams do not guarantee identical cross-session djxl scores"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-selective/drift.csv"
+    summary """
+        All 286 streams reproduced the archive. Pinned djxl output file hashes differed for 261. All 256 changed independent scores accompanied different output hashes, including 3 target crossings and a maximum shift of 0.0849. Twelve small within-host repeats reproduced decoded hashes and scores. Use same-host reference scores for sensitive comparisons. Cause unproven.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-selective-quality/1 : evidence {
+    title "Selective correction preserves median BD-rate but fails the overall P2 screen"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-selective/README.md"
+    summary """
+        After same-host rescoring, all 276 met the canonical floor. Fast/Balanced independent misses 23/26 to 23/25 with no new misses. Q95 remained 14/13 on the screen and 6/7 across the 16 December controls. Median nominal bytes and family BD-rate unchanged. Total bytes +0.552%/+0.081%, worst score deltas -0.787/-0.396. Policy release tests 191 passed, 2 ignored. Experiment complete, promotion rejected.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-selective-selectivity/1 : evidence {
+    title "Price and uncertainty veto most moves but miss four Balanced hits"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-selective/support.csv"
+    summary """
+        Dedicated 50 GiB CPU Colab. Cross-fit 756 encodes with leave-one-family-out predictions. On 138 requests/effort Fast corrected 27, gained 18 hits, lost 2, saved 24 probes. Balanced corrected 4, gained none, lost all four, added 7 probes. Every selected and retained hash matched its expected postquant or P1 stream. All four Balanced changes were in the seven-family large-image tier where each direction had fewer than 12 fitting examples.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-spatial-accuracy/1 : evidence {
+    title "Spatial starts improved one-probe counts but missed the accuracy and preservation targets"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-spatial/accuracy.csv"
+    summary """
+        On 63 fitting families at six targets per preset, median absolute initial score error was 0.986 Fast and 0.821 Balanced. One point reduced median scale error from 0.189/0.144 to 0.112/0.105 octaves and probes from 745/869 to 623/697. Two points gave 0.128/0.148 and 628/784. One/two points finished in one probe on 160/159 Fast and 161/122 Balanced out of 378 each. Only 34/30 and 31/29 also preserved both controls, met the independent target and passed internal verification. All 3,024 encodes met the internal target. Median BD-rate versus production ranged from −0.095% to −0.027% with same-target median ratios <=1, yet Fast introduced 13/17 independent misses and Balanced 22/18. Neither pilot progressed.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-spatial-cores/1 : evidence {
+    title "Native post-filter cores matched the full renderer on 594 tiles"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-spatial/parity.csv"
+    summary """
+        Unit parity covered true edges, clipped frame sizes, EPF, Gaborish and a cross-LF-group core. The direct candidate halo blur scored an identical input 99.58493. Blurring local moment differences against retained reference moments restored exact 100 with sensitivity to a one-pixel change. The Q85 full-plan checks over 126 requests matched every core sample bit-for-bit on 328 first points and 266 sparse second points. Timings from this diagnostic are excluded.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-spatial-cost/1 : evidence {
+    title "Measured collection and mirrored Q85 timing rule out promotion of either native tile pilot"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-spatial/README.md"
+    summary """
+        Q85 ABCCBA, BCAACB, CABBAC over 126 requests on the same high-memory CPU Colab runtime gave median one/two-point time ratios 0.993/1.003 Fast and 0.982/0.980 Balanced. All overall 95% intervals included 1.0. Small medians were 0.988/0.997 and 0.962/0.965. Large medians were 1.031/1.013 and 1.018/1.029. Small collection alone cost 3.42/5.70 ms Fast and 3.74/6.75 ms Balanced, always over 1.5 ms. Workspace fmt, build, Clippy with denied warnings and release tests passed on the clean snapshot. No deployment.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-token-pricing/1 : evidence {
+    title "Cached token counts reduce first exact price with P1 stream identity"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-routing/cost-summary.csv"
+    summary """
+        Dedicated high-memory Colab release ABBA at Q85, 25 images and 24 development families per effort. All 200 invocations matched their P1 SHA-256. Median first-price ratios Fast 0.9512 (95% family bootstrap 0.9403–0.9649) and Balanced 0.9195 (0.8942–0.9487). Total traced wall ratios 0.9849 and 0.9656 contribute only 1.5 and 3.4 percentage points toward 20%. First price includes training and emission. Reusing token counts preserves ascending summation. No default change.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-utility-fit/1 : evidence {
+    title "Fit outcome and collection costs before inspecting the Balanced screen"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-utility/crossfit.csv"
+    summary """
+        Same 50 GiB CPU Colab host. Score 168 references and 101 supported leave-family-out corrections at Q75/85/90 on 56 fitting families. Time no collection, collection alone and the supported correction separately. Pooled observation cost 0.5531 ms. Logistic arrival below the independent floor gave 4.25 expected misses versus four actual. Its out-of-family Brier score 0.0402 trailed the constant fitting rate at 0.0380. Only Q85 covered collection, by 9.10 ms across 56 fitting requests, with 34.63 of the 40.07 ms gross gain from one case. Frozen before the disjoint screen.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-utility-screen/1 : evidence {
+    title "Verified Balanced utility gate retained every stream and missed the sole joint win"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-utility/README.md"
+    summary """
+        All 151 active streams identical to production, with no internal misses and the same 26/138 independent misses, 47 one-probe successes, 286 full probes and zero BD-rate change. All 64 repeated control and forced outputs reproduced. Across 32 supported moves, MAE was 2.30 percentage points of byte change, 0.384 independent points and 17.70 ms net. The miss model had Brier 0.0611 versus constant 0.0591. Only two measured alternatives preserved bytes and independent quality. One also saved time and a probe. All workspace and receipt checks passed. Retain production.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.enc-p2-utility-time/1 : evidence {
+    title "No reliable incremental speed gain at Q85"
+    state verified
+    result pass
+    method observation
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    artifact "JPXL/docs/experiments/2026-12-19-encoder-p2-utility/wall.csv"
+    summary """
+        Across 488 balanced order blocks with pinned stream hashes on the same high-memory runtime, active/production Q85 family time ratio 0.9973, 95% interval 0.9922–1.0118, p95 1006 to 1040 ms. Versus the same pilot disabled, ratio 1.0072 across 54 eligible requests. Frozen P1 Q85 ratio 0.9438 with p95 987 to 1020 ms. No promotion. Previous planner savings cannot be attributed to this gate.
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 : evidence {
     title "Wave 8 multi-group Patches, Splines, Noise, Upsampling, 2-pass Progressive, Near-Lossless, DeltaPalette, Lossy Squeeze, and RGBA8/16 pass all three decoders"
     state verified

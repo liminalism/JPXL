@@ -1,0 +1,23 @@
+effort,image,screen,bd_pct,domain,changed,one,early,full,base_full,shortcuts,max_ratio,min_delta,misses,base_misses
+fast,edge_highcontrast_1024,1,,usable points 3/3,0,1,4,14,24,1,1.0,0.0,0,0
+fast,ui_patches,1,0.0,"[67.2628, 94.4763]",0,0,0,21,21,0,1.0,0.0,2,2
+fast,diag_flowchart,0,0.0,"[49.5233, 100.0]",0,1,4,12,23,1,1.0,0.0,1,1
+fast,console,0,,usable points 1/1,0,4,4,12,22,0,1.0,0.0,0,0
+fast,sliders,0,,usable points 1/1,0,0,4,4,13,6,1.0,0.0,0,0
+fast,labels,0,,usable points 2/2,0,4,4,10,20,0,1.0,0.0,0,0
+fast,edge_text_on_flat_1024,0,0.0,"[52.3345, 100.0]",0,0,0,23,23,1,1.0,0.0,2,2
+fast,diag_schematic,0,,usable points 1/1,0,4,4,12,24,0,1.0,0.0,1,1
+fast,ui_code_dark,0,0.0,"[52.3531, 100.0]",0,0,4,16,24,2,1.0,0.0,0,0
+fast,ui_spreadsheet,0,,usable points 3/3,0,2,4,12,23,0,1.0,0.0,1,1
+fast,ui_terminal_docs,0,,usable points 2/2,0,3,4,13,25,0,1.0,0.0,1,1
+balanced,edge_highcontrast_1024,1,,usable points 3/3,0,1,4,11,15,1,1.0,0.0,0,0
+balanced,ui_patches,1,0.0,"[52.0453, 94.4667]",0,0,0,19,19,0,1.0,0.0,1,1
+balanced,diag_flowchart,0,-0.6471060834349383,"[51.0051, 90.7993]",1,1,4,11,15,1,1.08203595485569,0.0,0,1
+balanced,console,0,,usable points 3/3,0,4,4,13,23,0,1.0,0.0,0,0
+balanced,sliders,0,,usable points 1/1,0,0,4,7,18,6,1.0,0.0,0,0
+balanced,labels,0,,usable points 2/2,0,4,4,13,29,0,1.0,0.0,0,0
+balanced,edge_text_on_flat_1024,0,0.0,"[50.7852, 91.1596]",0,0,0,15,15,0,1.0,0.0,4,4
+balanced,diag_schematic,0,,usable points 1/1,0,4,4,15,27,0,1.0,0.0,1,1
+balanced,ui_code_dark,0,-9.246446687008998,"[51.7602, 100.0]",1,0,4,13,17,2,1.2353802104425546,0.0,0,1
+balanced,ui_spreadsheet,0,,usable points 3/3,0,2,4,10,15,0,1.0,0.0,1,1
+balanced,ui_terminal_docs,0,,usable points 2/2,0,3,4,17,34,0,1.0,0.0,1,1

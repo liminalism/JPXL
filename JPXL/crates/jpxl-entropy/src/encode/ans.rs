@@ -63,12 +63,23 @@ const SLOT_COUNT: u32 = PROBABILITY_TOTAL;
 /// forming a permutation of `0..D[s]` — is re-checked here from scratch, so a
 /// broken table fails construction rather than silently producing a stream
 /// only this encoder can read.
+/// Shift used for exact multiply-high division by `p in 1..=4095` on 32-bit
+/// ANS states (`state < 2^32`). With `M = ceil(2^45 / p)`, the remainder term
+/// `state * (p*M - 2^45) < 2^32 * 4095 < 2^44 < 2^45`, so
+/// `(u128::from(state) * u128::from(M)) >> 45 == state / p` holds for all
+/// `state < 2^32` and all `p in 1..=4095`.
+const RECIP_SHIFT: u32 = 45;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnsEncodeTable {
     probabilities: Vec<u32>,
+    /// Precomputed `ceil(2^45 / p)` for each symbol (`0` when `p == 0` or `4096`).
+    recips: Vec<u64>,
     /// Start of each symbol's offset range within [`slots`](Self::slots).
     starts: Vec<u32>,
     /// `slots[starts[s] + offset]` is the state slot decoding to `(s, offset)`.
+    /// Empty for single-symbol distributions (`D[s] == 4096`), where every
+    /// slot `x` maps identically to `(s, x)`.
     slots: Vec<u16>,
 }
 
@@ -82,8 +93,10 @@ impl AnsEncodeTable {
     pub fn new(dist: &AnsDistribution) -> Result<Self> {
         let table_size = dist.table_size();
         let mut probabilities = Vec::with_capacity(table_size);
+        let mut recips = Vec::with_capacity(table_size);
         let mut starts = Vec::with_capacity(table_size + 1);
         let mut running = 0u32;
+        let mut single_symbol: Option<u32> = None;
         for symbol in 0..table_size {
             let p = dist.probability(u32::try_from(symbol).unwrap_or(u32::MAX));
             starts.push(running);
@@ -91,6 +104,15 @@ impl AnsEncodeTable {
                 .checked_add(p)
                 .ok_or_else(|| encode_error!("C.2.6: probabilities overflow the 12-bit space"))?;
             probabilities.push(p);
+            if p == SLOT_COUNT {
+                single_symbol = Some(u32::try_from(symbol).unwrap_or(u32::MAX));
+                recips.push(0);
+            } else if p > 0 {
+                let p64 = u64::from(p);
+                recips.push((1u64 << RECIP_SHIFT).div_ceil(p64));
+            } else {
+                recips.push(0);
+            }
         }
         starts.push(running);
         if running != SLOT_COUNT {
@@ -99,8 +121,23 @@ impl AnsEncodeTable {
             ));
         }
 
+        // Single-symbol fast path (C.2.6): when one symbol owns all 4096 slots,
+        // `alias_mapping(x) == (only_sym, x)`, so no 4096-entry inverse table
+        // is needed. Spot-check both ends to guard against a broken dist.
+        if let Some(only) = single_symbol {
+            let first = dist.alias_mapping(0)?;
+            let last = dist.alias_mapping(SLOT_COUNT - 1)?;
+            if first == (only, 0) && last == (only, SLOT_COUNT - 1) {
+                return Ok(Self {
+                    probabilities,
+                    recips,
+                    starts,
+                    slots: Vec::new(),
+                });
+            }
+        }
+
         let mut slots = vec![u16::MAX; SLOT_COUNT as usize];
-        let mut filled = vec![false; SLOT_COUNT as usize];
         for x in 0..SLOT_COUNT {
             let (symbol, offset) = dist.alias_mapping(x)?;
             let p = probabilities
@@ -120,19 +157,15 @@ impl AnsEncodeTable {
             let slot = slots
                 .get_mut(index as usize)
                 .ok_or_else(|| encode_error!("C.2.6: alias index {index} out of range"))?;
-            let seen = filled
-                .get_mut(index as usize)
-                .ok_or_else(|| encode_error!("C.2.6: alias index {index} out of range"))?;
-            if *seen {
+            if *slot != u16::MAX {
                 return Err(encode_error!(
                     "C.2.6: two slots decode to symbol {symbol} offset {offset}"
                 ));
             }
-            *seen = true;
             *slot = u16::try_from(x)
                 .map_err(|_| encode_error!("C.2.6: slot {x} does not fit in 12 bits"))?;
         }
-        if let Some(missing) = filled.iter().position(|&f| !f) {
+        if let Some(missing) = slots.iter().position(|&s| s == u16::MAX) {
             return Err(encode_error!(
                 "C.2.6: alias entry {missing} is never produced, so the mapping is not a bijection"
             ));
@@ -140,6 +173,7 @@ impl AnsEncodeTable {
 
         Ok(Self {
             probabilities,
+            recips,
             starts,
             slots,
         })
@@ -177,6 +211,9 @@ impl AnsEncodeTable {
                 "C.2.6: offset {offset} is outside the mass of symbol {symbol}"
             ));
         }
+        if self.slots.is_empty() {
+            return Ok(offset);
+        }
         self.slots
             .get((start + offset) as usize)
             .map(|&s| u32::from(s))
@@ -206,8 +243,20 @@ impl AnsEncodeTable {
             offset < u64::from(self.probabilities[symbol as usize]),
             "alias offset above the symbol's mass"
         );
+        if self.slots.is_empty() {
+            return offset as u32;
+        }
         let index = self.starts[symbol as usize] + offset as u32;
         u32::from(self.slots[index as usize])
+    }
+
+    #[inline]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "caller already confirmed `probabilities[symbol] > 0`"
+    )]
+    fn recip_prevalidated(&self, symbol: u32) -> u64 {
+        self.recips[symbol as usize]
     }
 }
 
@@ -306,6 +355,12 @@ pub fn encode_symbols_with(
             ));
         }
 
+        if p == u64::from(SLOT_COUNT) && table.slots.is_empty() {
+            // Single-symbol distribution (`D[s] == 4096`): `state < 1 << 32 == p << 20`
+            // never renormalizes, and `((state >> 12) << 12) | (state & 0xFFF) == state`.
+            continue;
+        }
+
         // The decoder renormalizes exactly when the pre-renormalization state
         // is below 1 << 16, which is exactly when the state we are carrying
         // does not fit the interval this symbol's mass allows.
@@ -319,8 +374,19 @@ pub fn encode_symbols_with(
             state >>= 16;
         }
 
-        let quotient = state / p;
-        let offset = state % p;
+        let recip = table.recip_prevalidated(symbol.token);
+        let quotient = if recip != 0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "state < 2^32 and recip <= 2^45, so (state * recip) >> 45 < 2^32"
+            )]
+            let q = ((u128::from(state) * u128::from(recip)) >> RECIP_SHIFT) as u64;
+            debug_assert_eq!(q, state / p);
+            q
+        } else {
+            state / p
+        };
+        let offset = state - quotient * p;
         // `offset = state % p` is below the mass the `p == 0` gate just
         // validated, so the prevalidated form is exact here.
         let slot = u64::from(table.slot_prevalidated(symbol.token, offset));

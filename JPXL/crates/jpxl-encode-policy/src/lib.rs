@@ -211,10 +211,10 @@ pub fn plan_frame(frame: &PreparedFrame, request: &EncodeRequest) -> Result<Vali
         .then(|| request.resources.executor());
     if needs_frame_preprocessing(request) {
         let prepared = preprocess_frame_for_request(frame, request)?;
-        let atlas = AnalysisAtlas::analyze_with(&prepared, executor.as_ref());
+        let atlas = AnalysisAtlas::analyze_for_request_with(&prepared, request, executor.as_ref());
         return plan_frame_with_atlas(&prepared, &atlas, request);
     }
-    let atlas = AnalysisAtlas::analyze_with(frame, executor.as_ref());
+    let atlas = AnalysisAtlas::analyze_for_request_with(frame, request, executor.as_ref());
     plan_frame_with_atlas(frame, &atlas, request)
 }
 
@@ -728,20 +728,14 @@ fn build_pixel_plan(
         } else {
             request.quantizer_choice
         };
-    // Fast navigation is deliberately allowed a cheaper structural policy.
-    // Fixed 8x8 blocks avoid the hierarchical cover's transform-bank scoring
-    // throughout Fast navigation and finalist planning. The Quality request
-    // keeps its configured mode. This is a preset-only trade: no Quality/Full
-    // plan can enter this arm because those requests do not carry
-    // `RateSearchPreset::Fast` here.
-    let cover_mode =
-        if request.rate_preset == RateSearchPreset::Fast && entropy_search.uses_fast_entropy() {
-            CoverMode::FixedDct8x8
-        } else {
-            request.budget.cover_mode
-        };
-    let extended_cover = quantizer_choice != QuantizerChoiceMode::Nearest
-        || request.cover_frequency_weight != CoverFrequencyWeight::Flat;
+    // Fast uses the 3-transform square hierarchy (`Dct8x8`, `Dct16x16`,
+    // `Dct32x32` with AVX2 DCTs) without `Dct64x64`, intra-8x8 edge atoms, or
+    // trailing truncation, eliminating fixed-8x8 deficits on smooth gradients,
+    // saturated graphics, and flat edges while preserving Fast throughput.
+    let cover_mode = request.budget.cover_mode;
+    let extended_cover = request.rate_preset != RateSearchPreset::Fast
+        && (quantizer_choice != QuantizerChoiceMode::Nearest
+            || request.cover_frequency_weight != CoverFrequencyWeight::Flat);
     let quantizer_transforms = if cover_mode == CoverMode::FixedDct8x8 {
         &FAST_TRANSFORMS[..]
     } else if !extended_cover {
@@ -751,31 +745,23 @@ fn build_pixel_plan(
     };
     let eff_x_qm_scale = request.effective_x_qm_scale();
     let eff_b_qm_scale = request.effective_b_qm_scale();
-    let custom_dequant: Option<Arc<DequantMatrices>> = match request.dequant_matrices {
-        DequantMatrixMode::Default => None,
-        DequantMatrixMode::HighFidelity => Some(Arc::new(
-            DequantMatrices::high_fidelity_preset().map_err(|_| PolicyError::Unsupported {
-                what: "the high-fidelity I.2.4 dequantization preset",
-            })?,
-        )),
-        DequantMatrixMode::SteepLowRate => Some(Arc::new(
-            DequantMatrices::steep_low_rate_preset().map_err(|_| PolicyError::Unsupported {
-                what: "the low-rate I.2.4 dequantization preset",
-            })?,
-        )),
-    };
-    let hf_quants = HfQuantizers::new_with_scales_and_matrices(
+    let tables = quant_workspace.hf_tables(
+        quantizer_transforms,
+        request.dequant_matrices,
+        request.cover_frequency_weight,
+    )?;
+    let custom_dequant = tables.custom_dequant.clone();
+    let hf_quants = HfQuantizers::from_tables(
         aq.global_scale.get(),
         aq.baseline,
         &aq.muls(),
         eff_x_qm_scale.get(),
         eff_b_qm_scale.get(),
         request.cover_size_penalty,
-        request.cover_frequency_weight,
         quantizer_choice,
         request.lambda_scale,
-        quantizer_transforms,
-        custom_dequant.as_deref(),
+        tables,
+        reuse,
     )?
     .with_dead_zone_scale(request.dead_zone_scale)
     .with_zero_token_bits(request.zero_token_bits)
@@ -838,12 +824,20 @@ fn build_pixel_plan(
             diagnostics::time_stage(diagnostics::StageTimer::Cover, || {
                 diagnostics::with_choose_stage(diagnostics::ChooseStage::Cover, || {
                     let n_groups = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
-                    let split_cover = cfg!(feature = "parallel")
-                        && executor.is_some_and(|executor| {
-                            executor.resources().parallel_groups()
-                                && n_groups < executor.resources().threads
-                        });
-                    let plan_group = |index_usize: usize| {
+                    let threads = executor
+                        .filter(|e| e.resources().parallel_groups())
+                        .map_or(1, |e| e.resources().threads);
+                    let use_split_tail = cfg!(feature = "parallel")
+                        && cover_mode == CoverMode::Hierarchical
+                        && threads > 1
+                        && n_groups > 0
+                        && !n_groups.is_multiple_of(threads);
+                    let aligned_groups = if use_split_tail {
+                        (n_groups / threads) * threads
+                    } else {
+                        n_groups
+                    };
+                    let plan_group_lazy = |index_usize: usize| {
                         let index = u64::try_from(index_usize).unwrap_or(u64::MAX);
                         let id = LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX));
                         let blocks =
@@ -880,77 +874,6 @@ fn build_pixel_plan(
                                 )?;
                                 varblocks
                             }
-                            CoverMode::Hierarchical if split_cover => {
-                                {
-                                    let mut bank =
-                                        cache.group(index_usize)?.write().map_err(|_| {
-                                            PolicyError::Unsupported {
-                                                what: "a poisoned LF-group forward bank",
-                                            }
-                                        })?;
-                                    ensure_cover_candidates_cached(
-                                        transform_frame,
-                                        blocks,
-                                        (rect.x0, rect.y0),
-                                        hf_quants.scale_by_hf_mul,
-                                        &mut bank,
-                                        &mut ForwardScratch::new(),
-                                    )?;
-                                }
-                                let executor = executor.ok_or(PolicyError::Unsupported {
-                                    what: "parallel cover regions without an executor",
-                                })?;
-                                let varblocks = {
-                                    let bank = cache.group(index_usize)?.read().map_err(|_| {
-                                        PolicyError::Unsupported {
-                                            what: "a poisoned LF-group forward bank",
-                                        }
-                                    })?;
-                                    select_blocks_cached_parallel(
-                                        transform_frame,
-                                        atlas,
-                                        &lf_quant,
-                                        &hf_quants,
-                                        blocks,
-                                        (rect.x0, rect.y0),
-                                        &aq,
-                                        enable_cfl && !frame.is_grayscale(),
-                                        &bank,
-                                        executor,
-                                    )?
-                                };
-                                let needs_insert = {
-                                    let bank = cache.group(index_usize)?.read().map_err(|_| {
-                                        PolicyError::Unsupported {
-                                            what: "a poisoned LF-group forward bank",
-                                        }
-                                    })?;
-                                    varblocks.iter().any(|vb| {
-                                        bank.get(
-                                            vb.transform,
-                                            rect.x0 + vb.origin.bx() * 8,
-                                            rect.y0 + vb.origin.by() * 8,
-                                        )
-                                        .is_none()
-                                    })
-                                };
-                                if needs_insert {
-                                    let mut bank =
-                                        cache.group(index_usize)?.write().map_err(|_| {
-                                            PolicyError::Unsupported {
-                                                what: "a poisoned LF-group forward bank",
-                                            }
-                                        })?;
-                                    ensure_forwards_cached(
-                                        transform_frame,
-                                        &varblocks,
-                                        (rect.x0, rect.y0),
-                                        &mut bank,
-                                        &mut ForwardScratch::new(),
-                                    )?;
-                                }
-                                varblocks
-                            }
                             CoverMode::Hierarchical => {
                                 let mut bank = cache.group(index_usize)?.write().map_err(|_| {
                                     PolicyError::Unsupported {
@@ -981,11 +904,119 @@ fn build_pixel_plan(
                         };
                         Ok::<_, PolicyError>((id, blocks, rect, PlannedVarblocks::owned(varblocks)))
                     };
-                    if let Some(executor) = executor {
-                        executor.map_ordered(n_groups, plan_group)
+
+                    let mut all_groups = if aligned_groups > 0 {
+                        if let Some(executor) = executor {
+                            executor.map_ordered(aligned_groups, plan_group_lazy)?
+                        } else {
+                            (0..aligned_groups)
+                                .map(plan_group_lazy)
+                                .collect::<Result<Vec<_>>>()?
+                        }
                     } else {
-                        (0..n_groups).map(plan_group).collect()
+                        Vec::with_capacity(n_groups)
+                    };
+
+                    if use_split_tail && let Some(executor) = executor {
+                        let tail_count = n_groups - aligned_groups;
+                        // Fill the remainder groups' forward caches in parallel
+                        // across the tail groups first, then run each tail
+                        // group's independent tile DP across all `threads`
+                        // workers (avoiding both nested oversubscription and
+                        // idle cores on non-multiple group counts like 6 on 4).
+                        executor.map_ordered(tail_count, |offset| {
+                            let index_usize = aligned_groups + offset;
+                            let id = LfGroupId::new(u32::try_from(index_usize).unwrap_or(u32::MAX));
+                            let blocks =
+                                geometry
+                                    .lf_group_blocks(id)
+                                    .ok_or(PolicyError::Unsupported {
+                                        what: "an LF group outside the frame's grid",
+                                    })?;
+                            let rect =
+                                geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
+                                    what: "an LF group outside the frame's grid",
+                                })?;
+                            let mut bank = cache.group(index_usize)?.write().map_err(|_| {
+                                PolicyError::Unsupported {
+                                    what: "a poisoned LF-group forward bank",
+                                }
+                            })?;
+                            ensure_cover_candidates_cached(
+                                transform_frame,
+                                blocks,
+                                (rect.x0, rect.y0),
+                                hf_quants.scale_by_hf_mul,
+                                &mut bank,
+                                &mut ForwardScratch::new(),
+                            )
+                        })?;
+
+                        for index_usize in aligned_groups..n_groups {
+                            let id = LfGroupId::new(u32::try_from(index_usize).unwrap_or(u32::MAX));
+                            let blocks =
+                                geometry
+                                    .lf_group_blocks(id)
+                                    .ok_or(PolicyError::Unsupported {
+                                        what: "an LF group outside the frame's grid",
+                                    })?;
+                            let rect =
+                                geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
+                                    what: "an LF group outside the frame's grid",
+                                })?;
+                            let varblocks = {
+                                let bank = cache.group(index_usize)?.read().map_err(|_| {
+                                    PolicyError::Unsupported {
+                                        what: "a poisoned LF-group forward bank",
+                                    }
+                                })?;
+                                select_blocks_cached_parallel(
+                                    transform_frame,
+                                    atlas,
+                                    &lf_quant,
+                                    &hf_quants,
+                                    blocks,
+                                    (rect.x0, rect.y0),
+                                    &aq,
+                                    enable_cfl && !frame.is_grayscale(),
+                                    &bank,
+                                    executor,
+                                )?
+                            };
+                            let needs_insert = {
+                                let bank = cache.group(index_usize)?.read().map_err(|_| {
+                                    PolicyError::Unsupported {
+                                        what: "a poisoned LF-group forward bank",
+                                    }
+                                })?;
+                                varblocks.iter().any(|vb| {
+                                    bank.get(
+                                        vb.transform,
+                                        rect.x0 + vb.origin.bx() * 8,
+                                        rect.y0 + vb.origin.by() * 8,
+                                    )
+                                    .is_none()
+                                })
+                            };
+                            if needs_insert {
+                                let mut bank = cache.group(index_usize)?.write().map_err(|_| {
+                                    PolicyError::Unsupported {
+                                        what: "a poisoned LF-group forward bank",
+                                    }
+                                })?;
+                                ensure_forwards_cached(
+                                    transform_frame,
+                                    &varblocks,
+                                    (rect.x0, rect.y0),
+                                    &mut bank,
+                                    &mut ForwardScratch::new(),
+                                )?;
+                            }
+                            all_groups.push((id, blocks, rect, PlannedVarblocks::owned(varblocks)));
+                        }
                     }
+
+                    Ok::<_, PolicyError>(all_groups)
                 })
             })?;
 
@@ -1933,6 +1964,27 @@ pub(crate) enum AnchorReuse<'a> {
     CoverAndCfl(&'a StructuralAnchor),
 }
 
+impl AnchorReuse<'_> {
+    /// DctSelect occupies 0..=26. Always include DCT8 for lambda and
+    /// the CfL fallback, even if every selected block is larger.
+    fn quantizer_mask(self, transforms: &[TransformType]) -> u32 {
+        let anchor = match self {
+            Self::None => return u32::MAX,
+            Self::CoverOnly(anchor) | Self::CoverAndCfl(anchor) => anchor,
+        };
+        if transforms.len() == 1 {
+            return u32::MAX;
+        }
+        let mut mask = 1 << TransformType::Dct8x8.dct_select();
+        for (_, _, _, blocks) in &anchor.groups {
+            for block in blocks.iter() {
+                mask |= 1 << block.transform.dct_select();
+            }
+        }
+        mask
+    }
+}
+
 fn retarget_anchor_groups(groups: &mut [PlannedGroup], aq: &AqSetup) -> Result<()> {
     for (_, _, rect, varblocks) in groups {
         // Phase 24: compute the probe's desired multipliers first, then layer
@@ -2188,23 +2240,16 @@ const SQUARE_TRANSFORMS: [TransformType; 3] = [
     TransformType::Dct32x32,
 ];
 
-/// Full Wave-4 cover vocabulary up to `64x64`: squares, rectangles, and all
-/// nine intra-`8x8` transforms (`DCT4x4`, `DCT2x2`, `DCT8x4`, `DCT4x8`,
-/// `AFV0..3`, `Hornuss`).
-const EXTENDED_COVER_TRANSFORMS: [TransformType; 21] = [
+/// Square cover hierarchy (`8x8`, `16x16`, `32x32`, `64x64`) plus the
+/// flat-bordered sharp-edge intra-`8x8` transforms (`DCT2x2`, `DCT8x4`,
+/// `DCT4x8`, `AFV0..3`, `Hornuss`). Rectangular transforms and `DCT4x4` were
+/// excluded after P3 ablation proved they degraded both AC rate and histogram
+/// overhead across photos, paintings, botanical, and synthetic edge fixtures.
+const EXTENDED_COVER_TRANSFORMS: [TransformType; 12] = [
     TransformType::Dct8x8,
     TransformType::Dct16x16,
     TransformType::Dct32x32,
-    TransformType::Dct16x8,
-    TransformType::Dct8x16,
-    TransformType::Dct32x8,
-    TransformType::Dct8x32,
-    TransformType::Dct32x16,
-    TransformType::Dct16x32,
     TransformType::Dct64x64,
-    TransformType::Dct64x32,
-    TransformType::Dct32x64,
-    TransformType::Dct4x4,
     TransformType::Dct2x2,
     TransformType::Dct8x4,
     TransformType::Dct4x8,
@@ -2216,14 +2261,12 @@ const EXTENDED_COVER_TRANSFORMS: [TransformType; 21] = [
 ];
 
 /// Frequently-visited cover families pre-allocated up front per LF group; all
-/// rarer gated families (`Dct64*`, `Dct32x16`, `Afv*`, `Dct4x4`, etc.) allocate
-/// lazily only when selected, keeping memory compact on 12 MP frames.
-const PREALLOC_EXTENDED_FAMILIES: [TransformType; 5] = [
+/// rarer gated families (`Dct64x64`, `Afv*`, `Hornuss`, etc.) allocate lazily
+/// only when selected, keeping memory compact on 12+ MP frames.
+const PREALLOC_EXTENDED_FAMILIES: [TransformType; 3] = [
     TransformType::Dct8x8,
     TransformType::Dct16x16,
     TransformType::Dct32x32,
-    TransformType::Dct16x8,
-    TransformType::Dct8x16,
 ];
 
 /// The transform vocabulary needed by Fast's fixed-DCT8 cover.
@@ -2372,11 +2415,88 @@ impl AqSetup {
     }
 }
 
-/// The per-transform HF quantizers a frame needs, built once.
-///
-/// I.5.3's `Mul` and the dequantization matrices depend only on the transform,
-/// `global_scale` and `HfMul`; with a constant `HfMul` (adaptive quant is
-/// milestone 7) there is one quantizer per transform for the whole frame.
+/// Unscaled tables shared by probes in one search. A new rung changes
+/// the quantization steps and RD weights, but neither of these inputs.
+struct HfTables {
+    transforms: &'static [TransformType],
+    matrix_mode: DequantMatrixMode,
+    frequency_weight: CoverFrequencyWeight,
+    custom_dequant: Option<Arc<DequantMatrices>>,
+    matrices: Vec<[DequantMatrix; NUM_CHANNELS]>,
+    frequency_weights: Vec<(TransformType, [Vec<f32>; NUM_CHANNELS])>,
+}
+
+impl HfTables {
+    fn new(
+        transforms: &'static [TransformType],
+        matrix_mode: DequantMatrixMode,
+        frequency_weight: CoverFrequencyWeight,
+    ) -> Result<Self> {
+        let custom_dequant: Option<Arc<DequantMatrices>> = match matrix_mode {
+            DequantMatrixMode::Default => None,
+            DequantMatrixMode::HighFidelity => Some(Arc::new(
+                DequantMatrices::high_fidelity_preset().map_err(|_| PolicyError::Unsupported {
+                    what: "the high-fidelity I.2.4 dequantization preset",
+                })?,
+            )),
+            DequantMatrixMode::SteepLowRate => Some(Arc::new(
+                DequantMatrices::steep_low_rate_preset().map_err(|_| PolicyError::Unsupported {
+                    what: "the low-rate I.2.4 dequantization preset",
+                })?,
+            )),
+        };
+        let owned_defaults;
+        let defaults: &DequantMatrices = if let Some(dm) = custom_dequant.as_deref() {
+            dm
+        } else {
+            owned_defaults =
+                DequantMatrices::all_default().map_err(|_| PolicyError::Unsupported {
+                    what: "the I.2.5 default dequantization matrices",
+                })?;
+            &owned_defaults
+        };
+        let mut matrices = Vec::with_capacity(transforms.len());
+        for &transform in transforms {
+            let matrix = |channel| {
+                defaults
+                    .for_transform(transform, channel)
+                    .map_err(|_| PolicyError::Unsupported {
+                        what: "a dequantization matrix for this transform",
+                    })
+            };
+            matrices.push([matrix(0)?, matrix(1)?, matrix(2)?]);
+        }
+        let frequency_weights = match frequency_weight {
+            CoverFrequencyWeight::Flat => Vec::new(),
+            CoverFrequencyWeight::Csf => transforms
+                .iter()
+                .map(|&t| {
+                    let w = crate::csf::csf_weights_for_transform(t);
+                    (t, [w.clone(), w.clone(), w])
+                })
+                .collect(),
+            CoverFrequencyWeight::QuantDonor => transforms
+                .iter()
+                .map(|&t| {
+                    (
+                        t,
+                        core::array::from_fn(|ch| crate::csf::quant_donor_for_transform(t, ch)),
+                    )
+                })
+                .collect(),
+        };
+        Ok(Self {
+            transforms,
+            matrix_mode,
+            frequency_weight,
+            custom_dequant,
+            matrices,
+            frequency_weights,
+        })
+    }
+}
+
+/// Rung-specific HF quantizers for the current pixel plan.
 struct HfQuantizers {
     by_key: Vec<((TransformType, u32), HfQuantizer)>,
     baseline: HfMul,
@@ -2402,9 +2522,7 @@ struct HfQuantizers {
     /// `side^2` in [`block_cost_bounded`]. `Neutral` is exactly `1.0`, so the
     /// shipped objective is bit-identical.
     size_penalty: CoverSizePenalty,
-    /// Per-`(TransformType, channel)` frequency weight tables. Empty under
-    /// `Flat`, which keeps the shipped Contract A objective bit-identical.
-    frequency_weights: Vec<(TransformType, [Vec<f32>; NUM_CHANNELS])>,
+    tables: Arc<HfTables>,
     /// Whether `to_sample_domain` scales by `(hf_mul / baseline)^2` so refined
     /// `HfMul` blocks protect detail and coarsened blocks shed rate. Off only
     /// under `Flat` + `Nearest` to keep Contract A fixed-quantizer tests exact.
@@ -2431,67 +2549,47 @@ impl HfQuantizers {
         quantizer_choice: QuantizerChoiceMode,
         lambda_scale: f32,
     ) -> Result<Self> {
-        Self::new_with_scales_and_matrices(
+        Self::from_tables(
             global_scale,
             baseline,
             muls,
             x_qm_scale,
             b_qm_scale,
             size_penalty,
-            frequency_weight,
             quantizer_choice,
             lambda_scale,
-            &SQUARE_TRANSFORMS,
-            None,
+            Arc::new(HfTables::new(
+                &SQUARE_TRANSFORMS,
+                DequantMatrixMode::Default,
+                frequency_weight,
+            )?),
+            AnchorReuse::None,
         )
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "the transform vocabulary and optional custom dequant matrices are bounded construction inputs"
+        reason = "the quantizer settings and cover reuse policy are explicit per-probe inputs"
     )]
-    fn new_with_scales_and_matrices(
+    fn from_tables(
         global_scale: u32,
         baseline: HfMul,
         muls: &[HfMul],
         x_qm_scale: u32,
         b_qm_scale: u32,
         size_penalty: CoverSizePenalty,
-        frequency_weight: CoverFrequencyWeight,
         quantizer_choice: QuantizerChoiceMode,
         lambda_scale: f32,
-        transforms: &[TransformType],
-        custom_matrices: Option<&DequantMatrices>,
+        tables: Arc<HfTables>,
+        reuse: AnchorReuse<'_>,
     ) -> Result<Self> {
-        let owned_defaults;
-        let defaults: &DequantMatrices = if let Some(dm) = custom_matrices {
-            dm
-        } else {
-            owned_defaults =
-                DequantMatrices::all_default().map_err(|_| PolicyError::Unsupported {
-                    what: "the I.2.5 default dequantization matrices",
-                })?;
-            &owned_defaults
-        };
+        let transforms = tables.transforms;
+        let needed = reuse.quantizer_mask(transforms);
         let mut by_key = Vec::with_capacity(transforms.len() * muls.len());
-        for &transform in transforms {
-            let matrices: [DequantMatrix; NUM_CHANNELS] = [
-                defaults
-                    .for_transform(transform, 0)
-                    .map_err(|_| PolicyError::Unsupported {
-                        what: "a dequantization matrix for this transform",
-                    })?,
-                defaults
-                    .for_transform(transform, 1)
-                    .map_err(|_| PolicyError::Unsupported {
-                        what: "a dequantization matrix for this transform",
-                    })?,
-                defaults
-                    .for_transform(transform, 2)
-                    .map_err(|_| PolicyError::Unsupported {
-                        what: "a dequantization matrix for this transform",
-                    })?,
-            ];
+        for (&transform, matrices) in transforms.iter().zip(&tables.matrices) {
+            if needed & (1 << transform.dct_select()) == 0 {
+                continue;
+            }
             for &mul in muls {
                 by_key.push((
                     (transform, mul.get()),
@@ -2501,7 +2599,7 @@ impl HfQuantizers {
                         mul.get(),
                         x_qm_scale,
                         b_qm_scale,
-                        &matrices,
+                        matrices,
                     )?,
                 ));
             }
@@ -2535,34 +2633,15 @@ impl HfQuantizers {
             let mean = sum / f64::from(count.max(1));
             *slot = if mean > 0.0 { scale * 16.0 / mean } else { 0.0 };
         }
-        let frequency_weights = match frequency_weight {
-            CoverFrequencyWeight::Flat => Vec::new(),
-            CoverFrequencyWeight::Csf => transforms
-                .iter()
-                .map(|&t| {
-                    let w = crate::csf::csf_weights_for_transform(t);
-                    (t, [w.clone(), w.clone(), w])
-                })
-                .collect(),
-            CoverFrequencyWeight::QuantDonor => transforms
-                .iter()
-                .map(|&t| {
-                    (
-                        t,
-                        core::array::from_fn(|ch| crate::csf::quant_donor_for_transform(t, ch)),
-                    )
-                })
-                .collect(),
-        };
         let scale_by_hf_mul = quantizer_choice != QuantizerChoiceMode::Nearest
-            || frequency_weight != CoverFrequencyWeight::Flat;
+            || tables.frequency_weight != CoverFrequencyWeight::Flat;
         let mut built = Self {
             by_key,
             baseline,
             truncate_trailing: quantizer_choice == QuantizerChoiceMode::TrailingTruncation,
             lambda,
             size_penalty,
-            frequency_weights,
+            tables,
             scale_by_hf_mul,
             rate_model: CoverRateModel::Legacy,
         };
@@ -2570,7 +2649,7 @@ impl HfQuantizers {
         if quantizer_choice != QuantizerChoiceMode::Nearest {
             let lambda = built.lambda;
             let penalty = built.size_penalty;
-            let weights = built.frequency_weights.clone();
+            let weights = &built.tables.frequency_weights;
             let base_mul = f64::from(baseline.get().max(1));
             for ((transform, mul), quant) in &mut built.by_key {
                 let area = transform.coeff_rows() * transform.coeff_cols();
@@ -2606,7 +2685,8 @@ impl HfQuantizers {
     /// Per-`(transform, channel)` frequency weight table, or an empty slice
     /// under `Flat` (which `cell_weight` reads as `1.0`).
     fn frequency_weights(&self, transform: TransformType, channel: usize) -> &[f32] {
-        self.frequency_weights
+        self.tables
+            .frequency_weights
             .iter()
             .find(|(t, _)| *t == transform)
             .and_then(|(_, chs)| chs.get(channel))
@@ -2678,6 +2758,10 @@ impl HfQuantizers {
             }
         }
         self
+    }
+
+    fn has_transform(&self, transform: TransformType) -> bool {
+        self.by_key.iter().any(|((t, _), _)| *t == transform)
     }
 
     fn get(&self, transform: TransformType, mul: HfMul) -> Result<&HfQuantizer> {
@@ -3196,12 +3280,9 @@ fn ensure_cover_candidates_cached(
                 }
             }
             if extended && !cache.extended_complete {
-                if by.is_multiple_of(2) && by.saturating_add(2) <= grid.height {
-                    cache.get_or_insert(frame, TransformType::Dct16x8, px, py, scratch)?;
-                }
-                if bx.is_multiple_of(2) && bx.saturating_add(2) <= grid.width {
-                    cache.get_or_insert(frame, TransformType::Dct8x16, px, py, scratch)?;
-                }
+                // Extended cover uses the same square `8/16/32` forward bank
+                // plus lazily evaluated `64x64` and flat-bordered intra-8x8
+                // edge atoms; no rectangular families need pre-population.
             }
         }
     }
@@ -3754,12 +3835,21 @@ fn quantize_varblock(
     let y_coeff = coeffs.get(1).ok_or(PolicyError::Unsupported {
         what: "the Y coefficient channel",
     })?;
-    lf_samples_of_varblock(y_coeff, transform, scratch, &mut qscratch.lf_scratch)?;
-    for idx in 0..lf_cells {
-        let q = lf_quant.quantize(qscratch.lf_scratch.get(idx).copied().unwrap_or(0.0), 1)?;
-        write_lf(1, idx, q);
-        if let Some(slot) = qscratch.d_y_lf.get_mut(idx) {
+    let single_lf = lf_cells == 1 && !transform.llf_is_transformed();
+    if single_lf {
+        let q = lf_quant.quantize(y_coeff.first().copied().unwrap_or(0.0), 1)?;
+        write_lf(1, 0, q);
+        if let Some(slot) = qscratch.d_y_lf.first_mut() {
             *slot = lf_quant.reconstruct(q, 1);
+        }
+    } else {
+        lf_samples_of_varblock(y_coeff, transform, scratch, &mut qscratch.lf_scratch)?;
+        for idx in 0..lf_cells {
+            let q = lf_quant.quantize(qscratch.lf_scratch.get(idx).copied().unwrap_or(0.0), 1)?;
+            write_lf(1, idx, q);
+            if let Some(slot) = qscratch.d_y_lf.get_mut(idx) {
+                *slot = lf_quant.reconstruct(q, 1);
+            }
         }
     }
     hf_quant.quantize_rect_lane_with_recon(
@@ -3804,12 +3894,36 @@ fn quantize_varblock(
         let coeff = coeffs.get(channel).ok_or(PolicyError::Unsupported {
             what: "a chroma coefficient channel",
         })?;
-        lf_samples_of_varblock(coeff, transform, scratch, &mut qscratch.lf_scratch)?;
-        for idx in 0..lf_cells {
-            let target = qscratch.lf_scratch.get(idx).copied().unwrap_or(0.0)
-                - k_lf * qscratch.d_y_lf.get(idx).copied().unwrap_or(0.0);
+        if single_lf {
+            let target = coeff.first().copied().unwrap_or(0.0)
+                - k_lf * qscratch.d_y_lf.first().copied().unwrap_or(0.0);
             let q = lf_quant.quantize(target, channel)?;
-            write_lf(channel, idx, q);
+            write_lf(channel, 0, q);
+        } else {
+            lf_samples_of_varblock(coeff, transform, scratch, &mut qscratch.lf_scratch)?;
+            for idx in 0..lf_cells {
+                let target = qscratch.lf_scratch.get(idx).copied().unwrap_or(0.0)
+                    - k_lf * qscratch.d_y_lf.get(idx).copied().unwrap_or(0.0);
+                let q = lf_quant.quantize(target, channel)?;
+                write_lf(channel, idx, q);
+            }
+        }
+        if k_hf == 0.0 {
+            hf_quant.quantize_rect_lane(
+                channel, coeff, out, c_rows, c_cols, llf_rows, llf_cols, true,
+            )?;
+            if truncate {
+                hf_quant.truncate_trailing(
+                    channel,
+                    out,
+                    order,
+                    lf_cells,
+                    hf_quant.zero_token_bits(),
+                    |cell| coeff.get(cell).copied().unwrap_or(0.0),
+                    |_| {},
+                );
+            }
+            continue;
         }
         for (row, targets) in qscratch
             .chroma_targets
@@ -4869,6 +4983,7 @@ fn coefficient_arena_capacity(varblocks: &[VarblockDecision]) -> usize {
 /// finalist is still live), `take_arena` allocates a second arena rather than
 /// mutating coefficients that an earlier plan can still observe.
 struct QuantizationWorkspace {
+    tables: Option<Arc<HfTables>>,
     arenas: Vec<Arc<[i32]>>,
     /// Per-chunk LF planes in group-grid layout, returned after each probe's
     /// reduction so the next sequential quantizer does not re-reserve them.
@@ -4876,8 +4991,29 @@ struct QuantizationWorkspace {
 }
 
 impl QuantizationWorkspace {
+    /// Keep only the most recent table set. A policy trial can change
+    /// matrix presets or switch from a fixed to an adaptive cover.
+    fn hf_tables(
+        &mut self,
+        transforms: &'static [TransformType],
+        matrix_mode: DequantMatrixMode,
+        frequency_weight: CoverFrequencyWeight,
+    ) -> Result<Arc<HfTables>> {
+        if let Some(tables) = &self.tables
+            && tables.transforms == transforms
+            && tables.matrix_mode == matrix_mode
+            && tables.frequency_weight == frequency_weight
+        {
+            return Ok(Arc::clone(tables));
+        }
+        let tables = Arc::new(HfTables::new(transforms, matrix_mode, frequency_weight)?);
+        self.tables = Some(Arc::clone(&tables));
+        Ok(tables)
+    }
+
     fn new() -> Self {
         Self {
+            tables: None,
             arenas: Vec::new(),
             chunk_lf: Vec::new(),
         }
@@ -5567,17 +5703,31 @@ fn score_channel_lanes(
                                 row_sse += flat_weight * f64::from(recon - target).powi(2);
                             }
                         } else {
-                            for (i, ((&q, &recon), &target)) in qs
-                                .iter()
-                                .zip(recons.iter())
-                                .zip(row_targets.iter())
-                                .enumerate()
-                            {
-                                row_bits = row_bits.saturating_add(residual_bits(q));
-                                row_sse += lambda
-                                    * to_sample_domain
-                                    * cell_weight(freq, first_cell + i)
-                                    * f64::from(recon - target).powi(2);
+                            let freq_row = freq.get(first_cell..first_cell + run_len);
+                            if let Some(frow) = freq_row {
+                                for (((&q, &recon), &target), &fw) in qs
+                                    .iter()
+                                    .zip(recons.iter())
+                                    .zip(row_targets.iter())
+                                    .zip(frow.iter())
+                                {
+                                    row_bits = row_bits.saturating_add(residual_bits(q));
+                                    row_sse += flat_weight
+                                        * f64::from(fw)
+                                        * f64::from(recon - target).powi(2);
+                                }
+                            } else {
+                                for (i, ((&q, &recon), &target)) in qs
+                                    .iter()
+                                    .zip(recons.iter())
+                                    .zip(row_targets.iter())
+                                    .enumerate()
+                                {
+                                    row_bits = row_bits.saturating_add(residual_bits(q));
+                                    row_sse += flat_weight
+                                        * cell_weight(freq, first_cell + i)
+                                        * f64::from(recon - target).powi(2);
+                                }
                             }
                         }
                         *bits = row_bits;
@@ -5717,6 +5867,7 @@ fn block_cost_bounded_ex(
     py: u32,
     cache: &mut CoverForwardBank<'_>,
     scratch: &mut ForwardScratch,
+    lf_tscratch: &mut TransformScratch,
     d_y_hf: &mut [f32],
     lf_and_cfl: Option<(&LfQuantizer, (f32, f32))>,
     cutoff: Option<f64>,
@@ -5750,12 +5901,11 @@ fn block_cost_bounded_ex(
         // large transforms (`32x32`, `64x64`) cannot hide LF ringing behind
         // unpriced LLF cells!
         let lf_cells = b_rows.saturating_mul(b_cols);
-        let mut lf_tscratch = TransformScratch::with_cells(lf_cells.max(64));
         let mut lf_y = [0.0f32; 64];
         let mut lf_c = [0.0f32; 64];
         let mut dy_lf = [0.0f32; 64];
         if lf_cells <= 64 {
-            lf_samples_of_varblock(cy, transform, &mut lf_tscratch, &mut lf_y)?;
+            lf_samples_of_varblock(cy, transform, lf_tscratch, &mut lf_y)?;
             for idx in 0..lf_cells {
                 let src = lf_y.get(idx).copied().unwrap_or(0.0);
                 let q = lf_quant.quantize(src, 1)?;
@@ -5766,7 +5916,7 @@ fn block_cost_bounded_ex(
                 weighted_sse += hf_quants.lambda[1] * 64.0 * f64::from(rec - src).powi(2);
             }
             for &(ch, src_plane, k_cfl) in &[(0usize, cx, k_x_cfl), (2usize, cb, k_b_cfl)] {
-                lf_samples_of_varblock(src_plane, transform, &mut lf_tscratch, &mut lf_c)?;
+                lf_samples_of_varblock(src_plane, transform, lf_tscratch, &mut lf_c)?;
                 for idx in 0..lf_cells {
                     let target = lf_c.get(idx).copied().unwrap_or(0.0)
                         - k_cfl * dy_lf.get(idx).copied().unwrap_or(0.0);
@@ -5916,8 +6066,20 @@ fn block_cost_bounded(
     d_y_hf: &mut [f32],
     cutoff: Option<f64>,
 ) -> Result<Option<f64>> {
+    let mut unused_lf = TransformScratch::with_cells(0);
     block_cost_bounded_ex(
-        frame, hf_quants, transform, hf_mul, px, py, cache, scratch, d_y_hf, None, cutoff,
+        frame,
+        hf_quants,
+        transform,
+        hf_mul,
+        px,
+        py,
+        cache,
+        scratch,
+        &mut unused_lf,
+        d_y_hf,
+        None,
+        cutoff,
     )
 }
 
@@ -6188,6 +6350,7 @@ fn score_intra8x8_edge_atom(
     // (normalised to mean `1.0` across the 4 quadrants to keep `lambda` exact!).
     let mut quad_weights = [1.0f64; 4];
     let mut raw_sum = 0.0f64;
+    let mut min_quad_var_255 = f64::INFINITY;
     for (q_idx, slot) in quad_weights.iter_mut().enumerate() {
         let qx0 = (q_idx % 2) * 4;
         let qy0 = (q_idx / 2) * 4;
@@ -6206,10 +6369,19 @@ fn score_intra8x8_edge_atom(
             }
         }
         let var = (s2 / 16.0 - (s / 16.0).powi(2)).max(0.0);
+        let var_255 = var * 255.0 * 255.0;
+        min_quad_var_255 = min_quad_var_255.min(var_255);
         // Divisive spatial masking on the 4x4 quadrant, normalised below.
-        let w = 1.0 / (var * 255.0 * 255.0 + 1.5).sqrt();
+        let w = 1.0 / (var_255 + 1.5).sqrt();
         *slot = w;
         raw_sum += w;
+    }
+    // Require at least one genuinely flat 4x4 quadrant (`std <= ~0.7 / 255`) so
+    // intra-8x8 edge transforms target clean flat-bordered graphics/text edges
+    // rather than textured photo/painting/botanical boundaries where activating
+    // `order_id == 0` inflates AC and histogram cost.
+    if min_quad_var_255 > 0.5 {
+        return Ok((1.0, TransformType::Dct8x8));
     }
     let w_norm = (raw_sum / 4.0).max(1e-12);
     for slot in &mut quad_weights {
@@ -6219,7 +6391,6 @@ fn score_intra8x8_edge_atom(
     let mul_scale = hf_quants.mul_lambda_scale(hf_mul);
     let candidates = [
         TransformType::Dct8x8,
-        TransformType::Dct4x4,
         TransformType::Dct2x2,
         TransformType::Dct8x4,
         TransformType::Dct4x8,
@@ -6233,26 +6404,47 @@ fn score_intra8x8_edge_atom(
     let mut best_transform = TransformType::Dct8x8;
     let mut best_cost = f64::INFINITY;
     let mut dct8_cost = f64::INFINITY;
+    let mut mat = CoeffMatrix::zeros(8, 8);
+    let mut rec_block = jpxl_core::varblock::SampleBlock::zeros(8, 8);
+    let mut idct_scratch = Vec::with_capacity(64);
+    let mut cx = [0.0f32; 64];
+    let mut cy = [0.0f32; 64];
+    let mut cb = [0.0f32; 64];
+    let mut recon_coeffs = [[0.0f32; 64]; NUM_CHANNELS];
 
     for &transform in &candidates {
-        let fwd = cache.get(frame, transform, px, py, scratch)?;
-        let [cx, cy, cb] = [
-            fwd.coeffs[0].to_vec(),
-            fwd.coeffs[1].to_vec(),
-            fwd.coeffs[2].to_vec(),
-        ];
+        {
+            let fwd = cache.get(frame, transform, px, py, scratch)?;
+            if fwd.coeffs[0].len() == 64 && fwd.coeffs[1].len() == 64 && fwd.coeffs[2].len() == 64 {
+                cx.copy_from_slice(fwd.coeffs[0]);
+                cy.copy_from_slice(fwd.coeffs[1]);
+                cb.copy_from_slice(fwd.coeffs[2]);
+            } else {
+                cx.fill(0.0);
+                cy.fill(0.0);
+                cb.fill(0.0);
+                for (dst, src) in [
+                    (&mut cx[..], fwd.coeffs[0]),
+                    (&mut cy[..], fwd.coeffs[1]),
+                    (&mut cb[..], fwd.coeffs[2]),
+                ] {
+                    let n = dst.len().min(src.len());
+                    if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+                        d.copy_from_slice(s);
+                    }
+                }
+            }
+        }
         let hf_quant = hf_quants.get(transform, hf_mul)?;
         let rate_scale = hf_quants.rate_scale(transform);
         let fixed = hf_quants.rate_fixed_bits(transform);
 
         // Quantize LF (1x1 for all 8x8-footprint transforms) + HF Y, X, B.
-        let q_lf_y = lf_quant.quantize(cy.first().copied().unwrap_or(0.0), 1)?;
+        let q_lf_y = lf_quant.quantize(cy[0], 1)?;
         let d_lf_y = lf_quant.reconstruct(q_lf_y, 1);
-        let q_lf_x =
-            lf_quant.quantize(cx.first().copied().unwrap_or(0.0) - cfl_ks.0 * d_lf_y, 0)?;
+        let q_lf_x = lf_quant.quantize(cx[0] - cfl_ks.0 * d_lf_y, 0)?;
         let d_lf_x = lf_quant.reconstruct(q_lf_x, 0) + cfl_ks.0 * d_lf_y;
-        let q_lf_b =
-            lf_quant.quantize(cb.first().copied().unwrap_or(0.0) - cfl_ks.1 * d_lf_y, 2)?;
+        let q_lf_b = lf_quant.quantize(cb[0] - cfl_ks.1 * d_lf_y, 2)?;
         let d_lf_b = lf_quant.reconstruct(q_lf_b, 2) + cfl_ks.1 * d_lf_y;
 
         let mut q_y = [0i32; 64];
@@ -6289,10 +6481,8 @@ fn score_intra8x8_edge_atom(
         for &q in q_y.iter().skip(1) {
             bits = bits.saturating_add(residual_bits(q));
         }
-        let mut recon_coeffs = [vec![0.0f32; 64], d_y.to_vec(), vec![0.0f32; 64]];
-        if let Some(slot) = recon_coeffs.get_mut(1).and_then(|v| v.first_mut()) {
-            *slot = d_lf_y;
-        }
+        recon_coeffs[1] = d_y;
+        recon_coeffs[1][0] = d_lf_y;
 
         for &(ch, src_c, k_hf, d_lf_ch) in &[
             (0usize, &cx[..], cfl_ks.0, d_lf_x),
@@ -6350,13 +6540,12 @@ fn score_intra8x8_edge_atom(
 
         let mut pixel_sse = 0.0f64;
         for ch in 0..NUM_CHANNELS {
-            let mat = CoeffMatrix::from_landscape(
-                8,
-                8,
-                recon_coeffs.get(ch).cloned().unwrap_or_default(),
-            );
-            let rec_samples = transform.samples_from_coefficients(&mat);
-            let rec_slice = rec_samples.as_slice();
+            mat.reset(8, 8);
+            if let Some(src_rc) = recon_coeffs.get(ch) {
+                mat.as_mut_slice().copy_from_slice(src_rc);
+            }
+            transform.samples_from_coefficients_into(&mat, &mut rec_block, &mut idct_scratch);
+            let rec_slice = rec_block.as_slice();
             let lam = hf_quants.lambda.get(ch).copied().unwrap_or(0.0) * mul_scale;
             let src_p = src_planes.get(ch).map_or(&[][..], |p| &p[..]);
             for py_local in 0..8usize {
@@ -6387,12 +6576,19 @@ fn score_intra8x8_edge_atom(
         }
     }
 
-    // Require a clear 1.5% masked R-D win over Dct8x8 to emit a special intra-8x8
-    // transform so flat noise never fragments `BlockInfo` needlessly.
-    if best_transform != TransformType::Dct8x8 && best_cost < dct8_cost * 0.985 {
-        Ok((best_cost, best_transform))
+    // Require a clear 15% masked R-D win over Dct8x8 to emit a special intra-8x8
+    // transform, returning the dimensionless cost ratio `best_cost / dct8_cost`
+    // so `tile_cfl_region_8x8` scales `Dct8x8`'s exact Parseval-unit cost
+    // without mis-scaling non-DCT8x8 coefficient norms by `cells = 64`.
+    let ratio = if dct8_cost > 0.0 {
+        best_cost / dct8_cost
     } else {
-        Ok((dct8_cost, TransformType::Dct8x8))
+        1.0
+    };
+    if best_transform != TransformType::Dct8x8 && best_cost < dct8_cost * 0.85 {
+        Ok((ratio, best_transform))
+    } else {
+        Ok((1.0, TransformType::Dct8x8))
     }
 }
 
@@ -6415,6 +6611,7 @@ fn tile_cfl_region_8x8(
     enable_cfl: bool,
     cache: &mut CoverForwardBank<'_>,
     scratch: &mut ForwardScratch,
+    lf_tscratch: &mut TransformScratch,
     d_y_hf: &mut [f32],
 ) -> Result<Vec<VarblockDecision>> {
     let cfl_ks = preestimate_tile_cfl(
@@ -6430,6 +6627,7 @@ fn tile_cfl_region_8x8(
                        cutoff: Option<f64>,
                        cache: &mut CoverForwardBank<'_>,
                        scratch: &mut ForwardScratch,
+                       lf_tscratch: &mut TransformScratch,
                        d_y_hf: &mut [f32]|
      -> Result<Option<(f64, VarblockDecision)>> {
         if bx + cols > grid.width || by + rows > grid.height {
@@ -6450,6 +6648,7 @@ fn tile_cfl_region_8x8(
             y0 + by * 8,
             cache,
             scratch,
+            lf_tscratch,
             d_y_hf,
             lf_cfl,
             rem_cut,
@@ -6468,7 +6667,7 @@ fn tile_cfl_region_8x8(
     };
 
     // 1. Level 1x1 (8x8 atoms inside the 8x8 tile).
-    let mut cell_1x1: Vec<Option<(f64, VarblockDecision)>> = vec![None; 64];
+    let mut cell_1x1: [Option<(f64, VarblockDecision)>; 64] = [None; 64];
     for dy in 0..8u32 {
         for dx in 0..8u32 {
             let bx = tile_bx + dx;
@@ -6480,11 +6679,13 @@ fn tile_cfl_region_8x8(
             let gy = y0 / 8 + by;
             let hf_mul = aq.mul_for_footprint(gx, gy, 1, 1);
             let mut chosen_transform = TransformType::Dct8x8;
-            if let Some(atom) = atlas.atom(gx, gy)
-                && atom.dynamic_range_y * 255.0 >= 18.0
+            let mut cost_ratio = 1.0f64;
+            if hf_quants.has_transform(TransformType::Dct8x4)
+                && let Some(atom) = atlas.atom(gx, gy)
+                && atom.dynamic_range_y * 255.0 >= 24.0
                 && atom.flat_side_asymmetry_y >= 0.35
             {
-                let (_, winner) = score_intra8x8_edge_atom(
+                let (ratio, winner) = score_intra8x8_edge_atom(
                     frame,
                     lf_quant,
                     hf_quants,
@@ -6496,14 +6697,29 @@ fn tile_cfl_region_8x8(
                     scratch,
                 )?;
                 chosen_transform = winner;
+                cost_ratio = ratio;
             }
-            let Some(scored) =
-                eval_single(chosen_transform, bx, by, 1, 1, None, cache, scratch, d_y_hf)?
+            // Always price Dct8x8 in `block_cost_bounded_ex` so `cells = 64`
+            // Parseval scaling matches 16x16/32x32/64x64 merges, then scale by
+            // the pixel-domain win ratio when an intra-8x8 edge transform won.
+            let Some((dct8_cost, mut vb)) = eval_single(
+                TransformType::Dct8x8,
+                bx,
+                by,
+                1,
+                1,
+                None,
+                cache,
+                scratch,
+                lf_tscratch,
+                d_y_hf,
+            )?
             else {
                 continue;
             };
+            vb.transform = chosen_transform;
             if let Some(slot) = cell_1x1.get_mut((dy * 8 + dx) as usize) {
-                *slot = Some(scored);
+                *slot = Some((dct8_cost * cost_ratio, vb));
             }
         }
     }
@@ -6521,8 +6737,7 @@ fn tile_cfl_region_8x8(
         mv
     };
 
-    // 2. Level 2x2 (up to sixteen 2x2 sub-regions), competing 4x 1x1, 1x2 (`Dct8x16`),
-    //    2x1 (`Dct16x8`), and 2x2 (`Dct16x16`).
+    // 2. Level 2x2 (up to sixteen 2x2 sub-regions): 4x 1x1 vs `Dct16x16`.
     let mut cell_2x2: Vec<(f64, Vec<VarblockDecision>)> = vec![(0.0, Vec::new()); 16];
     for qy in 0..4u32 {
         for qx in 0..4u32 {
@@ -6533,86 +6748,19 @@ fn tile_cfl_region_8x8(
             if bx >= grid.width || by >= grid.height {
                 continue;
             }
-            // Horizontal rows (each 1x2: either split into two 1x1s or `Dct8x16`).
-            let mut horiz_cost = 0.0f64;
-            let mut horiz_blocks = Vec::new();
+            let mut best_cost = 0.0f64;
+            let mut best_blocks = Vec::with_capacity(4);
             for r in 0..2u32 {
-                let mut row_split_cost = 0.0f64;
-                let mut row_split_vbs = Vec::new();
                 for c in 0..2u32 {
                     if let Some((cost, vb)) = cell_1x1
                         .get(((dy + r) * 8 + dx + c) as usize)
                         .and_then(|x| *x)
                     {
-                        row_split_cost += cost;
-                        row_split_vbs.push(vb);
+                        best_cost += cost;
+                        best_blocks.push(vb);
                     }
                 }
-                if row_split_vbs.len() == 2
-                    && let Some((rcost, rvb)) = eval_single(
-                        TransformType::Dct8x16,
-                        bx,
-                        by + r,
-                        1,
-                        2,
-                        Some(row_split_cost),
-                        cache,
-                        scratch,
-                        d_y_hf,
-                    )?
-                    && rcost < row_split_cost
-                {
-                    horiz_cost += rcost;
-                    horiz_blocks.push(rvb);
-                } else {
-                    horiz_cost += row_split_cost;
-                    horiz_blocks.extend(row_split_vbs);
-                }
             }
-
-            // Vertical cols (each 2x1: either split into two 1x1s or `Dct16x8`).
-            let mut vert_cost = 0.0f64;
-            let mut vert_blocks = Vec::new();
-            for c in 0..2u32 {
-                let mut col_split_cost = 0.0f64;
-                let mut col_split_vbs = Vec::new();
-                for r in 0..2u32 {
-                    if let Some((cost, vb)) = cell_1x1
-                        .get(((dy + r) * 8 + dx + c) as usize)
-                        .and_then(|x| *x)
-                    {
-                        col_split_cost += cost;
-                        col_split_vbs.push(vb);
-                    }
-                }
-                if col_split_vbs.len() == 2
-                    && let Some((ccost, cvb)) = eval_single(
-                        TransformType::Dct16x8,
-                        bx + c,
-                        by,
-                        2,
-                        1,
-                        Some(col_split_cost),
-                        cache,
-                        scratch,
-                        d_y_hf,
-                    )?
-                    && ccost < col_split_cost
-                {
-                    vert_cost += ccost;
-                    vert_blocks.push(cvb);
-                } else {
-                    vert_cost += col_split_cost;
-                    vert_blocks.extend(col_split_vbs);
-                }
-            }
-
-            let (mut best_cost, mut best_blocks) = if vert_cost < horiz_cost {
-                (vert_cost, vert_blocks)
-            } else {
-                (horiz_cost, horiz_blocks)
-            };
-
             if let Some((mcost, mvb)) = eval_single(
                 TransformType::Dct16x16,
                 bx,
@@ -6622,21 +6770,20 @@ fn tile_cfl_region_8x8(
                 Some(best_cost),
                 cache,
                 scratch,
+                lf_tscratch,
                 d_y_hf,
             )? && mcost < best_cost
             {
                 best_cost = mcost;
                 best_blocks = vec![mvb];
             }
-
             if let Some(slot) = cell_2x2.get_mut((qy * 4 + qx) as usize) {
                 *slot = (best_cost, best_blocks);
             }
         }
     }
 
-    // 3. Level 4x4 (up to four 4x4 sub-regions), competing 2x2 splits, `2x4`
-    //    (`Dct16x32` / two `Dct8x32`), `4x2` (`Dct32x16` / two `Dct32x8`), and `Dct32x32`.
+    // 3. Level 4x4 (up to four 4x4 sub-regions): 4x 2x2 vs `Dct32x32`.
     let mut cell_4x4: Vec<(f64, Vec<VarblockDecision>)> = vec![(0.0, Vec::new()); 4];
     for sy in 0..2u32 {
         for sx in 0..2u32 {
@@ -6647,145 +6794,16 @@ fn tile_cfl_region_8x8(
             if bx >= grid.width || by >= grid.height {
                 continue;
             }
-
-            // Horizontal 2x4 halves (`Dct16x32` and optional `2x Dct8x32`).
-            let mut horiz_cost = 0.0f64;
-            let mut horiz_blocks = Vec::new();
+            let mut best_cost = 0.0f64;
+            let mut best_blocks = Vec::new();
             for r in 0..2u32 {
-                let (c0, b0) = cell_2x2
-                    .get(((qy + r) * 4 + qx) as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let (c1, b1) = cell_2x2
-                    .get(((qy + r) * 4 + qx + 1) as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut best_half_cost = c0 + c1;
-                let mut best_half_vbs = b0;
-                best_half_vbs.extend(b1);
-
-                let half_by = by + r * 2;
-                if bx + 4 <= grid.width && half_by + 2 <= grid.height {
-                    if max_var_in(bx, half_by, 2, 4) < 0.015
-                        && let Some((s0_cost, s0_vb)) = eval_single(
-                            TransformType::Dct8x32,
-                            bx,
-                            half_by,
-                            1,
-                            4,
-                            Some(best_half_cost),
-                            cache,
-                            scratch,
-                            d_y_hf,
-                        )?
-                        && let Some((s1_cost, s1_vb)) = eval_single(
-                            TransformType::Dct8x32,
-                            bx,
-                            half_by + 1,
-                            1,
-                            4,
-                            Some(best_half_cost - s0_cost),
-                            cache,
-                            scratch,
-                            d_y_hf,
-                        )?
-                        && s0_cost + s1_cost < best_half_cost
-                    {
-                        best_half_cost = s0_cost + s1_cost;
-                        best_half_vbs = vec![s0_vb, s1_vb];
-                    }
-                    if let Some((rcost, rvb)) = eval_single(
-                        TransformType::Dct16x32,
-                        bx,
-                        half_by,
-                        2,
-                        4,
-                        Some(best_half_cost),
-                        cache,
-                        scratch,
-                        d_y_hf,
-                    )? && rcost < best_half_cost
-                    {
-                        best_half_cost = rcost;
-                        best_half_vbs = vec![rvb];
+                for c in 0..2u32 {
+                    if let Some((cost, vbs)) = cell_2x2.get_mut(((qy + r) * 4 + qx + c) as usize) {
+                        best_cost += *cost;
+                        best_blocks.append(vbs);
                     }
                 }
-                horiz_cost += best_half_cost;
-                horiz_blocks.extend(best_half_vbs);
             }
-
-            // Vertical 4x2 halves (`Dct32x16` and optional `2x Dct32x8`).
-            let mut vert_cost = 0.0f64;
-            let mut vert_blocks = Vec::new();
-            for c in 0..2u32 {
-                let (c0, b0) = cell_2x2
-                    .get((qy * 4 + qx + c) as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let (c1, b1) = cell_2x2
-                    .get(((qy + 1) * 4 + qx + c) as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut best_half_cost = c0 + c1;
-                let mut best_half_vbs = b0;
-                best_half_vbs.extend(b1);
-
-                let half_bx = bx + c * 2;
-                if half_bx + 2 <= grid.width && by + 4 <= grid.height {
-                    if max_var_in(half_bx, by, 4, 2) < 0.015
-                        && let Some((s0_cost, s0_vb)) = eval_single(
-                            TransformType::Dct32x8,
-                            half_bx,
-                            by,
-                            4,
-                            1,
-                            Some(best_half_cost),
-                            cache,
-                            scratch,
-                            d_y_hf,
-                        )?
-                        && let Some((s1_cost, s1_vb)) = eval_single(
-                            TransformType::Dct32x8,
-                            half_bx + 1,
-                            by,
-                            4,
-                            1,
-                            Some(best_half_cost - s0_cost),
-                            cache,
-                            scratch,
-                            d_y_hf,
-                        )?
-                        && s0_cost + s1_cost < best_half_cost
-                    {
-                        best_half_cost = s0_cost + s1_cost;
-                        best_half_vbs = vec![s0_vb, s1_vb];
-                    }
-                    if let Some((ccost, cvb)) = eval_single(
-                        TransformType::Dct32x16,
-                        half_bx,
-                        by,
-                        4,
-                        2,
-                        Some(best_half_cost),
-                        cache,
-                        scratch,
-                        d_y_hf,
-                    )? && ccost < best_half_cost
-                    {
-                        best_half_cost = ccost;
-                        best_half_vbs = vec![cvb];
-                    }
-                }
-                vert_cost += best_half_cost;
-                vert_blocks.extend(best_half_vbs);
-            }
-
-            let (mut best_cost, mut best_blocks) = if vert_cost < horiz_cost {
-                (vert_cost, vert_blocks)
-            } else {
-                (horiz_cost, horiz_blocks)
-            };
-
             if let Some((mcost, mvb)) = eval_single(
                 TransformType::Dct32x32,
                 bx,
@@ -6795,95 +6813,29 @@ fn tile_cfl_region_8x8(
                 Some(best_cost),
                 cache,
                 scratch,
+                lf_tscratch,
                 d_y_hf,
             )? && mcost < best_cost
             {
                 best_cost = mcost;
                 best_blocks = vec![mvb];
             }
-
             if let Some(slot) = cell_4x4.get_mut((sy * 2 + sx) as usize) {
                 *slot = (best_cost, best_blocks);
             }
         }
     }
 
-    // 4. Level 8x8 (`64x64` pixel tile): compete `4x8` (`Dct32x64`), `8x4`
-    //    (`Dct64x32`), and `8x8` (`Dct64x64`) on smooth backdrops (`max_var_y < 0.004`).
-    let mut horiz_8x8_cost = 0.0f64;
-    let mut horiz_8x8_vbs = Vec::new();
-    for sy in 0..2u32 {
-        let (c0, b0) = cell_4x4.get((sy * 2) as usize).cloned().unwrap_or_default();
-        let (c1, b1) = cell_4x4
-            .get((sy * 2 + 1) as usize)
-            .cloned()
-            .unwrap_or_default();
-        let mut hcost = c0 + c1;
-        let mut hvbs = b0;
-        hvbs.extend(b1);
-        let half_by = tile_by + sy * 4;
-        if tile_bx + 8 <= grid.width
-            && half_by + 4 <= grid.height
-            && max_var_in(tile_bx, half_by, 4, 8) < 0.004
-            && let Some((rcost, rvb)) = eval_single(
-                TransformType::Dct32x64,
-                tile_bx,
-                half_by,
-                4,
-                8,
-                Some(hcost),
-                cache,
-                scratch,
-                d_y_hf,
-            )?
-            && rcost < hcost
-        {
-            hcost = rcost;
-            hvbs = vec![rvb];
-        }
-        horiz_8x8_cost += hcost;
-        horiz_8x8_vbs.extend(hvbs);
+    // 4. Level 8x8 (`64x64` pixel tile): 4x 4x4 vs `Dct64x64` on smooth backdrops.
+    let mut tile_cost = 0.0f64;
+    let mut tile_vbs = Vec::new();
+    for (cost, vbs) in &mut cell_4x4 {
+        tile_cost += *cost;
+        tile_vbs.append(vbs);
     }
 
-    let mut vert_8x8_cost = 0.0f64;
-    let mut vert_8x8_vbs = Vec::new();
-    for sx in 0..2u32 {
-        let (c0, b0) = cell_4x4.get(sx as usize).cloned().unwrap_or_default();
-        let (c1, b1) = cell_4x4.get((2 + sx) as usize).cloned().unwrap_or_default();
-        let mut vcost = c0 + c1;
-        let mut vvbs = b0;
-        vvbs.extend(b1);
-        let half_bx = tile_bx + sx * 4;
-        if half_bx + 4 <= grid.width
-            && tile_by + 8 <= grid.height
-            && max_var_in(half_bx, tile_by, 8, 4) < 0.004
-            && let Some((ccost, cvb)) = eval_single(
-                TransformType::Dct64x32,
-                half_bx,
-                tile_by,
-                8,
-                4,
-                Some(vcost),
-                cache,
-                scratch,
-                d_y_hf,
-            )?
-            && ccost < vcost
-        {
-            vcost = ccost;
-            vvbs = vec![cvb];
-        }
-        vert_8x8_cost += vcost;
-        vert_8x8_vbs.extend(vvbs);
-    }
-
-    let (tile_cost, mut tile_vbs) = if vert_8x8_cost < horiz_8x8_cost {
-        (vert_8x8_cost, vert_8x8_vbs)
-    } else {
-        (horiz_8x8_cost, horiz_8x8_vbs)
-    };
-
-    if tile_bx + 8 <= grid.width
+    if hf_quants.has_transform(TransformType::Dct64x64)
+        && tile_bx + 8 <= grid.width
         && tile_by + 8 <= grid.height
         && max_var_in(tile_bx, tile_by, 8, 8) < 0.004
         && let Some((mcost, mvb)) = eval_single(
@@ -6895,6 +6847,7 @@ fn tile_cfl_region_8x8(
             Some(tile_cost),
             cache,
             scratch,
+            lf_tscratch,
             d_y_hf,
         )?
         && mcost < tile_cost
@@ -6904,6 +6857,24 @@ fn tile_cfl_region_8x8(
     }
 
     Ok(tile_vbs)
+}
+
+/// Drops stray intra-8x8 edge blocks (`order_id == 0`) when fewer than
+/// `MIN_INTRA_EDGE_BLOCKS` appear in an LF group, preventing a handful of
+/// blocks from paying the 495-context `order_id == 0` histogram overhead.
+fn prune_stray_intra_edge_blocks(blocks: &mut [VarblockDecision]) {
+    const MIN_INTRA_EDGE_BLOCKS: usize = 8;
+    let intra_count = blocks
+        .iter()
+        .filter(|b| b.transform.order_id() == 0)
+        .count();
+    if intra_count > 0 && intra_count < MIN_INTRA_EDGE_BLOCKS {
+        for b in blocks {
+            if b.transform.order_id() == 0 {
+                b.transform = TransformType::Dct8x8;
+            }
+        }
+    }
 }
 
 /// Selects one LF group's varblock tiling, returned in `BlockInfo` (greedy
@@ -6925,6 +6896,7 @@ fn select_blocks(
     let mut cache = CoverForwardBank::Lazy(cache);
     if hf_quants.scale_by_hf_mul {
         let mut d_y_hf = vec![0.0f32; 64 * 64];
+        let mut lf_tscratch = TransformScratch::with_cells(64);
         let mut blocks = Vec::new();
         let mut sby = 0u32;
         while sby < grid.height {
@@ -6944,6 +6916,7 @@ fn select_blocks(
                     enable_cfl,
                     &mut cache,
                     scratch,
+                    &mut lf_tscratch,
                     &mut d_y_hf,
                 )?;
                 blocks.append(&mut region);
@@ -6951,6 +6924,7 @@ fn select_blocks(
             }
             sby += 8;
         }
+        prune_stray_intra_edge_blocks(&mut blocks);
         blocks.sort_by_key(|b| (b.origin.by(), b.origin.bx()));
         return Ok(blocks);
     }
@@ -7002,20 +6976,37 @@ fn select_blocks_cached_parallel(
         let regions_w = usize::try_from(grid.width.div_ceil(8)).unwrap_or(0);
         let regions_h = usize::try_from(grid.height.div_ceil(8)).unwrap_or(0);
         let regions = regions_w.saturating_mul(regions_h);
-        let planned = executor.map_ordered(regions, |index| {
-            let rx = index % regions_w.max(1);
-            let ry = index / regions_w.max(1);
-            let bx = u32::try_from(rx).unwrap_or(u32::MAX).saturating_mul(8);
-            let by = u32::try_from(ry).unwrap_or(u32::MAX).saturating_mul(8);
+        let workers = executor.resources().threads.max(1);
+        let stride = regions.div_ceil(workers.saturating_mul(16)).clamp(1, 4);
+        let chunks = regions.div_ceil(stride);
+        let pool: std::sync::Mutex<Vec<(ForwardScratch, TransformScratch, Vec<f32>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let planned = executor.map_ordered(chunks, |chunk| {
+            let lo = chunk.saturating_mul(stride);
+            let hi = lo.saturating_add(stride).min(regions);
+            let (mut scratch, mut lf_tscratch, mut d_y_hf) = pool
+                .lock()
+                .ok()
+                .and_then(|mut p| p.pop())
+                .unwrap_or_else(|| {
+                    (
+                        ForwardScratch::new(),
+                        TransformScratch::with_cells(64),
+                        vec![0.0f32; 64 * 64],
+                    )
+                });
             let mut cache_hits = 0u64;
-            let mut scratch = ForwardScratch::new();
-            let mut d_y_hf = vec![0.0f32; 64 * 64];
-            let blocks = {
+            let mut chunk_blocks = Vec::new();
+            for index in lo..hi {
+                let rx = index % regions_w.max(1);
+                let ry = index / regions_w.max(1);
+                let bx = u32::try_from(rx).unwrap_or(u32::MAX).saturating_mul(8);
+                let by = u32::try_from(ry).unwrap_or(u32::MAX).saturating_mul(8);
                 let mut access = CoverForwardBank::Complete {
                     cache,
                     hits: &mut cache_hits,
                 };
-                tile_cfl_region_8x8(
+                let mut region = tile_cfl_region_8x8(
                     frame,
                     atlas,
                     lf_quant,
@@ -7029,10 +7020,15 @@ fn select_blocks_cached_parallel(
                     enable_cfl,
                     &mut access,
                     &mut scratch,
+                    &mut lf_tscratch,
                     &mut d_y_hf,
-                )?
-            };
-            Ok::<_, PolicyError>((cache_hits, blocks))
+                )?;
+                chunk_blocks.append(&mut region);
+            }
+            if let Ok(mut p) = pool.lock() {
+                p.push((scratch, lf_tscratch, d_y_hf));
+            }
+            Ok::<_, PolicyError>((cache_hits, chunk_blocks))
         })?;
         let mut cache_hits = 0u64;
         let mut blocks = Vec::new();
@@ -7043,6 +7039,7 @@ fn select_blocks_cached_parallel(
         cache
             .complete_hits
             .fetch_add(cache_hits, std::sync::atomic::Ordering::Relaxed);
+        prune_stray_intra_edge_blocks(&mut blocks);
         blocks.sort_by_key(|b| (b.origin.by(), b.origin.bx()));
         return Ok(blocks);
     }
@@ -7287,7 +7284,7 @@ pub fn encode_srgb8_to_target(
     let executor = resolved.resources.executor();
     let raw_frame = PreparedFrame::from_srgb8_with(width, height, rgb, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7322,7 +7319,7 @@ pub fn encode_srgb16_to_target(
     let raw_frame =
         PreparedFrame::from_srgb16_with(width, height, rgb, bits_per_sample, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7373,7 +7370,7 @@ pub fn encode_gray8_to_target(
     let executor = resolved.resources.executor();
     let raw_frame = PreparedFrame::from_gray8_with(width, height, gray, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7418,7 +7415,7 @@ pub fn encode_gray16_to_target(
     let raw_frame =
         PreparedFrame::from_gray16_with(width, height, gray, bits_per_sample, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7467,7 +7464,7 @@ pub fn encode_rgba8_to_target(
     let raw_frame =
         PreparedFrame::from_rgba8_with(width, height, rgba, premultiplied, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7520,7 +7517,7 @@ pub fn encode_rgba16_to_target(
         Some(&executor),
     )?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7599,7 +7596,7 @@ pub fn encode_linear_srgb_to_target(
     let executor = resolved.resources.executor();
     let raw_frame = PreparedFrame::from_linear_srgb(width, height, r, g, b)?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
-    let atlas = AnalysisAtlas::analyze_with(&frame, Some(&executor));
+    let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
 }
 
@@ -7866,6 +7863,83 @@ mod tests {
             sum + error * error
         });
         sum / a.len().max(1) as f64
+    }
+
+    #[test]
+    fn hf_tables_are_shared_only_for_the_same_vocabulary_matrix_and_weight() {
+        use CoverFrequencyWeight::{Flat, QuantDonor};
+        use DequantMatrixMode::{Default, HighFidelity, SteepLowRate};
+
+        let mut workspace = QuantizationWorkspace::new();
+        let mut fetch = |vocabulary, mode, weight| {
+            workspace
+                .hf_tables(vocabulary, mode, weight)
+                .expect("tables")
+        };
+        let first = fetch(&FAST_TRANSFORMS, Default, Flat);
+        let same = fetch(&FAST_TRANSFORMS, Default, Flat);
+        assert!(Arc::ptr_eq(&first, &same));
+
+        let squares = fetch(&SQUARE_TRANSFORMS, Default, Flat);
+        assert!(!Arc::ptr_eq(&first, &squares));
+        assert_eq!(squares.matrices.len(), SQUARE_TRANSFORMS.len());
+        let donor = fetch(&SQUARE_TRANSFORMS, Default, QuantDonor);
+        assert!(!Arc::ptr_eq(&squares, &donor));
+        assert!(!donor.frequency_weights.is_empty());
+        let fine = fetch(&SQUARE_TRANSFORMS, HighFidelity, QuantDonor);
+        let steep = fetch(&SQUARE_TRANSFORMS, SteepLowRate, QuantDonor);
+        assert!(donor.custom_dequant.is_none());
+        assert_ne!(fine.custom_dequant, steep.custom_dequant);
+        assert_ne!(fine.matrices, steep.matrices);
+    }
+
+    #[test]
+    fn reused_cover_matches_full_tables_across_groups_and_reprices_a_new_rung() {
+        let rgb = synthetic_rgb(264, 257, false);
+        let frame = PreparedFrame::from_srgb8(264, 257, &rgb).expect("frame");
+        let request = EncodeRequest::for_quality(RateSearchPreset::Balanced);
+        let atlas = AnalysisAtlas::analyze(&frame);
+        let mut cache = CandidateForwardCache::new();
+        let mut plan = |index,
+                        reuse: AnchorReuse<'_>,
+                        capture: Option<&mut Option<StructuralAnchor>>,
+                        workspace: &mut QuantizationWorkspace| {
+            let quantizer =
+                QuantizerChoice::at(quantizer_ladder::Rung::new(index), request.quant_lf)
+                    .expect("quantizer");
+            let p = plan_at_with_cfl_workspace(
+                &frame,
+                &atlas,
+                &request,
+                quantizer,
+                true,
+                None,
+                &mut cache,
+                EntropySearch::Full,
+                None,
+                reuse,
+                capture,
+                workspace,
+            )
+            .expect("plan");
+            jpxl_encode::vardct::write_codestream(&p).expect("encode")
+        };
+        let mut workspace = QuantizationWorkspace::new();
+        let mut capture = None;
+        let original = plan(16000, AnchorReuse::None, Some(&mut capture), &mut workspace);
+        let anchor = capture.expect("captured cover");
+        let reuse = AnchorReuse::CoverAndCfl(&anchor);
+        assert_eq!(plan(16000, reuse, None, &mut workspace), original);
+        assert_eq!(
+            plan(16000, AnchorReuse::CoverOnly(&anchor), None, &mut workspace),
+            original
+        );
+        let changed = plan(8000, reuse, None, &mut workspace);
+        assert_ne!(changed, original);
+        assert_eq!(
+            changed,
+            plan(8000, reuse, None, &mut QuantizationWorkspace::new())
+        );
     }
 
     #[test]

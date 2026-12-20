@@ -1050,17 +1050,20 @@ const RESIDUAL_LZ77_MIN_LENGTH: u32 = 3;
 /// at `min_symbol`, so that value must stay ≤ 224 to leave room for copies.
 const RESIDUAL_LZ77_MAX_MIN_SYMBOL: u32 = 224;
 /// Minimum residual LZ77 lookback window (symbols).
-const RESIDUAL_LZ77_LOOKBACK_FLOOR: usize = 4096;
+const RESIDUAL_LZ77_LOOKBACK_FLOOR: usize = 262_144;
+/// Maximum LZ77 copy length representable under `HybridUintConfig(4, 0, 0)`
+/// within `32` length tokens (`min_symbol <= 224` => `token <= 255`).
+const RESIDUAL_LZ77_MAX_LENGTH: u32 = RESIDUAL_LZ77_MIN_LENGTH + ((1u32 << 20) - 1);
 
-/// Effective residual LZ77 lookback: spans at least `4` full scanlines plus 16
-/// symbols (with a 4096-symbol floor, bounded at Table C.1's `1 << 20` window)
-/// so 2D vertical/diagonal matches (`SPECIAL_DISTANCES`) are always reachable.
+/// Effective residual LZ77 lookback: spans at least `256` full scanlines plus
+/// 16 symbols (with a 256 Ki-symbol floor, bounded at Table C.1's `1 << 20`
+/// window) so cross-line text/UI and 2D vertical/diagonal matches are reachable.
 #[must_use]
 fn residual_lz77_lookback(dist_multiplier: u32) -> usize {
-    let four_rows = (dist_multiplier as usize)
-        .saturating_mul(4)
+    let many_rows = (dist_multiplier as usize)
+        .saturating_mul(256)
         .saturating_add(16);
-    RESIDUAL_LZ77_LOOKBACK_FLOOR.max(four_rows).min(1 << 20)
+    RESIDUAL_LZ77_LOOKBACK_FLOOR.max(many_rows).min(1 << 20)
 }
 
 /// One channel's samples in raster order, as fed to H.3.
@@ -2618,7 +2621,7 @@ fn tables_from_lz77_events(
             "Table C.1",
         )
     })?;
-    let max_length = RESIDUAL_LZ77_MIN_LENGTH + (255 - min_symbol);
+    let max_length = RESIDUAL_LZ77_MAX_LENGTH;
     let lz77 = residual_lz77_params(min_symbol)?;
 
     let dist_ctx = num_contexts;
@@ -3392,9 +3395,7 @@ fn write_residual_stream_with_tables_inner(
         let lz77 = tables.lz77().ok_or_else(|| {
             EncodeError::unsupported("LZ77 residual stream without Table C.1 params", "Table C.1")
         })?;
-        let max_length = lz77
-            .min_length
-            .saturating_add(255u32.saturating_sub(lz77.min_symbol));
+        let max_length = RESIDUAL_LZ77_MAX_LENGTH;
         let coded = if events.is_empty() {
             Vec::new()
         } else {
@@ -3557,12 +3558,35 @@ fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Resu
 /// `dist_multiplier` is H.3's value (largest channel width). Match distances
 /// are 1-based positions in the residual sequence; raw wire distances use the
 /// C.3.3 transform inverse so the modular decoder recovers them.
+#[cfg(test)]
 pub(crate) fn encode_ans_stream_lz77(
     num_contexts: usize,
     events: &[(usize, u32)],
     dist_multiplier: u32,
 ) -> Result<BitWriter> {
-    encode_ans_stream_lz77_mode(num_contexts, events, dist_multiplier, false, None)
+    encode_ans_stream_lz77_inner(num_contexts, events, dist_multiplier, false, None, None)
+}
+
+/// Like [`encode_ans_stream_lz77`], reusing a pre-built literal census and its
+/// chosen [`HybridUintConfig`] so callers that already ran both (such as
+/// `modular_out::write_residual_payload`) skip rebuilding the census and
+/// re-searching hybrid-uint candidates. Bit-identical to
+/// [`encode_ans_stream_lz77`].
+pub(crate) fn encode_ans_stream_lz77_with_census(
+    num_contexts: usize,
+    events: &[(usize, u32)],
+    dist_multiplier: u32,
+    lit_census: &TokenCensus,
+    config: HybridUintConfig,
+) -> Result<BitWriter> {
+    encode_ans_stream_lz77_inner(
+        num_contexts,
+        events,
+        dist_multiplier,
+        false,
+        None,
+        Some((lit_census, config)),
+    )
 }
 
 fn encode_ans_stream_lz77_mode(
@@ -3571,6 +3595,24 @@ fn encode_ans_stream_lz77_mode(
     dist_multiplier: u32,
     fast_lz77: bool,
     plain_bit_cap: Option<u64>,
+) -> Result<BitWriter> {
+    encode_ans_stream_lz77_inner(
+        num_contexts,
+        events,
+        dist_multiplier,
+        fast_lz77,
+        plain_bit_cap,
+        None,
+    )
+}
+
+fn encode_ans_stream_lz77_inner(
+    num_contexts: usize,
+    events: &[(usize, u32)],
+    dist_multiplier: u32,
+    fast_lz77: bool,
+    plain_bit_cap: Option<u64>,
+    precomputed: Option<(&TokenCensus, HybridUintConfig)>,
 ) -> Result<BitWriter> {
     if events.is_empty() {
         return Err(EncodeError::unsupported(
@@ -3582,13 +3624,19 @@ fn encode_ans_stream_lz77_mode(
 
     // Probe hybrid-uint on literals alone so `min_symbol` can sit just above
     // the largest literal token (keeps the ANS alphabet small).
-    let mut lit_census = TokenCensus::new(num_contexts)?;
-    for &(ctx, value) in events {
-        lit_census.record(ctx, value)?;
-    }
-    seed_empty_contexts(&mut lit_census, num_contexts, false);
-    let config = best_hybrid_config(&lit_census, num_contexts, None)?;
-    let max_lit_token = max_token_in_census(&lit_census, num_contexts, &config)?;
+    let (config, max_lit_token) = if let Some((lit_census, config)) = precomputed {
+        let max_lit_token = max_token_in_census(lit_census, num_contexts, &config)?;
+        (config, max_lit_token)
+    } else {
+        let mut lit_census = TokenCensus::new(num_contexts)?;
+        for &(ctx, value) in events {
+            lit_census.record(ctx, value)?;
+        }
+        seed_empty_contexts(&mut lit_census, num_contexts, false);
+        let config = best_hybrid_config(&lit_census, num_contexts, None)?;
+        let max_lit_token = max_token_in_census(&lit_census, num_contexts, &config)?;
+        (config, max_lit_token)
+    };
     let min_symbol = choose_min_symbol(max_lit_token).ok_or_else(|| {
         EncodeError::unsupported(
             "residual tokens too large for ANS LZ77 min_symbol",
@@ -3596,7 +3644,7 @@ fn encode_ans_stream_lz77_mode(
         )
     })?;
     // length_base ≤ 255 - min_symbol so the length trigger stays in 0..255.
-    let max_length = RESIDUAL_LZ77_MIN_LENGTH + (255 - min_symbol);
+    let max_length = RESIDUAL_LZ77_MAX_LENGTH;
     let lz77 = residual_lz77_params(min_symbol)?;
     let coded = greedy_lz77_events_mode(
         events,
@@ -3786,7 +3834,7 @@ fn encode_raw_distance(distance: u64, dist_multiplier: u32) -> Result<u32> {
 }
 
 fn residual_lz77_params(min_symbol: u32) -> Result<Lz77EncodeParams> {
-    let length_config = HybridUintConfig::new(8, 0, 0)
+    let length_config = HybridUintConfig::new(4, 0, 0)
         .map_err(|_| EncodeError::unsupported("lz_len_conf for residual LZ77", "C.2.3"))?;
     Lz77EncodeParams::new(min_symbol, RESIDUAL_LZ77_MIN_LENGTH, length_config)
         .map_err(|_| EncodeError::unsupported("residual LZ77 Table C.1 params", "Table C.1"))
@@ -3902,7 +3950,7 @@ fn greedy_lz77_events_fast(
             if pos + 2 >= n {
                 return;
             }
-            let h = residual_lz77_hash3(events, pos) & BUCKET_MASK;
+            let h = residual_lz77_hash3(events, pos, BUCKET_MASK);
             if let Some(slot) = prev_ref.get_mut(pos & RING_MASK) {
                 *slot = head_ref.get(h).copied().unwrap_or(NONE);
             }
@@ -3920,7 +3968,7 @@ fn greedy_lz77_events_fast(
             let a0 = events.get(i).map(|e| e.1);
             let a1 = events.get(i + 1).map(|e| e.1);
             let a2 = events.get(i + 2).map(|e| e.1);
-            let h = residual_lz77_hash3(events, i) & BUCKET_MASK;
+            let h = residual_lz77_hash3(events, i, BUCKET_MASK);
             let mut pos = head.get(h).copied().unwrap_or(NONE);
             let mut steps = 0usize;
             while pos != NONE && steps < MAX_CHAIN_STEPS {
@@ -4017,9 +4065,10 @@ fn greedy_lz77_events_lookback(
     let min_len = min_length as usize;
     let max_len = max_length as usize;
     const NONE: u32 = u32::MAX;
-    const BUCKETS: usize = 4096;
     const MAX_CHAIN_STEPS: usize = 64;
-    let mut head = [NONE; BUCKETS];
+    let buckets = if n > 8192 { 65_536usize } else { 4096usize };
+    let bucket_mask = buckets - 1;
+    let mut head = vec![NONE; buckets];
     let mut prev = vec![NONE; n];
 
     // Precompute distinct positive 2D special-distance offsets within `lookback`.
@@ -4038,10 +4087,7 @@ fn greedy_lz77_events_lookback(
         }
     }
 
-    let find_best = |at_idx: usize,
-                     head_ref: &[u32; BUCKETS],
-                     prev_ref: &[u32]|
-     -> (usize, usize) {
+    let find_best = |at_idx: usize, head_ref: &[u32], prev_ref: &[u32]| -> (usize, usize) {
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
         let search_start = at_idx.saturating_sub(lookback);
@@ -4049,7 +4095,7 @@ fn greedy_lz77_events_lookback(
             let a0 = events.get(at_idx).map(|e| e.1);
             let a1 = events.get(at_idx + 1).map(|e| e.1);
             let a2 = events.get(at_idx + 2).map(|e| e.1);
-            let h = residual_lz77_hash3(events, at_idx);
+            let h = residual_lz77_hash3(events, at_idx, bucket_mask);
             let mut pos = head_ref.get(h).copied().unwrap_or(NONE);
             let mut steps = 0usize;
             while pos != NONE && steps < MAX_CHAIN_STEPS {
@@ -4201,8 +4247,8 @@ fn greedy_lz77_events_lookback(
     out
 }
 
-/// 3-symbol residual hash for the LZ77 chain (bucketed).
-fn residual_lz77_hash3(events: &[(usize, u32)], i: usize) -> usize {
+/// 3-symbol residual hash for the LZ77 chain (bucketed by `mask = 2^k - 1`).
+fn residual_lz77_hash3(events: &[(usize, u32)], i: usize, mask: usize) -> usize {
     let a = events.get(i).map_or(0, |e| e.1);
     let b = events.get(i + 1).map_or(0, |e| e.1);
     let c = events.get(i + 2).map_or(0, |e| e.1);
@@ -4211,21 +4257,16 @@ fn residual_lz77_hash3(events: &[(usize, u32)], i: usize) -> usize {
         .wrapping_add(b.wrapping_mul(0x85eb_ca6b))
         .wrapping_add(c.wrapping_mul(0xc2b2_ae35));
     h ^= h >> 16;
-    (h as usize) & 4095
+    (h as usize) & mask
 }
 
-fn insert_lz77_chain(
-    events: &[(usize, u32)],
-    pos: usize,
-    head: &mut [u32; 4096],
-    prev: &mut [u32],
-) {
+fn insert_lz77_chain(events: &[(usize, u32)], pos: usize, head: &mut [u32], prev: &mut [u32]) {
     // Sentinel matching `greedy_lz77_events_lookback`'s chain terminator.
     const NONE: u32 = u32::MAX;
-    if pos + 2 >= events.len() {
+    if pos + 2 >= events.len() || head.is_empty() {
         return;
     }
-    let h = residual_lz77_hash3(events, pos);
+    let h = residual_lz77_hash3(events, pos, head.len() - 1);
     if let Some(slot) = prev.get_mut(pos) {
         *slot = head.get(h).copied().unwrap_or(NONE);
     }
@@ -5435,10 +5476,10 @@ mod tests {
 
     #[test]
     fn residual_lz77_lookback_covers_four_rows_and_4k_floor() {
-        assert_eq!(residual_lz77_lookback(0), 4096);
-        assert_eq!(residual_lz77_lookback(128), 4096);
-        assert_eq!(residual_lz77_lookback(512), 4096);
-        assert_eq!(residual_lz77_lookback(2048), 2048 * 4 + 16);
+        assert_eq!(residual_lz77_lookback(0), 262_144);
+        assert_eq!(residual_lz77_lookback(128), 262_144);
+        assert_eq!(residual_lz77_lookback(512), 262_144);
+        assert_eq!(residual_lz77_lookback(2048), 2048 * 256 + 16);
     }
 
     #[test]

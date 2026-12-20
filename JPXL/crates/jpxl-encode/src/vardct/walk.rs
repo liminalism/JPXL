@@ -117,41 +117,42 @@ pub struct PassGroupWalk<'a> {
 /// Built once per pass and shared by every group, because I.3.1 signals them
 /// once per pass. `used_orders == 0` — this slice's only case — makes every
 /// entry the natural order of I.3.2.
+///
+/// Natural orders are borrowed lazily from `jpxl_core::varblock::natural_coeff_order_ref`
+/// on demand rather than eagerly materialized and cloned for all 13 Order IDs
+/// (which include unused sizes up to 256×256).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderTables {
-    tables: Vec<Vec<u32>>,
+    overrides: Vec<Option<Vec<u32>>>,
 }
 
 impl OrderTables {
-    /// Materializes the orders an [`OrderSet`] describes.
+    /// Materializes any custom overrides an [`OrderSet`] describes; natural
+    /// slots are borrowed lazily on lookup.
     #[must_use]
     pub fn from_order_set(orders: &OrderSet) -> Self {
-        let mut tables = Vec::with_capacity(jpxl_core::varblock::NUM_ORDER_IDS * NUM_CHANNELS);
-        for order_id in 0..jpxl_core::varblock::NUM_ORDER_IDS {
-            // Phase 30: one shared borrow instead of one throwaway clone
-            // before the per-channel clones below.
-            let natural = order_id_dims(order_id)
-                .and_then(|(w, h)| natural_coeff_order_ref(w, h))
-                .unwrap_or_default();
-            for _ in 0..NUM_CHANNELS {
-                tables.push(natural.to_vec());
-            }
-        }
+        let mut overrides = vec![None; jpxl_core::varblock::NUM_ORDER_IDS * NUM_CHANNELS];
         for over in orders.overrides() {
             let slot = usize::from(over.order_id.get()) * NUM_CHANNELS + usize::from(over.channel);
-            if let Some(entry) = tables.get_mut(slot) {
-                *entry = over.table.to_vec();
+            if let Some(entry) = overrides.get_mut(slot) {
+                *entry = Some(over.table.to_vec());
             }
         }
-        Self { tables }
+        Self { overrides }
     }
 
     /// The order table for one Order ID and channel.
     #[must_use]
     pub fn order(&self, order_id: usize, channel: usize) -> Option<&[u32]> {
-        self.tables
-            .get(order_id * NUM_CHANNELS + channel)
-            .map(Vec::as_slice)
+        let slot = self.overrides.get(order_id * NUM_CHANNELS + channel)?;
+        if let Some(custom) = slot.as_deref() {
+            return Some(custom);
+        }
+        Some(
+            order_id_dims(order_id)
+                .and_then(|(w, h)| natural_coeff_order_ref(w, h))
+                .unwrap_or_default(),
+        )
     }
 }
 

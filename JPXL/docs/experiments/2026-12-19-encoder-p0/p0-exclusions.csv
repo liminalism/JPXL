@@ -1,0 +1,85 @@
+comparison,image,reason
+b-balanced-vs-3,diag_flowchart,usable points 3/8
+b-balanced-vs-3,radial,no overlap
+b-balanced-vs-3,ramp,no overlap
+b-balanced-vs-3,spectrum,usable points 3/8
+b-balanced-vs-3,sunset,no overlap
+b-balanced-vs-5,diag_flowchart,usable points 3/7
+b-balanced-vs-5,radial,no overlap
+b-balanced-vs-5,ramp,no overlap
+b-balanced-vs-5,spectrum,usable points 3/8
+b-balanced-vs-5,sunset,no overlap
+b-balanced-vs-7,diag_flowchart,usable points 3/7
+b-balanced-vs-7,radial,no overlap
+b-balanced-vs-7,ramp,no overlap
+b-balanced-vs-7,spectrum,usable points 3/8
+b-balanced-vs-7,sunset,no overlap
+b-balanced-vs-9,diag_flowchart,usable points 3/6
+b-balanced-vs-9,radial,no overlap
+b-balanced-vs-9,ramp,no overlap
+b-balanced-vs-9,spectrum,usable points 3/8
+b-balanced-vs-9,sunset,no overlap
+b-fast-vs-3,diag_flowchart,usable points 3/8
+b-fast-vs-3,sunset,no overlap
+b-fast-vs-5,diag_flowchart,usable points 3/7
+b-fast-vs-5,sunset,no overlap
+b-fast-vs-7,diag_flowchart,usable points 3/7
+b-fast-vs-7,sunset,no overlap
+b-fast-vs-9,diag_flowchart,usable points 3/6
+b-fast-vs-9,sunset,no overlap
+q-balanced-vs-3,console,usable points 3/8
+q-balanced-vs-3,diag_schematic,usable points 1/8
+q-balanced-vs-3,edge_highcontrast_1024,usable points 3/8
+q-balanced-vs-3,labels,usable points 2/8
+q-balanced-vs-3,sliders,usable points 1/8
+q-balanced-vs-3,ui_spreadsheet,usable points 3/8
+q-balanced-vs-3,ui_terminal_docs,usable points 2/8
+q-balanced-vs-5,console,usable points 3/7
+q-balanced-vs-5,diag_schematic,usable points 1/6
+q-balanced-vs-5,edge_highcontrast_1024,usable points 3/7
+q-balanced-vs-5,labels,usable points 2/5
+q-balanced-vs-5,sliders,usable points 1/7
+q-balanced-vs-5,ui_spreadsheet,usable points 3/6
+q-balanced-vs-5,ui_terminal_docs,usable points 2/7
+q-balanced-vs-7,console,usable points 3/8
+q-balanced-vs-7,diag_schematic,usable points 1/6
+q-balanced-vs-7,edge_highcontrast_1024,usable points 3/7
+q-balanced-vs-7,labels,usable points 2/6
+q-balanced-vs-7,sliders,usable points 1/6
+q-balanced-vs-7,ui_spreadsheet,usable points 3/6
+q-balanced-vs-7,ui_terminal_docs,usable points 2/4
+q-balanced-vs-9,console,usable points 3/6
+q-balanced-vs-9,diag_schematic,usable points 1/6
+q-balanced-vs-9,edge_highcontrast_1024,usable points 3/8
+q-balanced-vs-9,labels,usable points 2/6
+q-balanced-vs-9,sliders,usable points 1/7
+q-balanced-vs-9,ui_spreadsheet,usable points 3/7
+q-balanced-vs-9,ui_terminal_docs,usable points 2/7
+q-fast-vs-3,console,usable points 1/8
+q-fast-vs-3,diag_schematic,usable points 1/8
+q-fast-vs-3,edge_highcontrast_1024,usable points 3/8
+q-fast-vs-3,labels,usable points 2/8
+q-fast-vs-3,sliders,usable points 1/8
+q-fast-vs-3,ui_spreadsheet,usable points 3/8
+q-fast-vs-3,ui_terminal_docs,usable points 2/8
+q-fast-vs-5,console,usable points 1/7
+q-fast-vs-5,diag_schematic,usable points 1/6
+q-fast-vs-5,edge_highcontrast_1024,usable points 3/7
+q-fast-vs-5,labels,usable points 2/5
+q-fast-vs-5,sliders,usable points 1/7
+q-fast-vs-5,ui_spreadsheet,usable points 3/6
+q-fast-vs-5,ui_terminal_docs,usable points 2/7
+q-fast-vs-7,console,usable points 1/8
+q-fast-vs-7,diag_schematic,usable points 1/6
+q-fast-vs-7,edge_highcontrast_1024,usable points 3/7
+q-fast-vs-7,labels,usable points 2/6
+q-fast-vs-7,sliders,usable points 1/6
+q-fast-vs-7,ui_spreadsheet,usable points 3/6
+q-fast-vs-7,ui_terminal_docs,usable points 2/4
+q-fast-vs-9,console,usable points 1/6
+q-fast-vs-9,diag_schematic,usable points 1/6
+q-fast-vs-9,edge_highcontrast_1024,usable points 3/8
+q-fast-vs-9,labels,usable points 2/6
+q-fast-vs-9,sliders,usable points 1/7
+q-fast-vs-9,ui_spreadsheet,usable points 3/7
+q-fast-vs-9,ui_terminal_docs,usable points 2/7

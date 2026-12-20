@@ -1066,8 +1066,7 @@ pub fn sweep_frame_rate(
     };
     let transform_frame = transform_owned.as_ref().unwrap_or(frame);
     let enable_cfl = match request.rate_preset {
-        RateSearchPreset::Fast => false,
-        RateSearchPreset::Balanced => true,
+        RateSearchPreset::Fast | RateSearchPreset::Balanced => true,
         RateSearchPreset::Quality => {
             return Err(PolicyError::Unsupported {
                 what: "a Quality request routed into the rate ladder sweep",
@@ -1343,12 +1342,6 @@ const SECOND_ANCHOR_EXPONENT: f64 = 2.0;
 #[cfg(feature = "anchor-sketch")]
 const MAX_ANCHOR_CORRECTIONS: u32 = 1;
 
-/// Below this target, entropy-table signaling dominates and changing the
-/// anchor model can make the bounded size curve discontinuous. Keep the
-/// legacy model rather than spending extra training on an unamortized stream.
-#[cfg(all(feature = "anchor-sketch", feature = "g5-bounded-entropy"))]
-const MIN_BOUNDED_ENTROPY_TARGET_BYTES: u64 = 4 * 1024;
-
 /// The byte ratio between the first anchor and the target beyond which the
 /// anchor's structure is rebuilt at the second anchor. `INFINITY` disables
 /// the rebuild (see [`SECOND_ANCHOR_EXPONENT`]); the Phase Q5 screen used 2.
@@ -1499,6 +1492,7 @@ fn search_frame_fresh_rescue(
     seed: Rung,
     enable_cfl: bool,
     entropy_search: EntropySearch,
+    prior_feasible: Option<(QuantizerChoice, ValidatedEmissionPlan, Emission)>,
 ) -> Result<RateOutcome> {
     prepared.stats.fresh_structure_rescues = 1;
     let mut fresh_anchor = None;
@@ -1526,16 +1520,25 @@ fn search_frame_fresh_rescue(
     });
 
     let within_target = |bytes: u64| bytes <= target && target.saturating_sub(bytes) <= slack;
-    let mut selected = if rescue_bytes <= target {
+    let mut selected = if rescue_bytes <= target
+        && prior_feasible
+            .as_ref()
+            .is_none_or(|(_, _, prev)| rescue_bytes >= prev.sizing.total)
+    {
         Some((rescue_quantizer, rescue_plan, rescue_emission))
     } else {
         drop(rescue_plan);
         drop(rescue_emission);
-        None
+        prior_feasible
     };
+    let max_trace_prices = MAX_BOUNDED_EXACT_PRICES.min(
+        usize::try_from(request.budget.rate.max_prices)
+            .unwrap_or(MAX_BOUNDED_EXACT_PRICES)
+            .max(1),
+    );
     if !within_target(rescue_bytes)
         && prepared.stats.rescue_prices < MAX_FRESH_RESCUE_PRICES
-        && trace.len() < MAX_BOUNDED_EXACT_PRICES
+        && (trace.len() < max_trace_prices || selected.is_none())
     {
         let correction_target = target.saturating_sub(slack / 2);
         let prior_feasible_rung = trace
@@ -1568,12 +1571,21 @@ fn search_frame_fresh_rescue(
         prepared.stats.full_prices = prepared.stats.full_prices.saturating_add(1);
         prepared.stats.rescue_prices = 2;
         let correction_bytes = correction_emission.sizing.total;
-        trace.push(RateStep {
-            phase: RatePhase::Rescue,
-            quantizer: correction_quantizer,
-            bytes: correction_bytes,
-            feasible: correction_bytes <= target,
-        });
+        if trace.len() >= max_trace_prices
+            && let Some(idx) = trace
+                .iter()
+                .rposition(|step| step.phase == RatePhase::Rescue && !step.feasible)
+        {
+            trace.remove(idx);
+        }
+        if trace.len() < max_trace_prices {
+            trace.push(RateStep {
+                phase: RatePhase::Rescue,
+                quantizer: correction_quantizer,
+                bytes: correction_bytes,
+                feasible: correction_bytes <= target,
+            });
+        }
         if correction_bytes <= target
             && selected
                 .as_ref()
@@ -1679,7 +1691,7 @@ fn search_frame_two_anchor(
 
     let first_quantizer = QuantizerChoice::at(start, request.quant_lf)?;
     let (enable_cfl, reuse_entropy_model, final_entropy) = match request.rate_preset {
-        RateSearchPreset::Fast => (false, false, EntropySearch::FinalFast),
+        RateSearchPreset::Fast => (true, false, EntropySearch::FinalFast),
         RateSearchPreset::Balanced => (true, true, EntropySearch::Reuse),
         RateSearchPreset::Quality => {
             return Err(PolicyError::Unsupported {
@@ -1726,8 +1738,7 @@ fn search_frame_two_anchor(
     // anchor is kept, so the standing cells are untouched.
     let rebuild_structure = structure_is_stale(first_size.total, target_bytes);
     #[cfg(feature = "g5-bounded-entropy")]
-    let refresh_bounded_entropy = request.rate_preset == RateSearchPreset::Balanced
-        && target_bytes >= MIN_BOUNDED_ENTROPY_TARGET_BYTES;
+    let refresh_bounded_entropy = request.rate_preset == RateSearchPreset::Balanced;
     #[cfg(not(feature = "g5-bounded-entropy"))]
     let refresh_bounded_entropy = false;
     let mut second_captured = None;
@@ -1826,7 +1837,9 @@ fn search_frame_two_anchor(
         (second_quantizer.rung, second_size.total),
         prediction_target,
     ) else {
-        let rescue_entropy = if reuse_entropy_model {
+        let rescue_entropy = if refresh_bounded_entropy {
+            EntropySearch::BoundedFinal
+        } else if reuse_entropy_model {
             EntropySearch::Full
         } else {
             final_entropy
@@ -1842,6 +1855,7 @@ fn search_frame_two_anchor(
             second_quantizer.rung,
             enable_cfl,
             rescue_entropy,
+            None,
         );
     };
     let finalist_quantizer = QuantizerChoice::at(finalist_rung, request.quant_lf)?;
@@ -1916,10 +1930,17 @@ fn search_frame_two_anchor(
         let anchor = finalist_anchor.as_ref().ok_or(PolicyError::Unsupported {
             what: "an anchored finalist that failed to capture its structure",
         })?;
-        // The finalist is not the selected result on this branch. Drop its
-        // coefficient views before building the correction so that the same
-        // reusable arena can serve the final probe.
-        drop(finalist);
+        // Retain the closest feasible finalist so a fresh-structure rescue
+        // that overshoots can never discard a legal near-target stream and
+        // collapse to Rung::FLOOR.
+        let mut best_feasible: Option<(QuantizerChoice, ValidatedEmissionPlan, Emission)> =
+            if finalist_bytes <= target_bytes {
+                Some((finalist_quantizer, finalist, finalist_emission))
+            } else {
+                drop(finalist);
+                drop(finalist_emission);
+                None
+            };
         let mut previous = (finalist_quantizer.rung, finalist_bytes);
         let mut last: Option<(Rung, u64)> = None;
         let mut selected = None;
@@ -1979,6 +2000,13 @@ fn search_frame_two_anchor(
                 selected = Some((correction_quantizer, correction, correction_emission));
                 break;
             }
+            if correction_bytes <= target_bytes
+                && best_feasible
+                    .as_ref()
+                    .is_none_or(|(_, _, prev)| correction_bytes > prev.sizing.total)
+            {
+                best_feasible = Some((correction_quantizer, correction, correction_emission));
+            }
             last = Some(previous);
             previous = (correction_quantizer.rung, correction_bytes);
         }
@@ -1997,7 +2025,9 @@ fn search_frame_two_anchor(
                 )
                 .unwrap_or(previous.0),
             };
-            let rescue_entropy = if reuse_entropy_model {
+            let rescue_entropy = if refresh_bounded_entropy {
+                EntropySearch::BoundedFinal
+            } else if reuse_entropy_model {
                 EntropySearch::Full
             } else {
                 final_entropy
@@ -2013,6 +2043,7 @@ fn search_frame_two_anchor(
                 rescue_seed,
                 enable_cfl,
                 rescue_entropy,
+                best_feasible,
             );
         };
         selected

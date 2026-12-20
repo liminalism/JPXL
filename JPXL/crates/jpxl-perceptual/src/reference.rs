@@ -381,13 +381,7 @@ pub(crate) fn convert_planes_in_place(
         let b = planes.pop().unwrap_or(&mut []);
         let g = planes.pop().unwrap_or(&mut []);
         let r = planes.pop().unwrap_or(&mut []);
-        let mut x = vec![0.0f32; r.len()];
-        let mut y = vec![0.0f32; g.len()];
-        let mut bb = vec![0.0f32; b.len()];
-        color::planes_to_positive_xyb(r, g, b, &mut x, &mut y, &mut bb);
-        r.copy_from_slice(&x);
-        g.copy_from_slice(&y);
-        b.copy_from_slice(&bb);
+        color::planes_to_positive_xyb_in_place(r, g, b);
     });
 }
 

@@ -62,7 +62,8 @@ use jpxl_entropy::encode::{
 use crate::entropy::{TREE_CODE, pack_signed};
 use crate::error::{EncodeError, Result};
 use crate::modular::{
-    best_hybrid_config, best_hybrid_config_for_ctx, encode_ans_stream_lz77, seed_empty_contexts,
+    best_hybrid_config, best_hybrid_config_for_ctx, encode_ans_stream_lz77_with_census,
+    seed_empty_contexts,
 };
 
 /// 18181-1 H.2: `U32(0, 1, 2 + u(4), 18 + u(8))` for `nb_transforms`.
@@ -319,25 +320,32 @@ fn write_residual_payload(
         .map(|cl| best_hybrid_config_for_ctx(&cluster_census, cl).unwrap_or(shared_config))
         .collect();
 
-    let encode_plan = |plan: &EncoderPlan| -> Result<BitWriter> {
-        let mut recorder = TokenTapeRecorder::new(plan)?;
-        for (channel, ctxs) in coded.iter().zip(contexts) {
-            for (&value, &ctx) in channel.packed.iter().zip(ctxs) {
-                recorder.record(ctx as usize, value)?;
-            }
-        }
-        let tape = recorder.take_tape();
-        let mut counts = recorder.into_counts();
-        for slot in counts.iter_mut() {
-            if slot.iter().all(|&c| c == 0) {
-                if slot.is_empty() {
-                    slot.push(0);
-                }
-                if let Some(first) = slot.first_mut() {
-                    *first = 1;
+    let record_plan =
+        |plan: &EncoderPlan| -> Result<(jpxl_entropy::encode::TokenTape, Vec<Vec<u64>>)> {
+            let mut recorder = TokenTapeRecorder::new(plan)?;
+            for (channel, ctxs) in coded.iter().zip(contexts) {
+                for (&value, &ctx) in channel.packed.iter().zip(ctxs) {
+                    recorder.record(ctx as usize, value)?;
                 }
             }
-        }
+            let tape = recorder.take_tape();
+            let mut counts = recorder.into_counts();
+            for slot in counts.iter_mut() {
+                if slot.iter().all(|&c| c == 0) {
+                    if slot.is_empty() {
+                        slot.push(0);
+                    }
+                    if let Some(first) = slot.first_mut() {
+                        *first = 1;
+                    }
+                }
+            }
+            Ok((tape, counts))
+        };
+    let emit_recorded = |plan: &EncoderPlan,
+                         tape: &jpxl_entropy::encode::TokenTape,
+                         counts: Vec<Vec<u64>>|
+     -> Result<BitWriter> {
         let tables = EntropyTables::build_from_token_counts(plan, counts)?;
         let mut scratch = BitWriter::new();
         tables.write_bundle(&mut scratch)?;
@@ -346,7 +354,15 @@ fn write_residual_payload(
     };
 
     let ans_identity = EncoderPlan::identity(num_contexts, CodingMode::Ans, shared_config)?;
-    let mut best = encode_plan(&ans_identity)?;
+    let (id_tape, id_counts) = record_plan(&ans_identity)?;
+    let try_prefix = total < PREFIX_TRIAL_MAX_SYMBOLS;
+    let cluster_is_identity = num_clusters == num_contexts
+        && cluster_map
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| usize::from(c) == i)
+        && per_cluster_configs.iter().all(|&cfg| cfg == shared_config);
+    let mut best = emit_recorded(&ans_identity, &id_tape, id_counts.clone())?;
 
     if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
         let form = ContextMapForm::Auto;
@@ -358,32 +374,55 @@ fn write_residual_payload(
             log_alphabet_size: None,
             lz77: None,
         };
-        if let Ok(cand) = encode_plan(&clustered_ans)
-            && cand.bit_len() < best.bit_len()
-        {
-            best = cand;
-        }
-        if total < PREFIX_TRIAL_MAX_SYMBOLS {
-            let clustered_prefix = EncoderPlan {
-                mode: CodingMode::Prefix,
-                context_map: cmap,
-                context_map_form: form,
-                configs: per_cluster_configs,
-                log_alphabet_size: None,
-                lz77: None,
-            };
-            if let Ok(cand) = encode_plan(&clustered_prefix)
+        if cluster_is_identity {
+            if let Ok(cand) = emit_recorded(&clustered_ans, &id_tape, id_counts.clone())
                 && cand.bit_len() < best.bit_len()
             {
                 best = cand;
             }
+            if try_prefix {
+                let clustered_prefix = EncoderPlan {
+                    mode: CodingMode::Prefix,
+                    context_map: cmap,
+                    context_map_form: form,
+                    configs: per_cluster_configs,
+                    log_alphabet_size: None,
+                    lz77: None,
+                };
+                if let Ok(cand) = emit_recorded(&clustered_prefix, &id_tape, id_counts.clone())
+                    && cand.bit_len() < best.bit_len()
+                {
+                    best = cand;
+                }
+            }
+        } else if let Ok((cl_tape, cl_counts)) = record_plan(&clustered_ans) {
+            if let Ok(cand) = emit_recorded(&clustered_ans, &cl_tape, cl_counts.clone())
+                && cand.bit_len() < best.bit_len()
+            {
+                best = cand;
+            }
+            if try_prefix {
+                let clustered_prefix = EncoderPlan {
+                    mode: CodingMode::Prefix,
+                    context_map: cmap,
+                    context_map_form: form,
+                    configs: per_cluster_configs,
+                    log_alphabet_size: None,
+                    lz77: None,
+                };
+                if let Ok(cand) = emit_recorded(&clustered_prefix, &cl_tape, cl_counts)
+                    && cand.bit_len() < best.bit_len()
+                {
+                    best = cand;
+                }
+            }
         }
     }
 
-    if total < PREFIX_TRIAL_MAX_SYMBOLS {
+    if try_prefix {
         let prefix_identity =
             EncoderPlan::identity(num_contexts, CodingMode::Prefix, shared_config)?;
-        if let Ok(prefix) = encode_plan(&prefix_identity)
+        if let Ok(prefix) = emit_recorded(&prefix_identity, &id_tape, id_counts)
             && prefix.bit_len() < best.bit_len()
         {
             best = prefix;
@@ -405,8 +444,13 @@ fn write_residual_payload(
                     events.push((ctx as usize, value));
                 }
             }
-            if let Ok(lz_w) = encode_ans_stream_lz77(num_contexts, &events, dist_multiplier)
-                && lz_w.bit_len() < best.bit_len()
+            if let Ok(lz_w) = encode_ans_stream_lz77_with_census(
+                num_contexts,
+                &events,
+                dist_multiplier,
+                &census,
+                shared_config,
+            ) && lz_w.bit_len() < best.bit_len()
             {
                 best = lz_w;
             }
@@ -455,6 +499,11 @@ fn cluster_control_contexts(census: &TokenCensus, num_contexts: usize) -> (Vec<u
             .map(|&c| -(c as f64) * (c as f64 / tf).log2())
             .sum()
     };
+    let mut costs: Vec<f64> = hists
+        .iter()
+        .zip(totals.iter())
+        .map(|(h, &t)| shannon(h, t))
+        .collect();
     let mut alive: Vec<bool> = vec![true; num_contexts];
     let mut parent: Vec<usize> = (0..num_contexts).collect();
     loop {
@@ -463,18 +512,18 @@ fn cluster_control_contexts(census: &TokenCensus, num_contexts: usize) -> (Vec<u
             if !alive.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let (Some(hi), Some(&ti)) = (hists.get(i), totals.get(i)) else {
+            let (Some(hi), Some(&ti), Some(&ci)) = (hists.get(i), totals.get(i), costs.get(i))
+            else {
                 continue;
             };
-            let ci = shannon(hi, ti);
             for j in (i + 1)..num_contexts {
                 if !alive.get(j).copied().unwrap_or(false) {
                     continue;
                 }
-                let (Some(hj), Some(&tj)) = (hists.get(j), totals.get(j)) else {
+                let (Some(hj), Some(&tj), Some(&cj)) = (hists.get(j), totals.get(j), costs.get(j))
+                else {
                     continue;
                 };
-                let cj = shannon(hj, tj);
                 let mut merged = [0u64; 32];
                 for ((m, &a), &b) in merged.iter_mut().zip(hi.iter()).zip(hj.iter()) {
                     *m = a + b;
@@ -496,6 +545,10 @@ fn cluster_control_contexts(census: &TokenCensus, num_contexts: usize) -> (Vec<u
             }
             if let Some(ti) = totals.get_mut(i) {
                 *ti += tj;
+            }
+            if let (Some(hi), Some(&ti), Some(ci)) = (hists.get(i), totals.get(i), costs.get_mut(i))
+            {
+                *ci = shannon(hi, ti);
             }
         }
         if let Some(aj) = alive.get_mut(j) {

@@ -37,6 +37,17 @@ pub(crate) fn zeroed_in_place(buf: &mut Vec<f32>, len: usize) {
     }
 }
 
+/// Shapes `buf` to `len` elements without zeroing already-allocated elements,
+/// for callers that overwrite every sample before any is read.
+pub(crate) fn shaped_in_place(buf: &mut Vec<f32>, len: usize) {
+    if buf.capacity() < len {
+        *buf = vec![0.0; len];
+    } else {
+        buf.truncate(len);
+        buf.resize(len, 0.0);
+    }
+}
+
 /// Byte-free view of one band of a read-only plane.
 pub(crate) fn band_of(plane: &[f32], band: usize, band_len: usize) -> &[f32] {
     let start = band.saturating_mul(band_len).min(plane.len());

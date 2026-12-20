@@ -1596,8 +1596,11 @@ pub fn census_pass_with_executor(
         }
         Ok::<_, EncodeError>(census)
     })?;
-    let mut census = CensusSink::new(contexts);
-    for part in parts {
+    let mut parts_iter = parts.into_iter();
+    let mut census = parts_iter
+        .next()
+        .unwrap_or_else(|| CensusSink::new(contexts));
+    for part in parts_iter {
         if !census.merge_from(part) {
             return Err(EncodeError::unsupported(
                 "pass-group censuses with different context counts",

@@ -29,7 +29,7 @@ use crate::dist::MAX_CLUSTERS;
 use crate::error::{Result, encode_error};
 use crate::hybrid::{HybridUintConfig, bit_width};
 
-use super::stream::{CodingMode, EncoderPlan, EntropyTables, SymbolEncoder, TokenCensus};
+use super::stream::{CodingMode, EncoderPlan, EntropyTables, SymbolEncoder};
 
 /// Which C.2.2 encoding to use for a context map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,24 +155,26 @@ impl ContextMap {
             ContextMapForm::Simple => self.write_simple(w),
             ContextMapForm::Nested { use_mtf } => self.write_nested(w, use_mtf),
             ContextMapForm::Auto => {
-                let mut best: Option<(ContextMapForm, u64)> = None;
+                let mut best: Option<BitWriter> = None;
                 for candidate in [
                     ContextMapForm::Simple,
                     ContextMapForm::Nested { use_mtf: false },
                     ContextMapForm::Nested { use_mtf: true },
                 ] {
                     let mut probe = BitWriter::new();
-                    if self.write(&mut probe, candidate).is_ok() {
-                        let len = probe.bit_len();
-                        if best.is_none_or(|(_, best_len)| len < best_len) {
-                            best = Some((candidate, len));
-                        }
+                    if self.write(&mut probe, candidate).is_ok()
+                        && best
+                            .as_ref()
+                            .is_none_or(|best_w| probe.bit_len() < best_w.bit_len())
+                    {
+                        best = Some(probe);
                     }
                 }
-                let (candidate, _) = best.ok_or_else(|| {
+                let best = best.ok_or_else(|| {
                     encode_error!("C.2.2: no encoding can express this context map")
                 })?;
-                self.write(w, candidate)
+                w.append_writer(&best)?;
+                Ok(())
             }
         }
     }
@@ -215,41 +217,45 @@ impl ContextMap {
         // token, so the nested stream carries no raw extra bits at all.
         let config = HybridUintConfig::new(log_alphabet_size, 0, 0)?;
 
-        let mut census = TokenCensus::new(1)?;
+        let mut token_counts = vec![0u64; usize::from(max) + 1];
         for &value in &values {
-            census.record(0, u32::from(value))?;
+            if let Some(slot) = token_counts.get_mut(usize::from(value)) {
+                *slot = slot.saturating_add(1);
+            }
         }
 
-        // Both backends are legal here; take whichever is shorter.
-        let mut best: Option<(CodingMode, u64)> = None;
+        // Both backends are legal here; take whichever is shorter and append
+        // the winning buffer directly without re-encoding it.
+        let mut best: Option<BitWriter> = None;
         for mode in [CodingMode::Ans, CodingMode::Prefix] {
             let mut probe = BitWriter::new();
             if write_nested_payload(
                 &mut probe,
-                &census,
+                &token_counts,
                 &values,
                 mode,
                 config,
                 log_alphabet_size,
             )
             .is_ok()
+                && best
+                    .as_ref()
+                    .is_none_or(|best_w| probe.bit_len() < best_w.bit_len())
             {
-                let len = probe.bit_len();
-                if best.is_none_or(|(_, best_len)| len < best_len) {
-                    best = Some((mode, len));
-                }
+                best = Some(probe);
             }
         }
-        let (mode, _) =
+        let best =
             best.ok_or_else(|| encode_error!("C.2.2: the nested distribution cannot be encoded"))?;
-        write_nested_payload(w, &census, &values, mode, config, log_alphabet_size)
+        w.append_writer(&best)?;
+        Ok(())
     }
 }
 
 /// Writes the nested bundle and its symbols (the recursive half of C.2.2).
 fn write_nested_payload(
     w: &mut BitWriter,
-    census: &TokenCensus,
+    token_counts: &[u64],
     values: &[u8],
     mode: CodingMode,
     config: HybridUintConfig,
@@ -266,7 +272,7 @@ fn write_nested_payload(
         },
         lz77: None,
     };
-    let tables = EntropyTables::build(&plan, census)?;
+    let tables = EntropyTables::build_from_token_counts(&plan, vec![token_counts.to_vec()])?;
     tables.write_bundle(w)?;
     let mut encoder = SymbolEncoder::new(&tables);
     for &value in values {
@@ -284,14 +290,16 @@ pub fn move_to_front(values: &mut [u8]) {
         *slot = u8::try_from(i).unwrap_or(u8::MAX);
     }
     for entry in values.iter_mut() {
+        if *entry == table[0] {
+            *entry = 0;
+            continue;
+        }
         let Some(index) = table.iter().position(|&t| t == *entry) else {
             continue;
         };
         // `index` is a position in a 256-entry table.
         *entry = u8::try_from(index).unwrap_or(u8::MAX);
-        if index != 0
-            && let Some(prefix) = table.get_mut(..=index)
-        {
+        if let Some(prefix) = table.get_mut(..=index) {
             prefix.rotate_right(1);
         }
     }

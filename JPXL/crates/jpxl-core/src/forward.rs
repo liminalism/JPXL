@@ -63,7 +63,7 @@
 // rather than a defence.
 #![allow(clippy::indexing_slicing)]
 
-use crate::dct::{MAX_TRANSFORM_SIZE, coeff_dims, dct_2d_in_place, idct_2d_in_place};
+use crate::dct::{MAX_TRANSFORM_SIZE, coeff_dims, dct_2d_in_place, dct_2d_into, idct_2d_in_place};
 use crate::varblock::{AFV_BASIS, CoeffMatrix, SampleBlock, TransformType, scale_f};
 
 // ---------------------------------------------------------------------------
@@ -122,6 +122,11 @@ impl<'a> Grid<'a> {
             &[]
         }
     }
+
+    /// The entire window as one contiguous slice when tightly packed (`stride == cols`).
+    fn as_contiguous_slice(&self) -> Option<&[f32]> {
+        (self.stride == self.cols).then(|| &self.data[..self.rows * self.cols])
+    }
 }
 
 /// The mutable twin of [`Grid`].
@@ -173,6 +178,11 @@ impl<'a> GridMut<'a> {
                 self.data[y * self.stride + x] = value;
             }
         }
+    }
+
+    /// The entire window as one contiguous mutable slice when tightly packed (`stride == cols`).
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [f32]> {
+        (self.stride == self.cols).then(|| &mut self.data[..self.rows * self.cols])
     }
 }
 
@@ -467,6 +477,13 @@ fn forward_dct_rc(
         return;
     }
     let (work, tmp) = scratch.pair();
+    if let (Some(src), Some(dst)) = (
+        samples.0.as_contiguous_slice(),
+        coeffs.0.as_contiguous_slice_mut(),
+    ) {
+        dct_2d_into(src, rows, cols, dst, tmp);
+        return;
+    }
     for (y, dst) in work.chunks_exact_mut(cols).take(rows).enumerate() {
         dst.copy_from_slice(samples.row(y));
     }

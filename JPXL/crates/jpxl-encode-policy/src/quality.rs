@@ -1778,7 +1778,7 @@ fn price_pixels(
 /// planner reads, and the finalist entropy tier the emission trains.
 fn planning_tiers(preset: RateSearchPreset) -> (bool, EntropySearch, EntropySearch) {
     match preset {
-        RateSearchPreset::Fast => (false, EntropySearch::Fast, EntropySearch::FinalFast),
+        RateSearchPreset::Fast => (true, EntropySearch::Fast, EntropySearch::FinalFast),
         RateSearchPreset::Balanced => {
             #[cfg(feature = "g5-bounded-entropy")]
             let finalist = EntropySearch::BoundedFinal;

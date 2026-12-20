@@ -1,0 +1,9 @@
+sample,q,direction,moves,saved,estimated_gain,gained,lost
+fit,75,coarser,22,19,5.529213103681189,7,2
+fit,85,coarser,7,-1,1.8893849206349207,1,0
+fit,85,finer,7,2,1.2896825396825398,1,0
+fit,90,finer,12,5,3.9047619047619047,4,3
+screen,75,coarser,4,4,0.800405268490375,0,0
+screen,85,coarser,1,1,0.18601190476190477,0,0
+screen,85,finer,6,3,1.0873015873015874,1,0
+screen,90,finer,6,5,2.111111111111111,3,0

@@ -683,6 +683,86 @@ pub fn plan_for(
         });
     }
 
+    if options.palette_fast && budget.try_palette && matches!(planes.len(), 1 | 3 | 4) {
+        let num_c = planes.len();
+        let workers = options.resources.workers_for(usize::MAX);
+        let max_pal_colours = budget.max_palette_colours;
+        let exact_cand = modular::try_exact_palette_up_to(
+            width,
+            height,
+            planes,
+            0,
+            num_c,
+            max_pal_colours,
+            budget.sort_palette,
+        )?
+        .map(|fwd| {
+            let tree = build_palette_ma_tree(&fwd);
+            (fwd, tree)
+        });
+        let delta_cand = if budget.sort_palette && num_c >= 3 {
+            let inferred_bps = if planes
+                .iter()
+                .flat_map(|p| p.iter().step_by(16))
+                .any(|&v| v > 255)
+            {
+                16
+            } else {
+                8
+            };
+            modular::try_delta_palette(
+                width,
+                height,
+                planes,
+                0,
+                num_c,
+                inferred_bps,
+                max_pal_colours.min(1024),
+            )?
+            .map(|dfwd| {
+                let dtree = build_palette_ma_tree(&dfwd);
+                (dfwd, dtree)
+            })
+        } else {
+            None
+        };
+        let winning_pal = match (exact_cand, delta_cand) {
+            (Some((ef, et)), Some((df, dt))) => {
+                let esrc = modular::ModularSource::from_palette(ef.clone(), et.clone(), false);
+                let dsrc = modular::ModularSource::from_palette(df.clone(), dt.clone(), false);
+                let stride = effective_cheap_stride(
+                    budget.cheap_sample_budget,
+                    budget.cheap_row_stride,
+                    width,
+                    height,
+                    1,
+                );
+                let e_est = modular::estimate_residual_bits_sampled_with(&esrc, stride, workers)?;
+                let d_est = modular::estimate_residual_bits_sampled_with(&dsrc, stride, workers)?;
+                if d_est < e_est {
+                    Some((df, dt))
+                } else {
+                    Some((ef, et))
+                }
+            }
+            (Some(e), None) => Some(e),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
+        if let Some((fwd, tree)) = winning_pal {
+            return validate_with_rct_type(
+                LosslessPlan {
+                    group_size_shift,
+                    rct: false,
+                    palette: Some(fwd),
+                    squeeze: false,
+                    tree,
+                },
+                modular::RCT_TYPE_YCOCG,
+            );
+        }
+    }
+
     plan_by_full_search(
         width,
         height,
@@ -1815,7 +1895,15 @@ fn build_palette_ma_tree(fwd: &PaletteForward) -> MaTree {
     };
     let mut best_idx_pred = Predictor::Zero;
     let mut best_bits = f64::INFINITY;
-    for &pred in &[Predictor::Zero, Predictor::Select, Predictor::West] {
+    // For compact palettes (`<= 512` entries, including all routed text/UI
+    // candidates), `Predictor::Zero` preserves exact 2D LZ77 glyph/motif
+    // copies across scanlines instead of breaking them on neighboring pixels.
+    let candidates: &[Predictor] = if fwd.params.nb_colours <= 512 {
+        &[Predictor::Zero]
+    } else {
+        &[Predictor::Zero, Predictor::Select, Predictor::West]
+    };
+    for &pred in candidates {
         let mut bins = [0u64; 32];
         let mut extra = 0.0f64;
         let mut total = 0u64;

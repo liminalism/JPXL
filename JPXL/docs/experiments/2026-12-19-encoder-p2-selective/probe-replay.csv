@@ -1,0 +1,13 @@
+effort,arm,corrections,one,lost,gained,full,plans_min
+fast,p1,0,32,0,0,269,269
+fast,post,118,76,13,57,203,321
+fast,safe,63,60,7,35,229,292
+fast,no_cost,31,49,2,19,243,274
+fast,no_uncertainty,63,60,7,35,229,292
+fast,correct,27,48,2,18,245,272
+balanced,p1,0,47,0,0,286,286
+balanced,post,98,54,18,25,263,361
+balanced,safe,39,52,8,13,275,314
+balanced,no_cost,22,46,5,4,282,304
+balanced,no_uncertainty,7,40,7,0,297,304
+balanced,correct,4,43,4,0,293,297

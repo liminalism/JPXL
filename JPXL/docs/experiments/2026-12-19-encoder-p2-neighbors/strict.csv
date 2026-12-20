@@ -1,0 +1,13 @@
+panel,requests,fewer,new_one
+all,189,15,8
+small,168,15,8
+small_Q75,56,8,4
+small_Q85,56,5,2
+small_Q90,56,2,2
+large,21,0,0
+large_Q75,7,0,0
+large_Q85,7,0,0
+large_Q90,7,0,0
+Q75,63,8,4
+Q85,63,5,2
+Q90,63,2,2

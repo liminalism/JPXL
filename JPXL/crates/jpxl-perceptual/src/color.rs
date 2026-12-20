@@ -125,7 +125,132 @@ fn planes_to_positive_xyb_avx2(
     planes_to_positive_xyb_impl(r, g, b, x, y, bb);
 }
 
+/// Exact integer division `bits / 3` using 128-bit multiply-high, avoiding
+/// hardware `div` latency inside the per-pixel cube-root seed.
 #[inline(always)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "bits / 3 fits in u64 for every u64 input"
+)]
+const fn div3_u64(bits: u64) -> u64 {
+    ((bits as u128).wrapping_mul(0xAAAA_AAAA_AAAA_AAAB_u128) >> 65) as u64
+}
+
+/// Four-lane cube root with arithmetic bit-identical to [`reproducible_cbrt`],
+/// structured so the four `f64` Newton steps vectorise to 256-bit AVX2.
+#[inline(always)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    reason = "fixed 4-lane arrays indexed by 0..4; final f64->f32 rounding is the contract"
+)]
+fn reproducible_cbrt_4(values: [f32; 4]) -> [f32; 4] {
+    let mut a = [0.0f64; 4];
+    let mut y = [0.0f64; 4];
+    for i in 0..4 {
+        let ai = f64::from(values[i]).abs();
+        a[i] = ai;
+        y[i] = f64::from_bits(div3_u64(ai.to_bits()) + (0x2A9F_7893_u64 << 32));
+    }
+    for _ in 0..4 {
+        for i in 0..4 {
+            let yi = y[i];
+            let y2 = yi * yi;
+            y[i] = yi - (y2 * yi - a[i]) / (3.0 * y2);
+        }
+    }
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let v = values[i];
+        let root = y[i] as f32;
+        let signed = if f64::from(v) < 0.0 { -root } else { root };
+        out[i] = if v == 0.0 || !v.is_finite() {
+            v
+        } else {
+            signed
+        };
+    }
+    out
+}
+
+/// Converts three linear-RGB planes into three positive-XYB planes in place,
+/// avoiding temporary band buffers. Bit-identical to [`planes_to_positive_xyb`].
+#[cfg(feature = "evaluator")]
+pub fn planes_to_positive_xyb_in_place(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_avx2() {
+        // SAFETY: `planes_to_positive_xyb_in_place_avx2` only requires AVX2,
+        // which `has_avx2` has just confirmed.
+        #[allow(unsafe_code)]
+        unsafe {
+            planes_to_positive_xyb_in_place_avx2(r, g, b);
+        }
+        return;
+    }
+    planes_to_positive_xyb_in_place_impl(r, g, b);
+}
+
+#[cfg(all(feature = "evaluator", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+fn planes_to_positive_xyb_in_place_avx2(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    planes_to_positive_xyb_in_place_impl(r, g, b);
+}
+
+#[cfg(feature = "evaluator")]
+#[inline(always)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "loop slices are bounded by `whole <= min(r,g,b)` and fixed 4-lane arrays"
+)]
+fn planes_to_positive_xyb_in_place_impl(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    let n = r.len().min(g.len()).min(b.len());
+    let whole = n - n % 4;
+    let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
+    let mut i = 0usize;
+    while i < whole {
+        let mut lm = [0.0f32; 4];
+        let mut mm_ = [0.0f32; 4];
+        let mut sm = [0.0f32; 4];
+        for lane in 0..4 {
+            let rv = r[i + lane];
+            let gv = g[i + lane];
+            let bv = b[i + lane];
+            lm[lane] = ml[0] * rv + ml[1] * gv + ml[2] * bv + OPSIN_BIAS;
+            mm_[lane] = mm[0] * rv + mm[1] * gv + mm[2] * bv + OPSIN_BIAS;
+            sm[lane] = ms[0] * rv + ms[1] * gv + ms[2] * bv + OPSIN_BIAS;
+        }
+        let lc = reproducible_cbrt_4(lm);
+        let mc = reproducible_cbrt_4(mm_);
+        let sc = reproducible_cbrt_4(sm);
+        for lane in 0..4 {
+            let lg = lc[lane] - OPSIN_BIAS_CBRT;
+            let mg = mc[lane] - OPSIN_BIAS_CBRT;
+            let sg = sc[lane] - OPSIN_BIAS_CBRT;
+            let xv = 0.5 * (lg - mg);
+            let yv = 0.5 * (lg + mg);
+            r[i + lane] = xv * 14.0 + 0.42;
+            g[i + lane] = yv + 0.01;
+            b[i + lane] = (sg - yv) + 0.55;
+        }
+        i += 4;
+    }
+    for ((rp, gp), bp) in r[whole..n]
+        .iter_mut()
+        .zip(&mut g[whole..n])
+        .zip(&mut b[whole..n])
+    {
+        let [px, py, pb] = linear_srgb_to_positive_xyb([*rp, *gp, *bp]);
+        *rp = px;
+        *gp = py;
+        *bp = pb;
+    }
+}
+
+#[inline(always)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "loop slices are bounded by `whole <= min(all 6 planes)` and fixed 4-lane arrays"
+)]
 fn planes_to_positive_xyb_impl(
     r: &[f32],
     g: &[f32],
@@ -134,13 +259,50 @@ fn planes_to_positive_xyb_impl(
     y: &mut [f32],
     bb: &mut [f32],
 ) {
-    for (((((&r, &g), &b), x), y), bb) in r
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(x.len())
+        .min(y.len())
+        .min(bb.len());
+    let whole = n - n % 4;
+    let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
+    let mut i = 0usize;
+    while i < whole {
+        let mut lm = [0.0f32; 4];
+        let mut mm_ = [0.0f32; 4];
+        let mut sm = [0.0f32; 4];
+        for lane in 0..4 {
+            let rv = r[i + lane];
+            let gv = g[i + lane];
+            let bv = b[i + lane];
+            lm[lane] = ml[0] * rv + ml[1] * gv + ml[2] * bv + OPSIN_BIAS;
+            mm_[lane] = mm[0] * rv + mm[1] * gv + mm[2] * bv + OPSIN_BIAS;
+            sm[lane] = ms[0] * rv + ms[1] * gv + ms[2] * bv + OPSIN_BIAS;
+        }
+        let lc = reproducible_cbrt_4(lm);
+        let mc = reproducible_cbrt_4(mm_);
+        let sc = reproducible_cbrt_4(sm);
+        for lane in 0..4 {
+            let lg = lc[lane] - OPSIN_BIAS_CBRT;
+            let mg = mc[lane] - OPSIN_BIAS_CBRT;
+            let sg = sc[lane] - OPSIN_BIAS_CBRT;
+            let xv = 0.5 * (lg - mg);
+            let yv = 0.5 * (lg + mg);
+            x[i + lane] = xv * 14.0 + 0.42;
+            y[i + lane] = yv + 0.01;
+            bb[i + lane] = (sg - yv) + 0.55;
+        }
+        i += 4;
+    }
+    for (((((&r, &g), &b), x), y), bb) in r[whole..n]
         .iter()
-        .zip(g)
-        .zip(b)
-        .zip(x.iter_mut())
-        .zip(y.iter_mut())
-        .zip(bb.iter_mut())
+        .zip(&g[whole..n])
+        .zip(&b[whole..n])
+        .zip(&mut x[whole..n])
+        .zip(&mut y[whole..n])
+        .zip(&mut bb[whole..n])
     {
         let [px, py, pb] = linear_srgb_to_positive_xyb([r, g, b]);
         *x = px;
@@ -183,5 +345,61 @@ mod tests {
             (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) && (0.0..=1.0).contains(&b),
             "{x} {y} {b}"
         );
+    }
+
+    #[test]
+    fn four_lane_and_in_place_xyb_match_scalar_bit_for_bit() {
+        let vals = [
+            0.0f32,
+            -0.0,
+            1e-38,
+            1e-6,
+            0.003_793_073_4,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+            2.5,
+            -0.5,
+            f32::INFINITY,
+        ];
+        let n = 103usize;
+        let pick = |idx: usize| vals.get(idx % vals.len()).copied().unwrap_or(0.0);
+        let r: Vec<f32> = (0..n).map(pick).collect();
+        let g: Vec<f32> = (0..n).map(|i| pick(i * 3 + 1)).collect();
+        let b: Vec<f32> = (0..n).map(|i| pick(i * 7 + 2)).collect();
+        let mut x = vec![0.0f32; n];
+        let mut y = vec![0.0f32; n];
+        let mut bb = vec![0.0f32; n];
+        planes_to_positive_xyb(&r, &g, &b, &mut x, &mut y, &mut bb);
+        for (i, (((&rv, &gv), &bv), ((&xv, &yv), &bbv))) in r
+            .iter()
+            .zip(&g)
+            .zip(&b)
+            .zip(x.iter().zip(&y).zip(&bb))
+            .enumerate()
+        {
+            let [sx, sy, sb] = linear_srgb_to_positive_xyb([rv, gv, bv]);
+            assert_eq!(xv.to_bits(), sx.to_bits(), "x[{i}]");
+            assert_eq!(yv.to_bits(), sy.to_bits(), "y[{i}]");
+            assert_eq!(bbv.to_bits(), sb.to_bits(), "b[{i}]");
+        }
+        #[cfg(feature = "evaluator")]
+        {
+            let (mut ir, mut ig, mut ib) = (r, g, b);
+            planes_to_positive_xyb_in_place(&mut ir, &mut ig, &mut ib);
+            for (i, (((&ix, &iy), &ibv), ((&xv, &yv), &bbv))) in ir
+                .iter()
+                .zip(&ig)
+                .zip(&ib)
+                .zip(x.iter().zip(&y).zip(&bb))
+                .enumerate()
+            {
+                assert_eq!(ix.to_bits(), xv.to_bits(), "in_place x[{i}]");
+                assert_eq!(iy.to_bits(), yv.to_bits(), "in_place y[{i}]");
+                assert_eq!(ibv.to_bits(), bbv.to_bits(), "in_place b[{i}]");
+            }
+        }
     }
 }

@@ -101,7 +101,7 @@ impl<'e> PlanRenderEvaluator<'e> {
     ) -> Result<Self, EvaluatorError> {
         let lut: [f32; 256] =
             core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
-        let planes = deinterleave(rgb.chunks_exact(3), |v| {
+        let planes = deinterleave_rgb_with(width, rgb, executor, |v| {
             lut.get(usize::from(v)).copied().unwrap_or(0.0)
         });
         Self::from_linear_planes(width, height, planes, 8, executor)
@@ -120,14 +120,18 @@ impl<'e> PlanRenderEvaluator<'e> {
         bits_per_sample: u32,
         executor: &'e EncodeExecutor,
     ) -> Result<Self, EvaluatorError> {
-        let max = f32::from(u16::MAX).min(((1u32 << bits_per_sample.clamp(1, 16)) - 1) as f32);
-        // The sample domain is u16, so the per-sample transfer function is a
-        // table of the same expression evaluated once per distinct value.
-        let lut: Vec<f32> = (0..=u32::from(u16::MAX))
+        let clamped_bits = bits_per_sample.clamp(1, 16);
+        let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+        // Evaluate the transfer curve once per representable value in the
+        // frame's depth (`1 << bits`), falling back to the exact formula for
+        // any out-of-range u16 sample.
+        let lut: Vec<f32> = (0..(1usize << clamped_bits))
             .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
             .collect();
-        let planes = deinterleave(rgb.chunks_exact(3), |v| {
-            lut.get(usize::from(v)).copied().unwrap_or(0.0)
+        let planes = deinterleave_rgb_with(width, rgb, executor, |v| {
+            lut.get(usize::from(v))
+                .copied()
+                .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
         });
         Self::from_linear_planes(width, height, planes, bits_per_sample, executor)
     }
@@ -191,10 +195,16 @@ impl<'e> PlanRenderEvaluator<'e> {
         premultiplied: bool,
         executor: &'e EncodeExecutor,
     ) -> Result<Self, EvaluatorError> {
-        let max = f32::from(u16::MAX).min(((1u32 << bits_per_sample.clamp(1, 16)) - 1) as f32);
-        let lut: Vec<f32> = (0..=u32::from(u16::MAX))
+        let clamped_bits = bits_per_sample.clamp(1, 16);
+        let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+        let lut: Vec<f32> = (0..(1usize << clamped_bits))
             .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
             .collect();
+        let lookup = |v: u16| -> f32 {
+            lut.get(usize::from(v))
+                .copied()
+                .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
+        };
         let pixels = rgba.len() / 4;
         let mut planes: [Vec<f32>; 3] = [
             Vec::with_capacity(pixels),
@@ -206,9 +216,9 @@ impl<'e> PlanRenderEvaluator<'e> {
             let [cr, cg, cb, ca] = *px else {
                 continue;
             };
-            planes[0].push(lut.get(usize::from(cr)).copied().unwrap_or(0.0));
-            planes[1].push(lut.get(usize::from(cg)).copied().unwrap_or(0.0));
-            planes[2].push(lut.get(usize::from(cb)).copied().unwrap_or(0.0));
+            planes[0].push(lookup(cr));
+            planes[1].push(lookup(cg));
+            planes[2].push(lookup(cb));
             alpha.push((f32::from(ca) / max).clamp(0.0, 1.0));
         }
         composite_over_checkerboard(width, &mut planes, &alpha, premultiplied);
@@ -322,7 +332,7 @@ impl<'e> PlanRenderEvaluator<'e> {
     ) -> Result<f64, MetricError> {
         let lut: [f32; 256] =
             core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
-        let planes = deinterleave(rgb.chunks_exact(3), |v| {
+        let planes = deinterleave_rgb_with(width, rgb, self.executor, |v| {
             lut.get(usize::from(v)).copied().unwrap_or(0.0)
         });
         let [r, g, b] = &planes;
@@ -624,21 +634,54 @@ fn composite_over_checkerboard(
     }
 }
 
-/// Splits interleaved RGB into three planes through `convert`.
-fn deinterleave<'a, T: Copy + 'a>(
-    pixels: impl Iterator<Item = &'a [T]>,
-    convert: impl Fn(T) -> f32,
+/// Splits interleaved 3-channel RGB into three planes through `convert`,
+/// banded across `executor`'s workers so large frames avoid a serial copy.
+fn deinterleave_rgb_with<T: Copy + Sync>(
+    width: u32,
+    rgb: &[T],
+    executor: &EncodeExecutor,
+    convert: impl Fn(T) -> f32 + Sync,
 ) -> [Vec<f32>; 3] {
-    let hint = pixels.size_hint().0;
-    let mut planes: [Vec<f32>; 3] = [
-        Vec::with_capacity(hint),
-        Vec::with_capacity(hint),
-        Vec::with_capacity(hint),
-    ];
-    for px in pixels {
-        for (plane, &v) in planes.iter_mut().zip(px) {
-            plane.push(convert(v));
-        }
+    let pixels = rgb.len() / 3;
+    let mut r = vec![0.0f32; pixels];
+    let mut g = vec![0.0f32; pixels];
+    let mut b = vec![0.0f32; pixels];
+    if pixels == 0 {
+        return [r, g, b];
     }
-    planes
+    let band_len = usize::try_from(width)
+        .unwrap_or(usize::MAX)
+        .max(1)
+        .saturating_mul(64);
+    let bands = crate::bands::mutable_bands(vec![&mut r, &mut g, &mut b], band_len);
+    let convert_ref = &convert;
+    let _ = executor.map_ordered(bands.len(), |index| {
+        if let Some(mut outs) = bands.take(index)
+            && outs.len() == 3
+        {
+            let bp = outs.pop().unwrap_or(&mut []);
+            let gp = outs.pop().unwrap_or(&mut []);
+            let rp = outs.pop().unwrap_or(&mut []);
+            let start = index.saturating_mul(band_len).saturating_mul(3);
+            let end = start
+                .saturating_add(rp.len().saturating_mul(3))
+                .min(rgb.len());
+            if let Some(src) = rgb.get(start..end) {
+                for (((px, rv), gv), bv) in src
+                    .chunks_exact(3)
+                    .zip(rp.iter_mut())
+                    .zip(gp.iter_mut())
+                    .zip(bp.iter_mut())
+                {
+                    if let [cr, cg, cb] = *px {
+                        *rv = convert_ref(cr);
+                        *gv = convert_ref(cg);
+                        *bv = convert_ref(cb);
+                    }
+                }
+            }
+        }
+        Ok::<(), core::convert::Infallible>(())
+    });
+    [r, g, b]
 }

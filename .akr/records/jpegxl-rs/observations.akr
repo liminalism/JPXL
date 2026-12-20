@@ -525,6 +525,332 @@ record jpegxl-rs.observation.donor-weight-wins-at-low-rate-and-fades-2026-08-12/
     ]
 }
 
+record jpegxl-rs.observation.enc-p2-balanced-replan-cost/1 : observation {
+    title "Price small-image replan corrections from the cached planner"
+    state verified
+    scope [ path "JPXL/crates/jpxl-encode-policy/src/lib.rs" ]
+    statement """
+        With the same cover, Balanced spent most small-image planning time rebuilding quantizers. Request-local table reuse and cover filtering cut median planning to 0.830 ms. Across 450 paired fitting steps the plan share of planning plus render and score fell from 45.0% to 12.8% on one high-memory Colab host. Earlier selective-correction experiments assumed a more expensive replan. Re-evaluate savings against this lower cost and verify independently before changing any first rung. No timing input to the encoder.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [ "JPXL/crates/jpxl-encode-policy/src/lib.rs" ]
+    supported_by [ @jpegxl-rs.evidence.enc-p2-replan-cost/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-correction-price-ties/1 : observation {
+    title "Predicted first-hit gain ties an independent Q85 miss to a one-probe win"
+    state verified
+    scope [ path "JPXL/crates/jpxl-encode-policy/src/quality.rs" ]
+    statement """
+        Two finer Balanced Q85 moves get identical gain 0.25 minus 5/63. One loses 0.2457 external points and crosses below 85. The other gains 0.2514 points and lands in one probe. Both score pairs reproduce on the same host. A uniform price cannot distinguish them. All 12 nonempty action sets at 12.8% or higher grew total bytes and mean family BD-rate on this screen. Model independent floor risk and byte change before treating a hit-rate improvement as evidence for promotion.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [ "JPXL/crates/jpxl-encode-policy/src/quality.rs" ]
+    supported_by [ @jpegxl-rs.evidence.enc-p2-reprice-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-exact-speed-passes/1 : observation {
+    title "Exact full-pipeline passes exceed P2 20% Q85 wall target with zero byte changes; keep LocalKey::with outside target_feature"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-cli/src/main.rs",
+        path "JPXL/crates/jpxl-core/src/restoration.rs",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/crates/jpxl-entropy/src/encode/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    statement """
+        Three bit-exact passes targeting lazy OrderTables, pre-tokenized entropy clustering, ContextMap winner retention, direct 8-bit CLI routing, depth-sized LUTs, zero-alloc LLF/scatter and restored 65536-bucket DepthClassifier, parallel deinterleave and in-place 4-lane XYB, split-tail cover parallelism with reused scratch, symmetric EPF tap-distance reuse (-54-60% distance math), O(1) single-symbol ANS tables with multiply-high reciprocal division, and shared TokenTape/census reuse in modular_out cut fitting Q85 wall by 29.0% Fast and 34.0% Balanced vs frozen P1 with zero changed hashes across 756 streams. Negative diagnostics also established two sharp compiler rules: placing LocalKey::with inside a #[target_feature(enable = "avx2,fma")] function silently strips target features inside the closure (falling back to libm fmaf in EPF for +19.4% large-image regression), so thread-local scratch must be borrowed outside the SIMD dispatcher; and fusing all three poles of blur::vertical_row broke LLVM auto-vectorization (+16%).
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-core/src/restoration.rs",
+        "JPXL/crates/jpxl-encode/src/vardct/walk.rs",
+        "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs",
+        "JPXL/crates/jpxl-encode-policy/src/entropy.rs",
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        "JPXL/crates/jpxl-entropy/src/encode/ans.rs",
+        "JPXL/crates/jpxl-entropy/src/encode/cluster.rs",
+        "JPXL/crates/jpxl-perceptual/src/blur.rs",
+        "JPXL/crates/jpxl-perceptual/src/color.rs",
+        "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    supported_by [
+        @jpegxl-rs.evidence.enc-p2-exact-speed-cost/1,
+        @jpegxl-rs.evidence.enc-p2-exact-speed-identity/1
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-finalist-vs-cap/1 : observation {
+    title "Fixed-cover winner replay isolates initial prediction error and exposes cap risk at the real seed"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    statement """
+        On 756 Fast and Balanced non-routed fitting requests, 499 of 569 fixed-control repeats became single-probe reproductions of the fixed winner. Of these, 487 also reproduced production. The 2.5-point cap suppressed 49 more at the known winner, but removing it at the actual prediction enlarged 25 of the 26 affected files. All 21 repeats remaining after widening had fixed winners beyond the ordinary band at the work cap. Strict one-probe results including the independent target reached 268 Fast and 299 Balanced out of 378 each with normal navigation. Measured Q85 time excludes obtaining the winner. Keep the cap and structure fallback while evaluating any deployable predictor. Independent Q95 drift persists even with the same decoded samples.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs"
+    ]
+    supported_by [
+        @jpegxl-rs.evidence.enc-p2-finalist-limits/1,
+        @jpegxl-rs.evidence.enc-p2-finalist-preservation/1,
+        @jpegxl-rs.evidence.enc-p2-finalist-replay/1
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-first-move-headroom/1 : observation {
+    title "Only one supported initial correction improved time, bytes and independent score"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    statement """
+        Forced and rescored every supported alternative for the small Balanced Q75/85/90 development screen. Only two of 32 matched or improved both bytes and independent quality above target. The Q85 case added a probe and took 49.05 ms longer. The Q75 case saved a probe, 135 bytes and 29.34 ms, but the external gain of 0.0138 was smaller than the score forecast error. A perfect selector limited to these moves could gain only one new one-probe success under the per-case preservation checks. Measure broader proposal coverage on fitting families before further selector tuning. This result is specific to this proposal and screen.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs"
+    ]
+    supported_by [
+        @jpegxl-rs.evidence.enc-p2-utility-screen/1,
+        @jpegxl-rs.evidence.enc-p2-utility-time/1
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-highq-guard/1 : observation {
+    title "High-Q disagreement survives self-decode parity and a bounded guard buys fewer misses with more bytes"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        path "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs",
+        path "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    statement """
+        JPXL re-decoding reproduced all Q95 in-loop scores within 0.0000005 points. On each preset the median difference between JPXL and djxl exports on the same scorer was 0.106. At identical djxl pixels the median scoring gap was 0.172/0.199, reaching 9.875/12.436 for the short family. Excluding that family and fitting nonnegative guards out of family reduced Fast/Balanced independent misses from 56/57 to 25/30 over six targets, with no new misses. Q95 median size rose 5.26%/5.44%, total probes increased by 30 each and median matched-score BD-rate grew 0.026%/0.018%. No promotion.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs",
+        "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    supported_by [
+        @jpegxl-rs.evidence.enc-p2-highq-gaps/1,
+        @jpegxl-rs.evidence.enc-p2-highq-guard/1
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-neighbor-headroom/1 : observation {
+    title "Eight fixed-cover starting offsets leave 126 Balanced repeats even with hindsight"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    statement """
+        Production and fixed zero reached 54/189 one-probe encodes on 63 fitting families at Q75, Q85 and Q90. Among 135 repeats, 88 had an internal one-probe alternative and 82 cleared the independent target. Only nine preserved size and independent SSIMULACRA 2 against production, also passing the fixed zero check. Each needed exactly one wider offset. Literal neighboring indices contributed none. Of 14 cases where distinct starts protected each constraint separately, 13 straddled consecutive sampled starts. Even perfect choice of these starts and success everywhere else can reach at most 576/702 against the 632 required. This bounds only the measured grid and controller. The paired time benefit was measured on hindsight-selected cases only.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs"
+    ]
+    supported_by [
+        @jpegxl-rs.evidence.enc-p2-neighbors-opportunity/1,
+        @jpegxl-rs.evidence.enc-p2-neighbors-quality/1
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-reference-score-drift/1 : observation {
+    title "P1 stream identity across Colab sessions did not ensure external score identity"
+    state verified
+    scope [ path "JPXL/tools/p0/run.py", path "JPXL/tools/p2/selective/**" ]
+    statement """
+        Identical P1 streams yielded different djxl output hashes in 261 of 286 replays with pinned binaries. All 256 independent score differences coincided with decoded-file changes. Three crossed targets, with a maximum absolute shift of 0.0849. The twelve within-host repeats matched. No particular hardware or algorithmic cause is established. Pair the control decode and score on the same host as the trial before interpreting sub-point gains.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [ "JPXL/tools/p0/run.py", "JPXL/tools/p2/selective/matched.py" ]
+    supported_by [ @jpegxl-rs.evidence.enc-p2-selective-drift/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-score-drift/1 : observation {
+    title "Independent quality misses mostly survive a decoder swap and the short pyramid can reverse the sign"
+    state verified
+    scope [ path "JPXL/crates/jpxl-perceptual/**" ]
+    statement """
+        Of 26 independent misses across 96 December requests, 25 still meet JPXL's floor on djxl pixels. The largest development deficits occur on the only 256×80 image. A controlled short-pyramid channel stride change alone moved its Q85 score from 85.824 to 65.585 against 65.566 independent, while synthetic pairs moved in the opposite direction. A fixed offset cannot fix both. This experiment identifies sensitivity, not the internals of the external scorer. Keep the published verifier and report both scores.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method command
+    watches [
+        "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs",
+        "JPXL/crates/jpxl-perceptual/src/reference.rs"
+    ]
+    supported_by [ @jpegxl-rs.evidence.enc-p2-calibration/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-selective-collection-cost/1 : observation {
+    title "Cheaper cached replans do not pay for selective correction across the eligible panel"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    statement """
+        A 12.8% charge raises Balanced development one-probe successes from 47 to 51 of 138. The gate pays for collection on 54 requests and moves only 17. The same diagnostic executable with and without the gate yields a median time ratio of 0.9687 on moved cases but 1.0024 across eligible cases. Versus production, Q85 is 1.1% slower. Charge feature collection on retained candidates separately from discarded plans when evaluating future corrections.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs"
+    ]
+    supported_by [ @jpegxl-rs.evidence.enc-p2-reprice-cost/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-short-image-scorer-bug/1 : observation {
+    title "Short-image 19.43-point scorer shortfall is a rust-av/ssimulacra2 v0.5.1 weight-index shift bug"
+    state verified
+    scope [ path "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs" ]
+    statement """
+        Code inspection of rust-av/ssimulacra2 v0.5.1 (src/lib.rs:458-468) root-caused the 19.43-point external shortfall on the 256x80 painting at Balanced Q85 (JPXL internal 85.853, JPXL on djxl pixels 85.824, rust-av 65.566). rust-av iterates channels outer and available scales inner while incrementing a flat WEIGHT[i] index sequentially; whenever min(width, height) <= 112 yields fewer than 6 pyramid scales (256x80 has 5), channels 1 and 2 index shifted WEIGHT slots. jpxl-perceptual/src/ssimulacra2.rs:403-417 uses fixed stride c * SCALES * 6 + target_scale * 6 and stays aligned. Normal-dimension Q95 gaps (0.17-3.1 pts on flat areas) match JPXL's f64 Gaussian recursion vs rust-av's f32 recursion ripple plus ~0.106 pt decode rounding. Metric contract remains unchanged.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method manual
+    watches [ "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs" ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p2-spatial-cost/1 : observation {
+    title "Accurate post-filter cores still cost too much and predict the winning scale too imprecisely"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        path "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs",
+        path "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    statement """
+        All 594 Q85 tile cores matched full-frame samples. Initial median absolute score errors were 0.986 Fast and 0.821 Balanced on fitting. The ordered second point in 619 moved cases failed to improve median scale error over the one-point prior. Small-image ranking took only 9–10 µs, but median one-point collection took 3.42/3.74 ms versus the 1.5 ms allowance. Only 8/6 of 99 new one-probe wins per preset met both controls and the independent floor. Overall Q85 time intervals included parity and Balanced independent misses rose. Retain production.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs",
+        "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    supported_by [
+        @jpegxl-rs.evidence.enc-p2-spatial-accuracy/1,
+        @jpegxl-rs.evidence.enc-p2-spatial-cores/1,
+        @jpegxl-rs.evidence.enc-p2-spatial-cost/1
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p3-pass4-cover-and-text-routing/1 : observation {
+    title "Pass 4 cover Parseval/rect fix and bitrate text/UI routing flip Balanced dev BD-rate to -8.69% at 0.303x P0 wall"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-cli/src/main.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/rate.rs",
+        path "JPXL/crates/jpxl/src/lib.rs"
+    ]
+    statement """
+        Pass 4 fixed three root causes behind Balanced's +5.75% dev-split BD-rate deficit vs cjxl e7 and the bitrate-mode text/UI outliers: (1) tile_cfl_region_8x8 passed intra-8x8 edge winners (Dct4x4/Dct2x2/Afv/Hornuss) into block_cost_bounded_ex with cells=64 Parseval scaling (4x-64x too large), forcing bogus rectangular/large merges on textured photos/paintings/botanicals; dropping rectangular transforms and Dct4x4, scaling Dct8x8's exact Parseval cost by the pixel-domain win ratio, gating intra-8x8 on a genuinely flat 4x4 quadrant (min_quad_var*255^2 <= 0.5, dynamic_range_y*255 >= 24.0, 15% R-D margin, >=8 blocks per LF group), and removing unused rectangular preallocation from PREALLOC_EXTENDED_FAMILIES cut Balanced dev-split BD-rate vs cjxl e7 across all 97 non-holdout lossy images (96 families, 0 failures, 0 overshoots, holdout sealed) from +5.75% (31/91 wins) to -8.69% (77/84 wins; botanical 35/35 -9.94%, painting 32/32 -9.89%, natural_photo 5/5 -4.61%, difficult_photo -5.43%) while cutting median wall to 0.303x vs P0; (2) rate.rs now refreshes bounded entropy below 4 KiB, retains the closest feasible finalist across correction/rescue so rescue cannot collapse to Rung::FLOOR, and uses BoundedFinal inside Balanced rescue; (3) Bitrate-mode text/UI Modular/palette routing (effort 5, [256, 64, 32, 16, 8] ladder, PlanRenderEvaluator arbitration, plus --threads and 8-bit direct routing in jpxl-cli) cut ui_patches to +0.78% Fast / -0.06% Balanced (beating cjxl e7), ui_code_dark to lossless at >=0.75 bpp, console to +14.26%/+11.43%, and edge_text_on_flat_1024 to +46.28%/+40.36% (remaining low-bpp gap isolated to colour_reduce quantization vs median-cut). Full tables in JPXL/docs/experiments/2026-12-20-encoder-p3-pass4-pass5/README.md.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        "JPXL/crates/jpxl-encode-policy/src/rate.rs",
+        "JPXL/crates/jpxl/src/lib.rs",
+        "JPXL/crates/jpxl-cli/src/main.rs"
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p3-pass6-dev-full-and-qguard/1 : observation {
+    title "Pass 6: Full 4-track dev-split verification (all 10 classes <=+5%), LZ77+Ward/Wu palette, Fast SQUARE+CfL, and high-Q floor guard"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/colour_reduce.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/rate.rs",
+        path "JPXL/crates/jpxl-encode/src/lib.rs",
+        path "JPXL/crates/jpxl-encode/src/lossless.rs",
+        path "JPXL/crates/jpxl-encode/src/modular/mod.rs",
+        path "JPXL/crates/jpxl/src/lib.rs",
+        path "JPXL/docs/experiments/2026-12-20-encoder-p3-pass6/README.md"
+    ]
+    statement """
+        Pass 6 verified all four dev-split tracks (97 dev lossy images; 20 holdout families strictly sealed; 2,522 encodes; 0 failures; 0 byte-cap overshoots) on Colab high-mem CPU (4 threads, binary sha256 b6be9643dadc7a8abe48fc53086f58f3b622314b0416aa540cd45710f3014d84). Changes: (1) deterministic i128 3D Ward/Wu variance-minimizing splits + 4 Y-sorted weighted Lloyd iterations + dominant-mode snapping in colour_reduce.rs; (2) group_size_shift=3 + EncodeOptions::palette_fast short-circuit + budget/score-bisected [4..512] text/UI ladders + tiny-image routing guard (pixels >= 4096 and >= 16*unique_colours); (3) Modular LZ77 HybridUintConfig(4,0,0) (max copy 1,048,578), 64K hash buckets, 256-row lookback, and Predictor::Zero on compact palettes <=512; (4) RateSearchPreset::Fast upgraded to SQUARE_TRANSFORMS (Dct8x8/16x16/32x32) + CfL; (5) smooth Q>80 SSIMULACRA2 high-Q floor guard (0 for Q<=80, +0.30 at Q85, +0.60 at Q90, +1.20 at Q95, capped at 99.5). Negative ablation: auto-enabling K.3 patches on TextUiLineArt VarDCT regressed Fast Quality and added 100-400ms overhead; not promoted. Results vs cjxl e7 on 97 dev images (0 holdout): b-fast -9.43% (78/81 wins, worst weave +3.15%, all 10 classes <=+5%), b-balanced -9.23% (79/81 wins, worst weave +1.86%, all 10 classes <=+5%), q-fast -10.60% base / -10.50% with qguard (92/94 and 91/94 wins, all 10 classes <=+5%), q-balanced -10.49% base / -10.50% with qguard (93/94 wins, all 10 classes strictly negative). P3 outliers: ui_patches -36.22% bpp / -41.73% quality; edge_text_on_flat_1024 -37.67% quality and strictly dominates cjxl e7 on bpp (lossless 118 KB at 1.0 bpp). Contract B Butteraugli improved vs P0 across all tracks. With the smooth Q>80 floor guard, independent Quality misses dropped -55.8% Fast (86->38, Q95 55->14) and -58.1% Balanced (93->39, Q95 56->13) at 0.998x/0.990x Q85 wall vs base p6. Mirrored ABBA large-anchor speed vs cjxl e7: 15.5 MP nat_arbeiterstadt 1.0 bpp 0.778x Fast (1.29x faster) / 0.829x Balanced (1.21x faster). Full tables in JPXL/docs/experiments/2026-12-20-encoder-p3-pass6/README.md; raw log in .agent/scratch/enc-p6/p6_dev_full.jsonl.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-encode-policy/src/colour_reduce.rs",
+        "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        "JPXL/crates/jpxl-encode/src/lossless.rs",
+        "JPXL/crates/jpxl-encode/src/modular/mod.rs",
+        "JPXL/crates/jpxl/src/lib.rs"
+    ]
+    author "dk"
+}
+
+record jpegxl-rs.observation.enc-p5-large-image-exact-speed/1 : observation {
+    title "Pass 5 bit-exact AVX2 forward DCT, masked parallel AnalysisAtlas, and vb_comp fast paths cut large-image wall by 4.3-9.8%"
+    state verified
+    scope [
+        path "JPXL/crates/jpxl-core/src/dct.rs",
+        path "JPXL/crates/jpxl-core/src/forward.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/analysis.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-plan-render/src/lib.rs",
+        path "JPXL/crates/jpxl/src/lib.rs"
+    ]
+    statement """
+        Pass 5 implemented four bit-exact large-image speedups: (1) in-register AVX2 forward DCT (avx2::dct_8x8_into, column_dct_transpose_into, column_dct_into, dct_2d_small_into) matching dct_2d_in_place bit-for-bit plus zero-copy contiguous forward_dct_rc; (2) parallel request-masked AnalysisAtlas::analyze_for_request_with fixing single-threaded Quality-path analysis and skipping unused noise_mad_y median sorts, orientation_coherence_y, and low-contrast flat_side_asymmetry_y; (3) vb_comp q==0 dequantization skip, zero-Y/zero-k_x apply_hf_cfl skip, and idct_8x8_dc_only_sample fast path; (4) direct 1x1 DC read and zero-k_hf bypass in quantize_varblock plus hoisted row weights in score_channel_lanes. Verified 13/13 SHA-256 bit-identity against Pass 4 (and AVX2 == JPXL_DISABLE_AVX2=1 scalar) on Colab high-mem AMD EPYC (4 cores). Mirrored ABBA timings showed -4.3% to -9.8% pure Pass 5 wall reduction on 2-15.5 MP anchors, bringing combined Pass 4+5 vs cjxl e7 to 0.614x Fast / 0.832x Balanced on 15.5 MP nat_arbeiterstadt 1.0 bpp (2.04x faster than Pass 3c Balanced, 1.20x faster than cjxl e7 with -6.56% BD-rate), 1.004x Fast Q85 on 4.3 MP nat_crowns (721.4 ms vs 718.7 ms), and -2,047 ms (0.653x) on 15.5 MP nat_arbeiterstadt Balanced Q85. Full tables in JPXL/docs/experiments/2026-12-20-encoder-p3-pass4-pass5/README.md.
+        """
+    observed_at git:227b1a6a1b210057326d0e493c6f6b8faa06f120
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-core/src/dct.rs",
+        "JPXL/crates/jpxl-core/src/forward.rs",
+        "JPXL/crates/jpxl-encode-policy/src/analysis.rs",
+        "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    author "dk"
+}
+
 record jpegxl-rs.observation.encoder-memory-convention-2026-08-31/1 : observation {
     title "Peak-memory convention: JPXL sits between cjxl e7 and cjxl e9, and below e9 at 12 MP"
     state verified

@@ -24,6 +24,293 @@ record jpegxl-rs.milestone.durable-rulings/1 : milestone {
     author "GitHub Uploader"
 }
 
+record jpegxl-rs.milestone.enc-p0-benchmark/1 : milestone {
+    title "Encoder P0 — Establish the 0.4 baseline against cjxl"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-conformance/**",
+        path "JPXL/docs/experiments/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Freeze a reproducible, SSIMULACRA2-first comparison before changing encoder behavior. Compare quality targeting, fixed byte budgets and Modular independently. The December run supplies regression cases, not cross-host speed ratios. P0 closes on measurement integrity regardless of which encoder wins. Its frozen protocol and holdout govern P1–P5.
+        """
+    trace [
+        "The user requested a post-0.4 plan starting with benchmarks, then Balanced rate control. Existing optimization milestones are complete and stay closed.",
+        "The release curves and timing runs cover different modes and hosts. Freeze one independent score protocol and establish paired timings before claiming parity."
+    ]
+    acceptance {
+        check baseline {
+            statement """
+                Archive a reproducible baseline and machine-readable results for JPXL 0.4 Fast and Balanced separately at fixed bpp and verified quality, plus Modular. Include cjxl v0.13.0 e3/5/7/9, e7 primary. Publish paired size, time, peak RSS, uncertainty, decode validity and coverage. Every scheduled cell has a result or explicit failure. No missing required anchors, silent exclusions or cross-host speed ratios.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-colab-baseline/1 ]
+        }
+        check corpus {
+            statement """
+                A versioned manifest covers at least 100 distinct source families including a sealed family-disjoint holdout of at least 20. Document provenance, class counts, hashes, dimensions, color and split audit. Include 4 MP and >=12 MP anchors and all available December A/B/E regression cases. Record any missing cases and replacements before running.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-protocol/1 ]
+        }
+        check replay {
+            statement """
+                An independent rerun of the pinned small and large anchors plus text, UI and noise reproduces output hashes and scores to 0.01 point. Recompute the summary from raw data. Repeat noisy timing pairs until the predeclared precision criterion passes or mark them unresolved and keep the gate open.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-matrix-audit/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    supported_by [ @jpegxl-rs.evidence.colab-v2-verification-2026-12-17/1 ]
+}
+
+record jpegxl-rs.milestone.enc-p1-balanced-rate/1 : milestone {
+    title "Encoder P1 — Remove Balanced bitrate search latency spikes"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-cli/src/main.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/rate.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/request.rs",
+        path "JPXL/docs/experiments/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Start only after P0 passes. Optimize Balanced --bpp and --target-bytes against frozen 0.4. Preserve the exact byte ceiling and competition quality. A missed band can trigger expensive structure and entropy work even with zero exhaustive fallbacks. Keep the verified-quality path separate. The thresholds below are proposed promotion gates, not measured improvements.
+        """
+    trace [
+        "Five high-rate graphics cells used 295 of 659 Balanced seconds. Local UI traces showed fresh structure and two rescue prices with zero exhaustive fallbacks.",
+        "A feasible correction can still precede rescue. Track selected bytes alongside the best feasible candidate so faster searches cannot hide rate underfill.",
+        "The measured bottleneck was repeated entropy work, not score verification. Promote exact reuse while preserving existing structure search, compression and the independent metric contract."
+    ]
+    acceptance {
+        check quality {
+            statement """
+                Against 0.4, independent SSIMULACRA2 BD-rate median <=0% on the common P0 grid, no class median worse by >1%, and no prior standing Contract B gate weakened. Verify deterministic output across 1/4 threads and scalar/AVX2, both oracle decoders, unchanged Fast and quality control streams and all workspace gates before promotion.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-promotion/1 ]
+        }
+        check rate {
+            statement """
+                Zero outputs over the hard byte cap, zero new failures on previously feasible targets, no increase in out-of-band count or p95 relative underfill on either development or sealed panels. Preserve explicit impossible-budget reporting. Every emitted stream is exactly priced.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-grid/1 ]
+        }
+        check tail {
+            statement """
+                With P0 timing rules, cut summed median wall by >=50% on edge_highcontrast_1024 at 1.5/2/3 bpp and ui_patches at 2/3 bpp. Reduce p95 of per-cell median wall by >=30% across all 63 December A-v2 Balanced cells. Paired 95% intervals must exclude no improvement for both. No more than 3% median slowdown on previously in-band, non-rescued cells.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-timing/1 ]
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p0-benchmark/1 ]
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.milestone.enc-p2-verified-quality/1 : milestone {
+    title "Encoder P2 — Make one verified quality probe the common case"
+    state superseded
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Build on the active one-shot program. Measure Fast and Balanced --quality separately from rate search. Preserve exact final score verification and the published internal floor. Use rust-av for competition and track scorer drift explicitly. Keep the P0 holdout sealed from model training and policy selection.
+        """
+    trace [
+        "Calibration and four development arms reproduced the floor. Conservative first guesses increased same-setting bytes 21–22%, and paired Q85 gains were only 7.8% Fast and 8.1% Balanced.",
+        "Keep the promoted P1 controller and the sealed split. Reuse of verified pixel plans already saves Balanced time. Measure routing and first-candidate cost separately next.",
+        "Six exact palette shortcuts and 60 mandatory second scores constrain coverage. Even perfect holdout performance caps lift at 621 Fast and 630 Balanced against 632 required.",
+        "Retain the exact guide scan. Both calibrated predictor reserves still overspend. The higher reserve reached 129/138 and 134/138 but added 13.1% and 12.2% bytes.",
+        "The corrected DCT8 pilot misses the one-shot gate even assuming perfect performance elsewhere. Keep defaults and the holdout sealed. See the candidate-distortion work and paired results.",
+        "Selected-plan distortion increased one-probe hits but lost existing wins and missed speed and quality gates. Keep the holdout sealed. See enc-p2-postquant for replay.",
+        "Selective gate misses cost and one-shot targets. Large Balanced moves displaced four hits. Keep defaults. Use same-host scoring after the documented reference drift.",
+        "Reuse unscaled tables and build only needed quantizers. Small repeats saved 6.1% end to end with identical streams. P1 Q85 gain 4.6%. P2 remains open.",
+        "Repricing Balanced at 12.8% reached 51/138 single probes but grew bytes and added a repeatable independent miss. Avoid price-only tuning. Keep production unchanged.",
+        "The byte, risk and net-time gate left production unchanged. Just one of 32 alternatives won on all three. Measure alternative rungs on fitting families next.",
+        "Fixed-cover fitting sweep added nine one-probe wins. Even perfect selection tops out at 576/702 versus 632 required. Test starting at the verified finalist before training.",
+        "Starting at the verified winner eliminated 499/569 repeats, yet cap removal grew 25/26 affected predictions. Test native post-filter tile estimates including collection cost next.",
+        "Reject native tiles for default starts. Collection exceeds the small-frame allowance, the one-probe gains seldom preserve both controls and all overall timing intervals include parity.",
+        "Keep the separate high-Q guard experimental. It reduced independent misses on fitting families at positive matched-score BD-rate. P2 criteria remain unverified on the full panel."
+    ]
+    acceptance {
+        check cost {
+            statement """
+                For each preset versus the promoted P1 build, cut paired median Q85 time by >=20%, with 95% CI excluding parity, no p95 slowdown and no median matched-score byte growth. Pass the existing quality-controller checks and Contract B screens before changing defaults.
+                """
+            method observation
+        }
+        check floor {
+            statement """
+                Every success meets the declared internal floor. For each preset, reduce independent below-target counts by >=50% from P0 on the fixed quality panel, with no worse maximum deficit. Report Q95 separately, including all 16 December cases. Do not silently change scoring precision, contract or rounding.
+                """
+            method observation
+        }
+        check one-shot {
+            statement """
+                On the frozen Q50/65/75/85/90/95 panel, >=90% of successful requests per preset use exactly one full-resolution perceptual probe, mean <=1.2. Count all attempted candidates, including routed cases. Report lossless shortcuts separately and exclude them from one-probe wins. No new failed requests.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p1-balanced-rate/1 ]
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.milestone.enc-p2-verified-quality/2 : milestone {
+    title "Encoder P2 — Verified quality latency and floor (one-shot retired)"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/crates/jpxl/src/lib.rs",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Measure Fast and Balanced --quality separately from rate search. Preserve exact final score verification and the published internal floor. Use rust-av for competition and track scorer drift explicitly. Keep the P0 holdout sealed from model training and policy selection. Supersedes rev 1 per operator decision (2026-12-20): eight clean-room pre-verification predictor studies (seed, distortion, postquant, selective, reprice, utility, neighbors, spatial) proved that >=90% single-probe cannot be cleared without byte or small-frame regressions, whereas exact probe acceleration cut Q85 wall by 29-55% with bit-identical streams. Retire the #one-shot gate and close P2 on the achieved #cost and #floor gates; track the 256x80 short-image scorer disagreement separately.
+        """
+    acceptance {
+        check cost {
+            statement """
+                For each preset versus the promoted P1 build, cut paired median Q85 time by >=20%, with 95% CI excluding parity, no p95 slowdown and no median matched-score byte growth. Pass the existing quality-controller checks and Contract B screens before changing defaults.
+                """
+            method observation
+        }
+        check floor {
+            statement """
+                Every success meets the declared internal floor. For each preset, reduce independent below-target counts by >=50% from P0 on the fixed quality panel, with no worse normal-dimension maximum deficit. Report Q95 and the known 256x80 short-image scorer outlier separately. Do not silently change scoring precision, contract or rounding.
+                """
+            method observation
+        }
+    }
+    disposition @jpegxl-rs.work.enc-p2-routing-and-first-price {
+        outcome intentionally_dropped
+    }
+    after [ @jpegxl-rs.milestone.enc-p1-balanced-rate/1 ]
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    supersedes [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.milestone.enc-p3-compression/1 : milestone {
+    title "Encoder P3 — Close text and UI deficits and improve Fast compression"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Target measured SSIMULACRA2 per byte. Compare rate-mode routing, sparse-edge bit allocation, coefficient retention and selective Fast tools. Preserve the existing quality-mode routing behavior as a control. Check gains on unseen families at equal achieved scores.
+        """
+    acceptance {
+        check competitive {
+            statement """
+                On P0 fixed-rate curves versus cjxl e7, median independent BD-rate <=0% Fast and <=-5% Balanced. For each preset, no prespecified class median >+5%. Report mean, worst family, 95% intervals and overlap exclusions. Repeat on the separate quality-target curves without pooling modes.
+                """
+            method observation
+        }
+        check outliers {
+            statement """
+                On edge_text_on_flat_1024 and ui_patches, cut each preset's positive 0.4 BD-rate deficit by >=75% per image, or reach parity. Preserve photo performance with no positive median BD-rate change against P2. No increase in byte-cap violations or quality-floor failures.
+                """
+            method observation
+        }
+        check tradeoff {
+            statement """
+                Pass the existing Contract B comparison against the preceding promoted build. Report both Butteraugli measures. Keep median encode time within +5% per preset versus P2 and retain the P1 tail and P2 floor gates.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p2-verified-quality/2 ]
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.milestone.enc-p4-throughput/1 : milestone {
+    title "Encoder P4 — Reach competitive VarDCT speed and peak memory"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Profile the winning search policies first. Remove repeated analysis, excess live buffers and copies, then measure parallel and SIMD candidates against a scalar reference. Include encoder work required to achieve and verify a score. Keep offline scoring outside timing for both encoders.
+        """
+    acceptance {
+        check identity {
+            statement """
+                For every exact optimization, zero changed stream hashes against P3 on the identity matrix covering 1, 4, 8 and 16 threads and scalar versus runtime dispatch on supported hardware. Verify scaling and speed with the same inputs, state unavailable configurations and keep incomplete coverage open. Preserve the existing float and determinism contracts.
+                """
+            method observation
+        }
+        check memory {
+            statement """
+                Median paired peak RSS ratio <=1.25 versus cjxl e7 for each preset and mode. Report p95 and maximum plus bytes per megapixel on small and large anchors. No increase in p95 RSS over P3.
+                """
+            method observation
+        }
+        check speed {
+            statement """
+                At four threads on P0 matched-score timing anchors versus cjxl e7, median paired throughput ratio >=1.25 Fast and >=1.00 Balanced for both fixed-rate and verified-quality tracks separately. Report 95% intervals and p95 time. A win requires lower CI >1.0, otherwise report uncertainty. No regression of P3 compression gates.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p3-compression/1 ]
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.milestone.enc-p5-modular/1 : milestone {
+    title "Encoder P5 — Match lossless size and speed in one operating mode"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode/src/lossless.rs",
+        path "JPXL/crates/jpxl-encode/src/modular/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Measure all Modular effort levels again. Use low-cost content signals to decide when palette, weighted prediction, tree splits, reversible transforms or multipliers earn their cost. Require a single configuration at both the speed and size targets. Retain a dedicated density option.
+        """
+    acceptance {
+        check density {
+            statement """
+                At effort 7 retain at least the 0.4 geometric mean density on the identical 19-image December panel within 0.5% relative bytes. On the full panel require geometric mean bytes <=0.95 times cjxl e7. Report speed separately.
+                """
+            method observation
+        }
+        check exact {
+            statement """
+                100% sample equality through JPXL and djxl across 8/16-bit RGB, grayscale, RGBA, invisible RGB, multi-group edges and native versus expanded precision. No reproducibility failures across thread and dispatch settings. Preserve default semantics unless an explicit decision authorizes a change.
+                """
+            method observation
+        }
+        check joint {
+            statement """
+                The same frozen default candidate reaches median paired MP/s ratio >=1.00 and geometric mean byte ratio <=1.00 versus cjxl -d 0 -e 7 at four threads over P0 lossless data. Median paired peak RSS ratio <=1.25. Report paired 95% intervals, class ratios, the worst file and all efforts. Reject class geometric mean byte ratios >1.05.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p4-throughput/1 ]
+    part_of [ @jpegxl-rs.track.encoder-optimization/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.milestone.experiments-as-observations/1 : milestone {
     title "Phase D - experiments become observations"
     state completed

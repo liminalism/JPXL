@@ -570,6 +570,14 @@ impl PaddedPlane {
 /// Padding the J.4 kernels need: the widest tap reach (2) plus the cross (1).
 pub const EPF_PAD: usize = 3;
 
+thread_local! {
+    /// Per-thread scratch for [`epf_step_rows_impl`]'s flat tap-distance table.
+    /// Every active row overwrites every used tap slot before reading it, so
+    /// reuse across bands cannot affect any output sample.
+    static EPF_DIST_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Runs one J.4 step over rows `rows` of the three padded colour planes,
 /// writing those rows (each `dims.width` long, contiguous) into `out`.
 ///
@@ -588,14 +596,20 @@ pub fn epf_step_rows(
     rows: core::ops::Range<usize>,
     out: &mut [&mut [f32]; 3],
 ) -> Option<()> {
-    #[cfg(target_arch = "x86_64")]
-    if crate::cpu::has_fma() {
-        // SAFETY: `epf_step_rows_fma` only requires that the host support
-        // AVX2 and FMA, which `has_fma` has just confirmed.
-        #[allow(unsafe_code)]
-        return unsafe { epf_step_rows_fma(step, input, params, sigma, rows, out) };
-    }
-    epf_step_rows_impl::<false>(step, input, params, sigma, rows, out)
+    // Borrow scratch *outside* `#[target_feature(enable = "avx2,fma")]` so
+    // the FMA kernel does not execute inside a `LocalKey::with` closure
+    // (which would drop the target feature and fall back to libm `fmaf`).
+    EPF_DIST_SCRATCH.with(|cell| {
+        let mut dist = cell.borrow_mut();
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_fma() {
+            // SAFETY: `epf_step_rows_fma` only requires that the host support
+            // AVX2 and FMA, which `has_fma` has just confirmed.
+            #[allow(unsafe_code)]
+            return unsafe { epf_step_rows_fma(step, input, params, sigma, rows, out, &mut dist) };
+        }
+        epf_step_rows_impl::<false>(step, input, params, sigma, rows, out, &mut dist)
+    })
 }
 
 /// [`epf_step_rows`] compiled with hardware fused multiply-add.
@@ -611,8 +625,58 @@ fn epf_step_rows_fma(
     sigma: &SigmaField<'_>,
     rows: core::ops::Range<usize>,
     out: &mut [&mut [f32]; 3],
+    dist: &mut Vec<f32>,
 ) -> Option<()> {
-    epf_step_rows_impl::<true>(step, input, params, sigma, rows, out)
+    epf_step_rows_impl::<true>(step, input, params, sigma, rows, out, dist)
+}
+
+#[inline(always)]
+fn compute_tap_dist_row(
+    dst: &mut [f32],
+    input: &[PaddedPlane; 3],
+    params: &EpfParams,
+    cross: &[(i64, i64)],
+    yi: i64,
+    kx: i64,
+    ky: i64,
+) {
+    dst.fill(0.0);
+    for (c, plane) in input.iter().enumerate() {
+        let scale = params.channel_scale.get(c).copied().unwrap_or(0.0);
+        for &(ix, iy) in cross {
+            let a = plane.row_from(yi + iy, ix);
+            let b = plane.row_from(yi + ky + iy, kx + ix);
+            for ((acc, &a), &b) in dst.iter_mut().zip(a).zip(b) {
+                *acc = (a - b).abs().mul_add(scale, *acc);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn compute_tap_dist_pixel(
+    input: &[PaddedPlane; 3],
+    params: &EpfParams,
+    cross: &[(i64, i64)],
+    yi: i64,
+    x: usize,
+    kx: i64,
+    ky: i64,
+) -> f32 {
+    let mut acc = 0.0f32;
+    for (c, plane) in input.iter().enumerate() {
+        let scale = params.channel_scale.get(c).copied().unwrap_or(0.0);
+        for &(ix, iy) in cross {
+            let a = plane.row_from(yi + iy, ix).get(x).copied().unwrap_or(0.0);
+            let b = plane
+                .row_from(yi + ky + iy, kx + ix)
+                .get(x)
+                .copied()
+                .unwrap_or(0.0);
+            acc = (a - b).abs().mul_add(scale, acc);
+        }
+    }
+    acc
 }
 
 /// The J.4 row filter. With `LANES = false` every pixel runs the per-pixel
@@ -628,6 +692,7 @@ fn epf_step_rows_impl<const LANES: bool>(
     sigma: &SigmaField<'_>,
     rows: core::ops::Range<usize>,
     out: &mut [&mut [f32]; 3],
+    dist: &mut Vec<f32>,
 ) -> Option<()> {
     let dims = input[0].dims();
     let width = dims.width;
@@ -641,55 +706,145 @@ fn epf_step_rows_impl<const LANES: bool>(
         return None;
     }
     let taps = step.kernel();
+    let num_taps = taps.len();
     let cross: &[(i64, i64)] = if step == EpfStep::Step2 {
         &[(0, 0)]
     } else {
         &CROSS_COORDS
     };
-    let mut dist: Vec<Vec<f32>> = vec![vec![0.0f32; width]; taps.len()];
+    let slots_needed = if step == EpfStep::Step0 {
+        num_taps + 2
+    } else {
+        num_taps
+    };
+    let total_dist = slots_needed.saturating_mul(width);
+
+    if dist.len() < total_dist {
+        dist.resize(total_dist, 0.0);
+    }
+    // Tap 0 is always `(0, 0)`, whose self-distance is identically 0.0.
+    if let Some(slot0) = dist.get_mut(..width) {
+        slot0.fill(0.0);
+    }
+
+    let mut tap_rows_buf: [[&[f32]; 3]; 13] = [[&[]; 3]; 13];
 
     for (row_index, y) in rows.enumerate() {
         let yi = as_i64(y);
-        // J.4.2: the distance of every tap, vectorised along the row.
-        for (d, &(kx, ky)) in dist.iter_mut().zip(taps) {
-            d.fill(0.0);
-            for (c, plane) in input.iter().enumerate() {
-                let scale = params.channel_scale.get(c).copied().unwrap_or(0.0);
-                for &(ix, iy) in cross {
-                    let a = plane.row_from(yi + iy, ix);
-                    let b = plane.row_from(yi + ky + iy, kx + ix);
-                    for ((acc, &a), &b) in d.iter_mut().zip(a).zip(b) {
-                        *acc = (a - b).abs().mul_add(scale, *acc);
-                    }
+        // J.4.2: tap distances, exploiting exact IEEE-754 symmetry
+        // `|a - b| == |b - a|` across opposite taps (horizontal mirrors
+        // within the same row, vertical mirrors from rows `y - 1` and
+        // `y - 2`). Each reused term sums the same cross pairs in the
+        // same order, so results are bit-identical to computing all taps.
+        match step {
+            EpfStep::Step1 | EpfStep::Step2 => {
+                // Taps: 0=(0,0), 1=(-1,0), 2=(1,0), 3=(0,-1), 4=(0,1).
+                if row_index >= 1 {
+                    dist.copy_within(4 * width..5 * width, 3 * width);
+                } else if let Some(d3) = dist.get_mut(3 * width..4 * width) {
+                    compute_tap_dist_row(d3, input, params, cross, yi, 0, -1);
+                }
+                if let Some(d2) = dist.get_mut(2 * width..3 * width) {
+                    compute_tap_dist_row(d2, input, params, cross, yi, 1, 0);
+                }
+                if width > 1 {
+                    dist.copy_within(2 * width..2 * width + (width - 1), width + 1);
+                }
+                if let Some(slot) = dist.get_mut(width) {
+                    *slot = compute_tap_dist_pixel(input, params, cross, yi, 0, -1, 0);
+                }
+                if let Some(d4) = dist.get_mut(4 * width..5 * width) {
+                    compute_tap_dist_row(d4, input, params, cross, yi, 0, 1);
                 }
             }
+            EpfStep::Step0 => {
+                // Taps: 0=(0,0), 1=(-1,0), 2=(1,0), 3=(0,-1), 4=(0,1),
+                // 5=(1,-1), 6=(1,1), 7=(-1,1), 8=(-1,-1), 9=(-2,0),
+                // 10=(2,0), 11=(0,2), 12=(0,-2). Slots 13, 14 cache
+                // tap 11 from rows `y - 2` and `y - 1`.
+                if row_index >= 1 {
+                    // 3=(0,-1) <- prev 4=(0,1)
+                    dist.copy_within(4 * width..5 * width, 3 * width);
+                    // 5=(1,-1) <- prev 7=(-1,1) shifted left by 1
+                    if width > 1 {
+                        dist.copy_within(7 * width + 1..8 * width, 5 * width);
+                    }
+                    if let Some(last) = width.checked_sub(1)
+                        && let Some(slot) = dist.get_mut(5 * width + last)
+                    {
+                        *slot = compute_tap_dist_pixel(input, params, cross, yi, last, 1, -1);
+                    }
+                    // 8=(-1,-1) <- prev 6=(1,1) shifted right by 1
+                    if width > 1 {
+                        dist.copy_within(6 * width..6 * width + (width - 1), 8 * width + 1);
+                    }
+                    if let Some(slot) = dist.get_mut(8 * width) {
+                        *slot = compute_tap_dist_pixel(input, params, cross, yi, 0, -1, -1);
+                    }
+                } else {
+                    for &(idx, kx, ky) in &[(3usize, 0i64, -1i64), (5, 1, -1), (8, -1, -1)] {
+                        if let Some(d) = dist.get_mut(idx * width..(idx + 1) * width) {
+                            compute_tap_dist_row(d, input, params, cross, yi, kx, ky);
+                        }
+                    }
+                }
+                let dy2_slot = 13 + (row_index & 1);
+                if row_index >= 2 {
+                    dist.copy_within(dy2_slot * width..(dy2_slot + 1) * width, 12 * width);
+                } else if let Some(d12) = dist.get_mut(12 * width..13 * width) {
+                    compute_tap_dist_row(d12, input, params, cross, yi, 0, -2);
+                }
+                // Fresh taps for row `y`: 2, 4, 6, 7, 10, 11.
+                if let Some(d2) = dist.get_mut(2 * width..3 * width) {
+                    compute_tap_dist_row(d2, input, params, cross, yi, 1, 0);
+                }
+                if width > 1 {
+                    dist.copy_within(2 * width..2 * width + (width - 1), width + 1);
+                }
+                if let Some(slot) = dist.get_mut(width) {
+                    *slot = compute_tap_dist_pixel(input, params, cross, yi, 0, -1, 0);
+                }
+                for &(idx, kx, ky) in &[(4usize, 0i64, 1i64), (6, 1, 1), (7, -1, 1)] {
+                    if let Some(d) = dist.get_mut(idx * width..(idx + 1) * width) {
+                        compute_tap_dist_row(d, input, params, cross, yi, kx, ky);
+                    }
+                }
+                if let Some(d10) = dist.get_mut(10 * width..11 * width) {
+                    compute_tap_dist_row(d10, input, params, cross, yi, 2, 0);
+                }
+                if width > 2 {
+                    dist.copy_within(10 * width..10 * width + (width - 2), 9 * width + 2);
+                }
+                for x in 0..width.min(2) {
+                    if let Some(slot) = dist.get_mut(9 * width + x) {
+                        *slot = compute_tap_dist_pixel(input, params, cross, yi, x, -2, 0);
+                    }
+                }
+                if let Some(d11) = dist.get_mut(11 * width..12 * width) {
+                    compute_tap_dist_row(d11, input, params, cross, yi, 0, 2);
+                }
+                dist.copy_within(11 * width..12 * width, dy2_slot * width);
+            }
         }
+
         // J.4.3/J.4.4: weights and the normalised average.
         let by = y / EPF_BLOCK_DIM;
-        let tap_rows: Vec<[&[f32]; 3]> = taps
-            .iter()
-            .map(|&(kx, ky)| {
-                [
-                    input[0].row_from(yi + ky, kx),
-                    input[1].row_from(yi + ky, kx),
-                    input[2].row_from(yi + ky, kx),
-                ]
-            })
-            .collect();
+        for (slot, &(kx, ky)) in tap_rows_buf.iter_mut().zip(taps) {
+            *slot = [
+                input[0].row_from(yi + ky, kx),
+                input[1].row_from(yi + ky, kx),
+                input[2].row_from(yi + ky, kx),
+            ];
+        }
+        let tap_rows = tap_rows_buf.get(..num_taps).unwrap_or(&[]);
         let centre: [&[f32]; 3] = [
             input[0].row_from(yi, 0),
             input[1].row_from(yi, 0),
             input[2].row_from(yi, 0),
         ];
-        // Walk the row a block at a time. Everything the weight needs besides
-        // the pixel's own distance is constant across an 8x8 block: the
-        // sigma, the skip decision, and the reciprocal-sigma factor whose
-        // divide used to be re-issued for every tap of every pixel. The
-        // border test splits too — `at_block_border` is true for the whole
-        // row on the block's first and last row, and otherwise only at the
-        // block's first and last column.
         let ry = yi.rem_euclid(BLOCK_DIM_I);
         let border_row = ry == 0 || ry == BLOCK_DIM_I - 1;
+        let dist_slice = dist.as_slice();
         for x0 in (0..width).step_by(EPF_BLOCK_DIM) {
             let x_end = (x0 + EPF_BLOCK_DIM).min(width);
             let block_sigma = sigma.sigma_at(x0 / EPF_BLOCK_DIM, by);
@@ -706,14 +861,13 @@ fn epf_step_rows_impl<const LANES: bool>(
                 }
                 continue;
             }
-            // Guarded by the skip test above, so `block_sigma` is at least
-            // EPF_SIGMA_SKIP_THRESHOLD and this cannot divide by zero.
             let inv_sigma = epf_inv_sigma(block_sigma, step, params);
             if LANES
                 && x_end - x0 == EPF_BLOCK_DIM
                 && weigh_block_lanes(
-                    &dist,
-                    &tap_rows,
+                    dist_slice,
+                    width,
+                    tap_rows,
                     x0,
                     row_index * width + x0,
                     inv_sigma,
@@ -730,8 +884,8 @@ fn epf_step_rows_impl<const LANES: bool>(
                 let at_border = border_row || rx == 0 || rx == BLOCK_DIM_I - 1;
                 let mut sum_weights = 0.0f32;
                 let mut acc = [0.0f32; 3];
-                for (d, rows3) in dist.iter().zip(&tap_rows) {
-                    let distance = d.get(x).copied().unwrap_or(0.0);
+                for (t, rows3) in tap_rows.iter().enumerate() {
+                    let distance = dist_slice.get(t * width + x).copied().unwrap_or(0.0);
                     let weight = epf_weight_with_inv_sigma(distance, inv_sigma, at_border, params);
                     sum_weights += weight;
                     for (c, slot) in acc.iter_mut().enumerate() {
@@ -776,7 +930,8 @@ fn epf_step_rows_impl<const LANES: bool>(
 )]
 #[inline(always)]
 fn weigh_block_lanes(
-    dist: &[Vec<f32>],
+    dist: &[f32],
+    width: usize,
     tap_rows: &[[&[f32]; 3]],
     x0: usize,
     out_at: usize,
@@ -789,7 +944,10 @@ fn weigh_block_lanes(
     let lanes = |row: &[f32]| -> Option<[f32; L]> { row.get(x0..x0 + L)?.try_into().ok() };
     let mut sum_weights = [0.0f32; L];
     let mut acc = [[0.0f32; L]; 3];
-    for (d, rows3) in dist.iter().zip(tap_rows) {
+    for (t, rows3) in tap_rows.iter().enumerate() {
+        let Some(d) = dist.get(t * width..(t + 1) * width) else {
+            return false;
+        };
         let Some(distance) = lanes(d) else {
             return false;
         };
@@ -985,10 +1143,28 @@ mod tests {
                     out
                 };
                 let reference = run(&|o| {
-                    epf_step_rows_impl::<false>(step, &padded, &params, &field, rows.clone(), o)
+                    let mut scratch = Vec::new();
+                    epf_step_rows_impl::<false>(
+                        step,
+                        &padded,
+                        &params,
+                        &field,
+                        rows.clone(),
+                        o,
+                        &mut scratch,
+                    )
                 });
                 let lanes = run(&|o| {
-                    epf_step_rows_impl::<true>(step, &padded, &params, &field, rows.clone(), o)
+                    let mut scratch = Vec::new();
+                    epf_step_rows_impl::<true>(
+                        step,
+                        &padded,
+                        &params,
+                        &field,
+                        rows.clone(),
+                        o,
+                        &mut scratch,
+                    )
                 });
                 let dispatched =
                     run(&|o| epf_step_rows(step, &padded, &params, &field, rows.clone(), o));

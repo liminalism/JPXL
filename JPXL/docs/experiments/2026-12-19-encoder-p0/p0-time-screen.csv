@@ -1,0 +1,7 @@
+comparison,n,median_score_delta,median_byte_ratio
+b-balanced-vs-9,65,-9.16365,0.757924
+b-fast-vs-7,19,-1.8287,1.273706
+b-fast-vs-9,30,0.4312,1.060235
+q-balanced-vs-9,89,4.4399,1.527526
+q-fast-vs-7,4,19.30025,2.152344
+q-fast-vs-9,6,3.263125,0.799944

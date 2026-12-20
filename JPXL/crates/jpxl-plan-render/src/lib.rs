@@ -333,10 +333,25 @@ impl RenderedFrame {
 /// Both sides of every boundary are asserted after the search.
 fn quantize_thresholds(max: f32, levels: usize) -> Vec<f32> {
     let mut thresholds = Vec::with_capacity(levels.saturating_sub(1));
+    let top_bits = 2.0f32.to_bits();
+    let mut prev_lo = 0u32;
     for q in 1..levels {
         // 2.0 encodes above full scale, so every boundary sits below it, and
         // non-negative `f32` bit patterns order exactly as their values.
-        let (mut lo, mut hi) = (0u32, 2.0f32.to_bits());
+        // Start from a narrow bracket around the analytical inverse of
+        // `(q - 0.5) / max` and widen to `[prev_lo, top_bits]` only if needed;
+        // every boundary is still bisected against `composed_level` directly.
+        let approx = srgb_to_linear((q as f32 - 0.5) / max).max(0.0).to_bits();
+        let guess_lo = approx.saturating_sub(128).max(prev_lo);
+        let guess_hi = approx.saturating_add(128).min(top_bits);
+        let (mut lo, mut hi) = if guess_lo < guess_hi
+            && RenderedFrame::composed_level(f32::from_bits(guess_lo), max) < q
+            && RenderedFrame::composed_level(f32::from_bits(guess_hi), max) >= q
+        {
+            (guess_lo, guess_hi)
+        } else {
+            (prev_lo, top_bits)
+        };
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if RenderedFrame::composed_level(f32::from_bits(mid), max) >= q {
@@ -345,6 +360,7 @@ fn quantize_thresholds(max: f32, levels: usize) -> Vec<f32> {
                 lo = mid + 1;
             }
         }
+        prev_lo = lo;
         let t = f32::from_bits(lo);
         debug_assert!(RenderedFrame::composed_level(t, max) >= q);
         debug_assert!(lo == 0 || RenderedFrame::composed_level(f32::from_bits(lo - 1), max) < q);
@@ -357,6 +373,7 @@ fn quantize_thresholds(max: f32, levels: usize) -> Vec<f32> {
 /// Non-finite samples take level 0, exactly as the round trip's finiteness
 /// guard sends them there; negative samples sit below every threshold. The
 /// reference form — [`DepthClassifier`] reproduces it with a guide table.
+#[cfg(test)]
 #[inline]
 fn level_of(x: f32, thresholds: &[f32]) -> usize {
     if !x.is_finite() {
@@ -400,16 +417,22 @@ impl DepthClassifier {
         // built once per bit depth and reused across every probe's render.
         let buckets = 65_536usize;
         let shift = DEPTH_GUIDE_END.trailing_zeros() - buckets.trailing_zeros();
+        // Both endpoints advance through non-negative finite floats in
+        // bit order. Carry the count of thresholds reached across buckets
+        // instead of searching the same sorted slice twice per bucket.
+        let mut level = 0;
+        let mut advance = |bits| {
+            let x = f32::from_bits(bits);
+            while thresholds.get(level).is_some_and(|&t| t <= x) {
+                level += 1;
+            }
+            u32::try_from(level).unwrap_or(u32::MAX)
+        };
         let guide: Vec<(u32, u32)> = (0..buckets)
             .map(|b| {
                 let lo_bits = u32::try_from(b).unwrap_or(0) << shift;
                 let hi_bits = lo_bits + ((1u32 << shift) - 1);
-                let lo = level_of(f32::from_bits(lo_bits), &thresholds);
-                let hi = level_of(f32::from_bits(hi_bits), &thresholds);
-                (
-                    u32::try_from(lo).unwrap_or(u32::MAX),
-                    u32::try_from(hi).unwrap_or(u32::MAX),
-                )
+                (advance(lo_bits), advance(hi_bits))
             })
             .collect();
         let direct = guide
@@ -1093,6 +1116,7 @@ impl PlanRenderer {
                     for matrix in coeff.iter_mut() {
                         matrix.reset(rows, cols);
                     }
+                    let mut has_nonzero_ac = [false; NUM_CHANNELS];
                     for c in 0..NUM_CHANNELS {
                         let quant = coeffs.channel(c).ok_or(RenderError::Unsupported(
                             "a varblock with a missing channel",
@@ -1105,11 +1129,23 @@ impl PlanRenderer {
                         let Some(target) = coeff.get_mut(c) else {
                             continue;
                         };
+                        let mut any_nz = false;
+                        let target_slice = target.as_mut_slice();
                         for (y, row) in quant.chunks_exact(cols).enumerate().take(dq_rows) {
+                            let row_base = y * cols;
                             for (x, &q) in row.iter().enumerate().take(dq_cols) {
+                                if q == 0 {
+                                    continue;
+                                }
+                                any_nz = true;
                                 let adjusted = bias_adjust(q, bias, DEFAULT_QUANT_BIAS_NUMERATOR);
-                                target.set(x, y, adjusted * scale * matrix.at(x, y));
+                                if let Some(slot) = target_slice.get_mut(row_base + x) {
+                                    *slot = adjusted * scale * matrix.at(x, y);
+                                }
                             }
+                        }
+                        if let Some(flag) = has_nonzero_ac.get_mut(c) {
+                            *flag = any_nz;
                         }
                     }
 
@@ -1129,25 +1165,63 @@ impl PlanRenderer {
                         x_factor,
                         b_factor,
                     );
-                    apply_hf_cfl(coeff, k_x, k_b, dq_rows, dq_cols);
+                    if has_nonzero_ac[1] {
+                        apply_hf_cfl(coeff, k_x, k_b, dq_rows, dq_cols);
+                        if k_x != 0.0 {
+                            has_nonzero_ac[0] = true;
+                        }
+                        if k_b != 0.0 {
+                            has_nonzero_ac[2] = true;
+                        }
+                    }
 
                     // I.8: the LLF rectangle from the LF planes. The rectangle is
                     // rewritten cell for cell per channel, so one reused block
                     // sees exactly the values a fresh zeroed block would.
                     let (block_rows, block_cols) = transform.block_dims();
-                    lf_rect.reset(block_rows, block_cols);
-                    for (c, matrix) in coeff.iter_mut().enumerate() {
-                        for dy in 0..block_rows {
-                            for dx in 0..block_cols {
-                                let value = lf_at(
-                                    c,
-                                    bx.saturating_add(narrow(dx)),
-                                    by.saturating_add(narrow(dy)),
+                    if !transform.llf_is_transformed() || (block_rows == 1 && block_cols == 1) {
+                        for (c, matrix) in coeff.iter_mut().enumerate() {
+                            matrix.set(0, 0, lf_at(c, bx, by));
+                        }
+                    } else {
+                        let llf_n = block_rows.saturating_mul(block_cols);
+                        let llf_rows = block_rows.min(block_cols);
+                        let llf_cols = block_rows.max(block_cols);
+                        lf_rect.reset(block_rows, block_cols);
+                        let mut llf_out = [0.0f32; 64];
+                        let mut llf_scratch = [0.0f32; 64];
+                        for (c, matrix) in coeff.iter_mut().enumerate() {
+                            for dy in 0..block_rows {
+                                for dx in 0..block_cols {
+                                    let value = lf_at(
+                                        c,
+                                        bx.saturating_add(narrow(dx)),
+                                        by.saturating_add(narrow(dy)),
+                                    );
+                                    lf_rect.set(dx, dy, value);
+                                }
+                            }
+                            if let (Some(out_slice), Some(scratch_slice)) =
+                                (llf_out.get_mut(..llf_n), llf_scratch.get_mut(..llf_n))
+                            {
+                                jpxl_core::varblock::llf_from_lf_into(
+                                    lf_rect.as_slice(),
+                                    block_cols,
+                                    block_rows,
+                                    out_slice,
+                                    scratch_slice,
                                 );
-                                lf_rect.set(dx, dy, value);
+                                for y in 0..llf_rows {
+                                    for x in 0..llf_cols {
+                                        if let Some(&v) = llf_out.get(y * llf_cols + x) {
+                                            matrix.set(x, y, v);
+                                        }
+                                    }
+                                }
+                            } else {
+                                matrix.write_llf(&llf_from_lf(transform, lf_rect));
                             }
                         }
-                        matrix.write_llf(&llf_from_lf(transform, lf_rect));
                     }
 
                     // I.9: samples, at the varblock's frame position (placed
@@ -1163,10 +1237,24 @@ impl PlanRenderer {
                         out.x0 = rect.x0 + bx * 8;
                         out.y0 = rect.y0 + by * 8;
                     }
+                    let is_dct8x8 = transform == TransformType::Dct8x8;
                     for (c, block) in out.samples.iter_mut().enumerate() {
                         match coeff.get(c) {
                             Some(matrix) if decimate => {
                                 transform.half_samples_from_coefficients_into(matrix, block, idct);
+                            }
+                            Some(matrix)
+                                if is_dct8x8 && !has_nonzero_ac.get(c).copied().unwrap_or(true) =>
+                            {
+                                let dc = matrix.at(0, 0);
+                                if dc.is_finite() && dc.to_bits() != (-0.0f32).to_bits() {
+                                    block.reset(8, 8);
+                                    block
+                                        .as_mut_slice()
+                                        .fill(jpxl_core::dct::idct_8x8_dc_only_sample(dc));
+                                } else {
+                                    transform.samples_from_coefficients_into(matrix, block, idct);
+                                }
                             }
                             Some(matrix) => {
                                 transform.samples_from_coefficients_into(matrix, block, idct);
@@ -1218,6 +1306,8 @@ impl PlanRenderer {
             // hundredths of the sample volume and stay serial.
             let n = group.blocks.len().min(ir.coefficients.len());
             let mut start = 0usize;
+            let num_bands = out_dims.height.div_ceil(BAND_ROWS);
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); num_bands];
             while start < n {
                 let end = (start + VARBLOCK_CHUNK).min(n);
                 while arena.len() < end - start {
@@ -1254,8 +1344,10 @@ impl PlanRenderer {
                 // Bucket each varblock into the (at most two, since a varblock
                 // is at most 32 rows tall) bands its rows intersect, preserving
                 // chunk order within a bucket.
-                let bands = row_bands(&mut planes, out_dims.width);
-                let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bands.len()];
+                for bucket in &mut buckets {
+                    bucket.clear();
+                }
+                let last_band = buckets.len().saturating_sub(1);
                 for (k, rv) in rendered.iter().enumerate() {
                     let rows = rv.samples.iter().map(|b| b.rows()).max().unwrap_or(0);
                     if rows == 0 {
@@ -1263,7 +1355,6 @@ impl PlanRenderer {
                     }
                     let top = usize::try_from(rv.y0).unwrap_or(usize::MAX);
                     let bottom = top.saturating_add(rows - 1);
-                    let last_band = buckets.len().saturating_sub(1);
                     for band in
                         (top / BAND_ROWS).min(last_band)..=(bottom / BAND_ROWS).min(last_band)
                     {
@@ -1272,38 +1363,51 @@ impl PlanRenderer {
                         }
                     }
                 }
+                let bands = row_bands(&mut planes, out_dims.width);
                 run_items(executor, bands.len(), &|index| {
-                    let Some((row0, mut slices)) = bands.take(index) else {
-                        return;
-                    };
                     let Some(bucket) = buckets.get(index) else {
                         return;
                     };
+                    if bucket.is_empty() {
+                        return;
+                    }
+                    let Some((row0, mut slices)) = bands.take(index) else {
+                        return;
+                    };
                     let band_rows = slices.first().map_or(0, |s| s.len()) / out_dims.width.max(1);
+                    let row1 = row0.saturating_add(band_rows);
                     for &k in bucket {
                         let Some(rv) = rendered.get(k) else {
                             continue;
                         };
                         let x0 = usize::try_from(rv.x0).unwrap_or(usize::MAX);
                         let y0 = usize::try_from(rv.y0).unwrap_or(usize::MAX);
+                        if x0 >= out_dims.width {
+                            continue;
+                        }
+                        let avail_cols = out_dims.width - x0;
                         for (c, block) in rv.samples.iter().enumerate() {
                             let Some(plane) = slices.get_mut(c) else {
                                 continue;
                             };
-                            for row in 0..block.rows() {
-                                let fy = y0.saturating_add(row);
-                                if fy < row0 || fy >= row0.saturating_add(band_rows) {
-                                    continue;
-                                }
-                                let base = (fy - row0).saturating_mul(out_dims.width);
-                                for col in 0..block.cols() {
-                                    let fx = x0.saturating_add(col);
-                                    if fx >= out_dims.width {
-                                        continue;
-                                    }
-                                    if let Some(slot) = plane.get_mut(base.saturating_add(fx)) {
-                                        *slot = block.at(col, row);
-                                    }
+                            let b_cols = block.cols();
+                            let copy_cols = b_cols.min(avail_cols);
+                            if copy_cols == 0 {
+                                continue;
+                            }
+                            let r_lo = row0.saturating_sub(y0);
+                            let r_hi = block.rows().min(row1.saturating_sub(y0));
+                            let src_all = block.as_slice();
+                            for row in r_lo..r_hi {
+                                let src_start = row.saturating_mul(b_cols);
+                                let dst_start = (y0 + row - row0)
+                                    .saturating_mul(out_dims.width)
+                                    .saturating_add(x0);
+                                if let (Some(src), Some(dst)) = (
+                                    src_all.get(src_start..src_start + copy_cols),
+                                    plane.get_mut(dst_start..dst_start + copy_cols),
+                                ) {
+                                    dst.copy_from_slice(src);
                                 }
                             }
                         }
@@ -1578,12 +1682,43 @@ fn apply_hf_cfl(
     rows: usize,
     cols: usize,
 ) {
-    for y in 0..rows {
-        for x in 0..cols {
-            let d_y = coeffs[1].at(x, y);
-            let (v_x, _, v_b) = cfl_apply(coeffs[0].at(x, y), d_y, coeffs[2].at(x, y), k_x, k_b);
-            coeffs[0].set(x, y, v_x);
-            coeffs[2].set(x, y, v_b);
+    let stride = coeffs[1].cols();
+    let [c_x, c_y, c_b] = coeffs;
+    let x_s = c_x.as_mut_slice();
+    let y_s = c_y.as_slice();
+    let b_s = c_b.as_mut_slice();
+    if k_x == 0.0 {
+        for y in 0..rows {
+            let base = y * stride;
+            for x in 0..cols {
+                let idx = base + x;
+                let d_y = y_s.get(idx).copied().unwrap_or(0.0);
+                if d_y != 0.0
+                    && let Some(slot) = b_s.get_mut(idx)
+                {
+                    let (_, _, v_b) = cfl_apply(0.0, d_y, *slot, 0.0, k_b);
+                    *slot = v_b;
+                }
+            }
+        }
+    } else {
+        for y in 0..rows {
+            let base = y * stride;
+            for x in 0..cols {
+                let idx = base + x;
+                let d_y = y_s.get(idx).copied().unwrap_or(0.0);
+                if d_y != 0.0 {
+                    let xv = x_s.get(idx).copied().unwrap_or(0.0);
+                    let bv = b_s.get(idx).copied().unwrap_or(0.0);
+                    let (v_x, _, v_b) = cfl_apply(xv, d_y, bv, k_x, k_b);
+                    if let Some(slot) = x_s.get_mut(idx) {
+                        *slot = v_x;
+                    }
+                    if let Some(slot) = b_s.get_mut(idx) {
+                        *slot = v_b;
+                    }
+                }
+            }
         }
     }
 }
@@ -1756,6 +1891,24 @@ fn run_items(executor: Option<&EncodeExecutor>, items: usize, f: &(dyn Fn(usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_endpoints_match_independent_threshold_searches() {
+        for bits in 1..=16 {
+            let c = DepthClassifier::new(bits);
+            for (bucket, &(lo, hi)) in c.guide.iter().enumerate() {
+                let first = u32::try_from(bucket).expect("guide bucket fits u32") << c.shift;
+                let last = first + ((1u32 << c.shift) - 1);
+                for (pattern, level) in [(first, lo), (last, hi)] {
+                    let expected = level_of(f32::from_bits(pattern), &c.thresholds);
+                    assert_eq!(
+                        level as usize, expected,
+                        "bits {bits}, pattern {pattern:#x}"
+                    );
+                }
+            }
+        }
+    }
 
     /// The fused threshold classifier must agree bit-for-bit with encoding to
     /// sRGB and round-tripping through the depth quantizer, over a dense

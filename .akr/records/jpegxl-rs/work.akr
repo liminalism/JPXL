@@ -6385,6 +6385,829 @@ record jpegxl-rs.work.dispose-performance-md/2 : work {
     supersedes [ @jpegxl-rs.work.dispose-performance-md/1 ]
 }
 
+record jpegxl-rs.work.enc-p0-baseline/1 : work {
+    title "P0 — Run, audit and archive the benchmark baseline"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-conformance/**",
+        path "JPXL/docs/experiments/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Implement repeatable capture and summary commands using P0 rules. Measure the complete compression matrix and a preregistered representative timing panel on one host. Save durable manifests, raw-result hashes and a replay recipe. Keep diagnostic traces separate from timed execution.
+        """
+    trace [
+        "Colab launched the lossy and lossless grids separately. All speed comparisons use fresh paired runs on one idle host after its grid exits, never cross-session timings.",
+        "The 0.4 CLI accepts encode thread counts but rejects decode --threads. Pin the verification subprocess by affinity and exclude it from timed walls.",
+        "Keep P0 modes separate. Completed ladder-navigator-unification already shares the ladder and prediction math. The N2 assessment rejected merging goal-specific winner selection.",
+        "Before timing, add the first development painting and botanical photo to cover both additional source classes. Keep all original anchors and precision requirements.",
+        "Three primary cjxl curves ended below the requested score. Preserve unmatched samples and use separate, directly measured lower distances with the same matching tolerance.",
+        "Identical 105968 KiB peaks across unrelated tiny inputs revealed a pre-exec floor. Recheck calibrated streams with GNU time in a separate, untimed panel.",
+        "Add four coverage-only lossless cases to give each measured class three source families. Retain original 121-image weights and the old 19-image panel unchanged.",
+        "After the paired measurements, assign supplemental lossy images to the second Colab host. All 58 settings per image stay together. Measure no cross-host speed ratios."
+    ]
+    acceptance {
+        check attribution {
+            statement """
+                Capture stage times and counters for structure builds, exact prices, corrections, rescues, entropy work, reconstruction and metric probes on every diagnostic anchor. Label unaccounted time. Produce a paired 0.4 report for P1 with rescue frequency, timed tails, cap compliance and band misses by image and rate. Show that enabling traces leaves output hashes unchanged.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-balanced-diagnostics/1 ]
+        }
+        check integrity {
+            statement """
+                Audit 100% of required outputs for self and oracle decode, score and hash. Verify Modular samples exactly. Report target misses separately from failures. Reject changed binary or input hashes, failed decodes, resource pressure and missing timing cells. Replay archived December A-v2 data where available to recover independent median BD-rates Fast +11.23%, Balanced -0.62% within 0.05 percentage point under its original method.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-matrix-audit/1 ]
+        }
+        check timing {
+            statement """
+                Time the encoder alone, fixing input format, cache regime and CPU affinity. Pin build flags, toolchain, OS, CPU, host load and binary hashes checked before each run. For >=12 anchors spanning all content classes and both size bands, use at least 12 measured paired ABBA/BAAB repetitions per primary setting at 4 threads and report 1-thread controls. Record min, median, dispersion, MP/s and peak RSS. Require paired median time ratio CI half-width <=5% of estimate for primary anchor aggregates.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-timing-audit/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p0-protocol/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p0-benchmark/1 ]
+}
+
+record jpegxl-rs.work.enc-p0-protocol/1 : work {
+    title "P0 — Freeze fixtures, scoring and comparison rules"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-conformance/**",
+        path "JPXL/docs/experiments/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        First action. Inventory the existing benchmark and scorer entry points and capture immutable 0.4 and oracle binaries before editing. Register the protocol before examining candidate results. Keep holdout inputs out of fitting and policy selection. Use the existing clean-room oracle boundary.
+        """
+    trace [
+        "Keep independent scores separate from the internal floor. The December quality rows have 13 independent misses per preset despite all self-checks passing.",
+        "User requires Colab high-memory only. Both CPU runtimes expose 50 GiB and four physical cores. Build and verify there, without local measurements.",
+        "Pin the actual 0.4 release checkout. December encoder and decoder assets cannot silently substitute for the current build. Reuse pinned external oracle and independent scorer."
+    ]
+    acceptance {
+        check matrix {
+            statement """
+                Freeze separate RGB8 sweeps at 0.25/0.5/0.75/1/1.5/2/3 bpp and Q50/65/75/85/90/95 with routing state logged. Sweep cjxl distances 0.5/0.75/1/1.5/2/3/5/8 and e3/5/7/9. Include Modular e1 through e9 versus cjxl d0 with exact samples including invisible RGB. Compare each preset to e7 and report its frontier against all efforts.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-protocol/1 ]
+        }
+        check scoring {
+            statement """
+                One pinned djxl and independent rust-av SSIMULACRA2 scorer for both encoders, identical color and sample conventions. Log internal and external floors separately, Butteraugli max and p3 as guards. Use actual bytes, per-image monotone PCHIP over shared score range with >=4 usable points per curve and zero extrapolation. Emit coverage and reason for every exclusion.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-protocol/1 ]
+        }
+        check splits {
+            statement """
+                At least 80 development and 20 sealed source families with zero source overlap, including derivatives. Stratify photos, difficult/noisy images, flat edges, text, UI, diagrams, gradients and saturation. Include RGB, grayscale, alpha and 8/16-bit Modular cases. Each scored class has at least 3 independent families. Pin nat_cafe, edge_highcontrast_1024, edge_text_on_flat_1024 and ui_patches as development regressions.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-protocol/1 ]
+        }
+        check statistics {
+            statement """
+                Freeze same-image score matches within 0.5 points, nearest with deterministic ties, and a separate matched-time comparison. Aggregate within image before reporting medians, class results, p95, worst cases and paired 95% bootstrap intervals by source family. Require >=90% coverage of predeclared eligible families per primary comparison and all required timing anchors. Never drop regressions or count unmatched rows as wins.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p0-protocol/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p0-benchmark/1 ]
+}
+
+record jpegxl-rs.work.enc-p1-search/1 : work {
+    title "P1 — Evaluate bounded corrections and reuse against exact prices"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-cli/src/main.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/entropy.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/rate.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/request.rs",
+        path "JPXL/docs/experiments/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Compare improved initial or slope prediction, retaining feasible candidates, and selective entropy or structure reuse separately. A cheaper estimate may guide the next probe. Only a measured complete stream can win. Preserve the option to rebuild when genuine quality gains justify it. Record negative trials and retain the baseline if none passes.
+        """
+    trace [
+        "Expanded scope to the measured hot loop in entropy.rs. Compare FinalFast-only rescue to exact neighbour-loss reuse. Keep SSIMULACRA 2 external and preserve strict fingerprint ties.",
+        "FinalFast changed every rescue and cost 0.077 independent points on average. Cached cluster losses alone took 65.84 s on five, too slow. Reuse exact token splits and remove per-config allocations.",
+        "Kept selection unchanged. Ten cells have a larger feasible candidate, but alternate entropy models make byte fill unreliable as a quality proxy. Boundary evidence records legacy underfill."
+    ]
+    acceptance {
+        check ablation {
+            statement """
+                Run at least two isolated alternatives against the same P0 anchors. Report changed rescue counts, builds, full prices, target fill, peak RSS, wall, bytes and independent score deltas per case. Select on development data alone. Demonstrate >=50% fewer full rescue prices across the five tail cells or >=50% lower total time in rescue there.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-rescue/1 ]
+        }
+        check boundaries {
+            statement """
+                Test exact cap, one byte either side, floor, impossible budget, ceiling, non-monotone sizes, a feasible anchor followed by overshoot, and single/multi-group inputs. Zero misreported success, cap violations or new failures when a feasible stream was already found. Exercise both CLI targets and library calls.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-boundaries/1 ]
+        }
+        check promote {
+            statement """
+                Require evidence for all P1 tail, rate and quality gates, including a frozen-candidate evaluation on unused holdout families. Run workspace build, release tests, Clippy with warnings denied and formatting checks. Publish commands, hashes, per-cell results, acceptance verdict and rollback comparison.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-promotion/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p1-trace/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p1-balanced-rate/1 ]
+}
+
+record jpegxl-rs.work.enc-p1-trace/1 : work {
+    title "P1 — Reproduce and attribute Balanced rescue costs"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-cli/src/main.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/rate.rs",
+        path "JPXL/docs/experiments/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        After P0, replay the two-anchor controller without changing decisions. Separate first estimate, correction error, structural rebuild, full entropy training and exact emission. Identify why a feasible correction can still be replaced by a smaller rescue result. Test effects of discrete quantizer steps before choosing an algorithm.
+        """
+    trace [
+        "P1 is high-memory Colab only. Balanced rate search never calls a quality metric. Inspect the two Full trainings under one rescue before changing structure or quality policy.",
+        "High contrast 3 bpp spends 49.72 of 50.65 seconds in full-phase entropy. Individual forced-cluster scans take up to 10.89 seconds per training. Cover is only 85 ms."
+    ]
+    acceptance {
+        check profile {
+            statement """
+                For each outlier report time and counts per path, with >=90% wall accounted for or the balance explicitly profiled before selecting a lever. Compare with a non-rescued control. Quantify attainable savings from avoiding each stage and rank by measured aggregate cost.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-attribution/1 ]
+        }
+        check replication {
+            statement """
+                Produce byte-for-byte baseline traces for the 63 A-v2 cells including cafe at 1/1.5 bpp and UI patches at 1.5/2/3. For each log cap, band, candidate bytes, rung, prices, rescue reason, best feasible bytes, selected bytes and final status. Account for all five expensive edge/UI cells and explain any discrepancy from 0.4.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p1-replay/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p0-baseline/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p1-balanced-rate/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-balanced-replan/1 : work {
+    title "P2 — Eliminate redundant Balanced work when reusing a cover"
+    state completed
+    scope [ path "JPXL/crates/jpxl-encode-policy/src/lib.rs", path "JPXL/tools/p2/**" ]
+    intent """
+        Profile Balanced reused-plan work on smaller inputs, remove redundant setup without changing a decision, then pair against unmodified production on one Colab high-memory host. Preserve SSIMULACRA 2, compression and holdout isolation.
+        """
+    trace [
+        "Same-host Balanced profile: median small reused plan 4.55 ms, HF setup 3.74 ms, actual quantization 0.70 ms. Every plan constructs 21 transform families.",
+        "Reuse only unscaled matrices and frequency weights in request-local workspace. Recompute steps, thresholds, lambdas and truncation weights per rung, keeping baseline DCT8 even if absent.",
+        "Instrumented 136 small reuses fell from 4.55 to 0.83 ms median, HF setup from 3.74 to 0.075 ms. Measure total encode independently with uninstrumented binaries.",
+        "Tested multi-group fresh versus anchored emission for both reuse modes, then changed rung and compared warm workspace to cold. Matrix, transform and weight changes invalidate tables.",
+        "Colab release tests initially lacked the handmade fixtures omitted by the P0 source bundle. Restoring tracked JPXL/tests fixed the suite. No test or assertion changed.",
+        "All 151 scored cases matched previous production stream, internal score and probe choices on the same host. Reuse one independent score only for identical bytes.",
+        "Small reuse requests saved 6.1% wall time. The initial mixed Q85 p95 rose on a no-reuse image, prompting an equally weighted rerun.",
+        "The Q85 repeat saved 3.3% at median and 1.9% at p95. Small planning now consumes about 12.8% of plan plus render and score."
+    ]
+    acceptance {
+        check cost {
+            statement """
+                Measure repeated planning phases and untraced paired end-to-end timing on the same host, separating small and larger images.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-replan-cost/1 ]
+        }
+        check identity {
+            statement """
+                Require stream, navigation and score identity for the measured optimization. Check no-replan, multiple probes and multi-group cases. Run workspace gates before shipping.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-replan-identity/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-calibration/1 : work {
+    title "P2 — Separate scorer drift from predictor and verification cost"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Continue the existing one-shot controller research without changing its record or treating earlier predictor data as current. Diagnose independent score differences on identical pixels before calibrating thresholds. Compare predictor confidence, shared reconstruction, and reuse of reference planes separately.
+        """
+    trace [
+        "User requested P2 on Colab high-memory only. Frozen P1 preserved the P0 quality outputs. Count every routed palette evaluation alongside VarDCT, even on losing paths.",
+        "On 96 December cells both presets missed 13 independent floors despite passing internally. Score drift persists on identical djxl pixels. Check conversion, blur and small dimensions before choosing margins.",
+        "P1 reproduced all 1,164 development quality hashes. For 25 of 26 December misses JPXL still cleared the floor on djxl pixels, isolating scorer disagreement.",
+        "Accepting feasible overshoots plus a uniform scale cushion reached 92% single-probe Fast on 25 families but grew nominal bytes 21%. Test target-dependent cushions and entropy cost separately.",
+        "The 25 screen images represent 24 families. Keep the bicycle views together for fitting and aggregate within each family before bootstrapping or summarizing BD-rate.",
+        "A decimated first observation cost 7–8 ms with median errors above five points. Extra Q85 probes and prices account for only 8.65% Fast and 16.36% Balanced."
+    ]
+    acceptance {
+        check ablation {
+            statement """
+                Evaluate at least two isolated changes with full probe, rescue, wall and RSS counts on development families. Require complete family separation and the P2 one-shot, floor and cost gates on a locked candidate before adoption.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-ablation/1 ]
+        }
+        check calibration {
+            statement """
+                Reconcile all 96 December quality cases by internal reconstruction, djxl reconstruction scored internally, and independent score. Explain the 13/48 independent misses per preset or document binary or fixture drift. Isolate conversion, blur and rounding effects with a controlled test and publish per-class score deltas.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-calibration/1 ]
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p1-balanced-rate/1 ]
+    derived_from [ @jpegxl-rs.work.pqc-one-shot-controller/3 ]
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-candidate-distortion/1 : work {
+    title "P2 — Estimate candidate quantization distortion before rendering"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/tools/p2/**"
+    ]
+    intent """
+        Use the warm DCT8 cache to compare two quantizers and retarget once with a bounded uncertainty allowance. Preserve canonical verification and the capped first-hit rule. Fit on 72 families only and keep the 20-family holdout sealed.
+        """
+    trace [
+        "Test the advice as a hypothesis. Quantize two warm DCT8 rungs using actual AQ and reconstruction lanes. Hierarchical cover, truncation, final CfL and restoration remain approximate.",
+        "Pilot median is 1.74–1.76 ms on fitting cases with p95 near 21 ms. Bound sampling and refit separately before measuring combined cost.",
+        "Full pilot improves Fast wins from 32 to 54 but reduces Balanced from 47 to 37. Median matched-score BD-rate rises 0.058% and 0.249%. Do not promote.",
+        "Discard the first pilot data. The HF kernel clears the skipped LLF slot. Assign DC after HF, assert independently reconstructed DC in a regression test, then refit both models.",
+        "Corrected isolated run supersedes the discarded metrics. Fast probes 1.949 to 1.638, Balanced 2.072 to 2.268. Four Balanced rescues and individual independent losses above two points prevent promotion.",
+        "With bounded sampling, paired Q85 ratios were 0.912 Fast and 0.973 Balanced. The latter interval spans parity. Neither qualifies. Retry counts and size disqualify both independently."
+    ]
+    acceptance {
+        check pilot {
+            statement """
+                Measure pilot cost, candidate-specific calibration and probe outcomes on the disjoint family screen.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-distortion-pilot/1 ]
+        }
+        check quality {
+            statement """
+                Compare nominal bytes, independent deficits, individual losses and matched-score BD-rate with P1. Preserve defaults unless the full P2 gates pass.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-distortion-quality/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-correction-utility/1 : work {
+    title "P2 — Price first-quantizer changes by bytes, independent score risk and net time"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    intent """
+        Keep Balanced's cached planner and exact verification. Predict cost and external risk before an optional first-rung move. Include feature collection on vetoes. Use a high-memory Colab host throughout. Never select on holdout or promote a compression, speed or quality regression.
+        """
+    trace [
+        "The archived family-excluded outcomes lacked independent scores and separate collection costs. Replay supported directions on this host, including collect-and-veto and no-collection controls.",
+        "Use 56 small Balanced fitting families at Q75, Q85 and Q90. Keep the model and corrections away from larger unsupported tiers, Fast and the holdout.",
+        "Matched 168 fitting controls and 101 supported alternate outcomes. Measured two mirrored timing blocks per request with collection off, collection only and correction.",
+        "A continuous margin model predicted 38.24 misses versus four. Two extreme deficits from one family distorted the residuals. Keep both and predict the binary event directly.",
+        "Freeze before screening. Held-family probability estimates total 4.25 misses but Brier 0.0402 trails constant prevalence. Only Q85 covered pooled collection cost in fitting.",
+        "Cross-checked the 151 active encodes and all 32 supported alternatives. Feature collection ran at Q85 only. No Q85 alternative predicted both byte and score preservation.",
+        "Keep fitting outcomes, forced diagnostics and the active decision separate. Add a receipt check for family disjointness, frozen gate decisions and every timed stream.",
+        "Just two alternatives preserved bytes and independent quality. One reduced both probes and time. The frozen selector missed it, providing no reliable incremental speedup.",
+        "Clean Colab workspace gates passed with 1,823 release tests. Read-only review and owner checks verified the separate screen and action receipts. No production change."
+    ]
+    acceptance {
+        check fit {
+            statement """
+                Measure same-host baseline versus observation versus correction for the small Balanced fitting families. Train with independent SSIMULACRA 2 labels and report family-excluded validation, cost and veto logic before looking at the screen.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-utility-fit/1 ]
+        }
+        check screen {
+            statement """
+                Freeze and run the gate before reconstruction. Check every decision, independent scores, internal floors, byte changes, matched-score BD-rate and control cases. Report the promotion decision.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-utility-screen/1 ]
+        }
+        check time {
+            statement """
+                Use paired untraced same-host timing to include collection costs even when there is no move. Check hashes, probe counts and the P2 time gate. Run the workspace checks.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-utility-time/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-finalist-replay/1 : work {
+    title "P2 — Replay the eventual verified quantizer on its fixed transform cover"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    intent """
+        Quantify how much repeat verification comes from the initial rung, the first-probe cap and structure changes. Replay the actual fixed-control winner on 63 non-routed fitting families for Fast and Balanced at all six targets on one high-memory CPU Colab runtime. Keep the screen and holdout sealed. Check bytes and independent SSIMULACRA 2 without changing defaults.
+        """
+    trace [
+        "Expand the suggested replay to Fast and Balanced at all six targets. Read the chosen quantizer after final pricing to avoid guessing from identical probe scores.",
+        "Use two additional traced fixed-cover scores at ±1/32 octave after zero selection to estimate local acceptance width. Exclude them from navigation and untraced timings.",
+        "Treat structure drift as a separate flag and give it priority in a disjoint partition. Compare independent target clearance separately from control non-regression.",
+        "Before timing, rotate the center pair across three mirrored blocks. Six pairs per control place every arm at every position once. Bootstrap by family.",
+        "The rebuilt production executable hash differs from the earlier sweep. Pin this build, compare every production stream with its archived hash and remeasure all outputs locally on Colab.",
+        "All 672 small requests completed. Normal replay reached 286/336 Fast and 321/336 Balanced single probes. Removing the cap added 37 and seven, respectively.",
+        "Local slopes were nonpositive on 43 small requests. Report the observed window separately, with piecewise interpolation and explicit limits on estimating the whole acceptance width.",
+        "All 756 production hashes matched. Verified starts reduced 569 fixed repeats by 499 under normal navigation. The wider band removed 49 more, predominantly Fast.",
+        "Fifteen fixed controls changed production streams. Count those separately before attributing clean gains to seed precision or cap behavior. All repeated wide-arm cases need further diagnosis.",
+        "Removing the cap at the real predictor reached 26 Fast requests and no Balanced requests. It enlarged 25 streams. Preserve the existing stop rule.",
+        "The repeat check initially compared numeric strings against three auxiliary scores. Numeric parsing restored exact equality on all 181 outcomes. No scoring tolerance was introduced.",
+        "At Q95, JPXL scored 27 independent misses per preset as passing on the same djxl images. Separate scorer calibration from crossing prediction."
+    ]
+    acceptance {
+        check limits {
+            statement """
+                Partition repeat causes, record seed errors and local band widths with limitations, measure paired encode time, verify the workspace and record promotion disposition.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-finalist-limits/1 ]
+        }
+        check preservation {
+            statement """
+                Compare final hashes, bytes, internal floor and fresh independent SSIMULACRA 2 for both controls and replays. Report Q95 separately, drift and strict preservation.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-finalist-preservation/1 ]
+        }
+        check replay {
+            statement """
+                Reproduce production and fixed-zero controls. Read the actual chosen rung after pricing. Verify fixed-cover and chroma identity, the first score and the two replay arms across 756 requests.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-finalist-replay/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p2-neighboring-quantizers/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-highq-guard/1 : work {
+    title "P2 — Separate high-quality scorer disagreement and test a bounded guard"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        path "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs"
+    ]
+    intent """
+        Use the same fitting-only Colab controls as the spatial study. Separate the JPXL score on its own and djxl pixels from independent scoring. Evaluate a bounded high-Q guard separately, leaving Q85 and below and the short-axis outlier on unchanged production. Do not combine with tile search.
+        """
+    trace [
+        "Do not mix the guard with spatial starts. Calibrate the 75th percentile of the internal minus independent gap with nonnegative ramp and flatness terms, leaving one family out.",
+        "Use the training target's 90th-percentile gap capped at 1.25 points. Keep the short-axis guard zero and leave Q85 and below on production.",
+        "Each Q95 production stream matched the archived hash. JPXL self-decode rescored within half a millionth of the in-loop score across both presets.",
+        "Isolate Q90–95 threshold changes from the tile intervention. Exclude both targets of each evaluated family from the fit and verify Q50–85 bytes separately.",
+        "The bounded guard recovered 31 Fast and 27 Balanced misses with no new misses. Q95 bytes rose over 5% and matched-score medians also rose.",
+        "All 504 lower-target streams reproduced byte for byte. Keep the zero guard. The 256×80 case still determines both worst deficits."
+    ]
+    acceptance {
+        check gaps {
+            statement """
+                Report Q95 self-decode and djxl scoring gaps without attributing file-hash differences to specific pixel mechanisms.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-highq-gaps/1 ]
+        }
+        check guard {
+            statement """
+                Measure Q90 and Q95 internal floors, independent misses, deficits, sizes and matched-score BD-rate from new guard streams with out-of-family calibration on fitting only. Retain production unless justified.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-highq-guard/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p2-finalist-replay/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-neighboring-quantizers/1 : work {
+    title "P2 — Measure neighboring Balanced starting quantizers under a fixed transform cover"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    intent """
+        Measure neighboring initial rungs on Balanced fitting families only at Q75, Q85 and Q90. Hold cover and chroma correlation fixed, isolate the effect of disabling fresh structure rebuilds and compare with real production. Preserve the exact floor, compression and independent SSIMULACRA 2. One high-memory CPU Colab host. No selector training, screen or holdout evaluation.
+        """
+    trace [
+        "Freeze eight offsets on all 63 fitting families at Q75/85/90. Test literal adjacent rungs and both signs of 1/16, 1/8 and 1/4 octave.",
+        "Keep the normal first plan as the unscored anchor. Cap fixed arms at one structure, fingerprint block geometry and CfL per plan, and retain separate production controls.",
+        "Require no byte growth and independent score at least the target and both controls. Time qualifying probe reductions separately. Use no screen or holdout labels.",
+        "Small tier complete. Of 126 repeats, 79 had an internal one-shot alternative, 76 also cleared the independent floor and only nine preserved both bytes and score.",
+        "Each small one-probe win occurred at one wider offset. Neither adjacent ladder rung sufficed. Timing selection uses probe count, bytes and score before measuring elapsed time.",
+        "Separate one-probe misses where two sampled starts protect different constraints from cases where no start protects one of them. Keep this analysis outside timing selection.",
+        "Clean high-memory Colab workspace passed format, build, Clippy and release tests, 1,823 passed and 12 ignored. Disposable pilot policy tests passed, 191 and two ignored.",
+        "On all 21 larger requests, nine production repeats could each meet the internal target in one probe. None preserved both compression and independent quality.",
+        "Twenty moves reduced probes on 16 small requests. Every chosen move beat both controls in at least three of four pairs. Selection required hindsight.",
+        "One-shot coverage reached only 63/189 even with known outcomes. Next separate offset spacing from mandatory verification by starting at the eventual fixed-cover finalist."
+    ]
+    acceptance {
+        check cover {
+            statement """
+                Verify the first rendered quantizer and fixed cover and chroma identity throughout each run. Separate the fixed zero-offset control from production and account for all fitting cases.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-neighbors-cover/1 ]
+        }
+        check opportunity {
+            statement """
+                Measure paired encode time on qualifying cases with stream checks on one host. Quantify one-probe opportunities and ascertain whether any uniform offset merits promotion. Verify the clean workspace.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-neighbors-opportunity/1 ]
+        }
+        check quality {
+            statement """
+                Record production and neighboring scores, bytes and probe counts. Require internal success, no larger stream and independent SSIMULACRA 2 at least target and control for any preservation claim.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-neighbors-quality/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-nonrouted-seed-render/1 : work {
+    title "P2 — Reduce first render setup and calibrate non-routed seeds"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-plan-render/**",
+        path "JPXL/tools/p2/**"
+    ]
+    intent """
+        Measure whether linear construction of the depth classifier can save first-render time without changing scores. Evaluate a risk-adjusted non-routed seed against P1 on family-separated development cases. Preserve the published verifier and keep the holdout sealed until promotion is plausible.
+        """
+    trace [
+        "P1 builds 65,536 guide entries using two independent threshold searches each. Test a monotone cursor with unchanged scalar cutoffs and scoring.",
+        "The prior residual fit was never exercised in the encoder. Test two fixed log-scale reserves on the family-separated non-routed screen without changing canonical verification.",
+        "The cursor preserved all 368 timed probe paths. Median first-render ratios 0.500/0.625 translate to 0.977/0.989 total. Isolate it in production and check every guide endpoint."
+    ]
+    acceptance {
+        check render {
+            statement """
+                Check the depth classifier against scalar reference and P1 streams, then compare paired first-render and total Q85 costs.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-guide-scan/1 ]
+        }
+        check seed {
+            statement """
+                Report verified one-probe rate, independent misses, size and matched-score BD-rate by preset on non-routed development families. Keep failed candidates out of defaults.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-residual-seed/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-postquant/1 : work {
+    title "P2 — Predict quality from the selected quantized plan before rendering"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/tools/p2/**"
+    ]
+    intent """
+        Collect residuals after final truncation with selected transform geometry and actual luma prediction. Test a bounded anchor reuse correction before the first canonical score. Preserve P1 verification and isolate the holdout.
+        """
+    trace [
+        "The final quantizer already holds the selected LF samples, truncated Y lane and actual CfL-corrected X/B codes. Observe these before rendering to avoid another cover search.",
+        "Use a single correction on the captured anchor. Compare out-of-family errors to seed covariates alone, and count discarded plans separately from full probes.",
+        "Leave-family-out median absolute first-score error fell from 1.449 to 1.218 Fast and 1.244 to 0.911 Balanced. Freeze both fits before the disjoint screen."
+    ]
+    acceptance {
+        check pilot {
+            statement """
+                Measure prediction accuracy and repeat probes on the fixed disjoint development screen, counting any extra planning work.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-postquant-pilot/1 ]
+        }
+        check quality {
+            statement """
+                Compare nominal bytes, independent deficits, individual losses and matched-score BD-rate with P1. Preserve defaults unless the full P2 gates pass.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-postquant-quality/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-reprice-selective/1 : work {
+    title "P2 — Retest Balanced selective first-quantizer correction at 12.8% replan cost"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs"
+    ]
+    intent """
+        Compare the selective gate against production with cached planning on one high-memory Colab host. Freeze the existing model, risk and uncertainty checks. Reprice only the small Balanced tier, keep directions without local support off and seal the holdout. Preserve compression and independent SSIMULACRA 2.
+        """
+    trace [
+        "Rebuilt the cached production binary with its prior hash. Freeze the 12.8% share independently of a new host measurement and keep the original model and risks.",
+        "All four pooled safe directions pass the small-tier checks. Only seven larger fitting families exist versus twelve required. Skip unsupported large corrections and Fast.",
+        "The new host measured 15.68% across 450 fitting reuses. Keep 12.8% as the primary gate and replay stricter cutoffs on actually measured pairs.",
+        "The pilot passes its policy tests. A Q85 correction cleared the internal threshold but missed independent verification. Repeat all changed pairs before drawing a conclusion.",
+        "Only 17 of 54 observed plans moved. They saved 13 full probes, yet Q85 was 1.1% slower than cached production. Leave the pilot disabled.",
+        "The independent Q85 miss shares its predicted gain with a successful correction. A stricter threshold rejects both. Every nonempty higher-price replay still increased bytes.",
+        "All 34 fresh score repeats matched. Production passed build, format, Clippy and 1,823 release tests. Retain the cached planner without activating the diagnostic gate."
+    ]
+    acceptance {
+        check cost {
+            statement """
+                Measure plan, one-probe and full-probe counts and hash-checked paired untraced encode times against the optimized planner on the same host. Report the promotion outcome and remaining P2 gaps.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-reprice-cost/1 ]
+        }
+        check quality {
+            statement """
+                Verify decisions against independent replay and compare exact internal floors, same-host external scores, bytes, matched-score curves and December Q95. Withhold promotion on quality or compression regression.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-reprice-quality/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-routing-and-first-price/1 : work {
+    title "P2 — Avoid redundant routed scores and reduce first-candidate cost"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-perceptual/**",
+        path "JPXL/crates/jpxl/src/lib.rs",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        The conservative seed cannot meet the Fast one-probe or cost gates. Try selecting a route before the first render on high-confidence text and UI, preserving exact verification and falling back to full competition when uncertain. Separately profile and cut first-plan, training and emission cost. Keep the scorer version and the P0 split fixed. Reject nominal overspending as a substitute for better ranking. Compare same-Q size, matched-score compression and independent per-case losses.
+        """
+    trace [
+        "Test a palette-first arm at Q75+ up to 3072 colours against P1. Separately cache token counts for edge pricing only, keeping accepted merges on the original scorer.",
+        "Two predicted losses occur on high-Q exact escapes. Cache the palette competition for VarDCT comparison on exact escapes, while keeping small native palettes eligible.",
+        "Cache-only ABBA preserved 200 streams. First exact prices fell 4.9% Fast and 8.1% Balanced, but full wall only 1.5% and 3.4%.",
+        "Broad route-first saved 25.6% Fast and 27.9% Balanced on nine Q85 images. The limited reach prevents a full-panel speed claim.",
+        "Guarded selection matches all 72 affected hashes. Feasibility is restored, but P1 plus routing alone wins only 138/582 and 166/582. Keep promotion pending."
+    ]
+    acceptance {
+        check cost {
+            statement """
+                Isolate first-candidate cost from extra probes in paired Q85 runs, verifying stream identity on lossless cost changes and measuring matched-score bytes on lossy changes. Explain the contribution to the 20% goal separately for each preset.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-token-pricing/1 ]
+        }
+        check promotion {
+            statement """
+                For a frozen combined build, pass the P2 one-shot, cost and floor checks including the holdout once, the standing quality checks and Contract B before changing defaults.
+                """
+            method observation
+        }
+        check route {
+            statement """
+                On family-separated development images, compare a route-first arm with full competition. Report all attempts, including losing palette scores, exact shortcuts, size and independent quality regressions. Demonstrate the combined controller can still reach 632/702 one-probe wins per preset before opening the holdout.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-route-first/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p2-calibration/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-selective-correction/1 : work {
+    title "P2 — Decide whether to correct with uncertainty and the cost of replanning"
+    state completed
+    scope [ path "JPXL/crates/jpxl-encode-policy/**", path "JPXL/tools/p2/**" ]
+    intent """
+        Keep the initial quantizer when prediction risk or replanning cost outweighs the expected probe saving. Test on disjoint development families against P1 and unconditional postquant, preserving canonical verification and the sealed holdout.
+        """
+    trace [
+        "Small reused plans cost about 3% of scoring on Fast but 89% on Balanced in archived P1 traces. Use separate effort and size costs, never live timing.",
+        "Measure actual corrections from leave-family-out predictions on the 63 fitting families. Keep previous calibration and step so each screen output must match P1 or postquant exactly.",
+        "Freeze 63 signed log errors per target and four P1 plan cost shares. Reject unsupported, high-loss, high-growth and non-saving directions before estimating distortion.",
+        "Corrections require 75% directional confidence and expected hit improvement above plan share. If both directions fail even assuming a miss, skip collection before quantization.",
+        "The selected Balanced moves all displaced existing P1 hits. Inspect support by the same size tier as cost. Only seven fitting families reach the large tier.",
+        "Archived independent scores differ on byte-identical streams. Re-encode P1 and rescore on this host, matching archived stream and djxl output hashes separately."
+    ]
+    acceptance {
+        check quality {
+            statement """
+                Report internal floor, independent score including Q95, file sizes, matched-quality BD-rate and paired Q85 cost versus P1. Keep defaults unless all promotion checks pass.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-selective-quality/1 ]
+        }
+        check selectivity {
+            statement """
+                Freeze an effort-specific rule using only fitting families. Measure lost and gained hits, corrections, discarded plans, full probes, and unchanged stream identity on the fixed development screen.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-selective-selectivity/1 ]
+        }
+    }
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p2-spatial-tiles/1 : work {
+    title "P2 — Test native post-filter tiles before the first verified probe"
+    state completed
+    scope [
+        path "JPXL/crates/jpxl-encode-policy/src/lib.rs",
+        path "JPXL/crates/jpxl-encode-policy/src/quality.rs",
+        path "JPXL/crates/jpxl-perceptual/src/ssimulacra2.rs",
+        path "JPXL/crates/jpxl-plan-render/src/lib.rs"
+    ]
+    intent """
+        Measure native-depth 64-pixel spatial cores, stratified pooled scale terms and one- versus two-point quantizer correction on the frozen 756 fitting requests. Include collection, tile requantization and full replanning. Keep the published metric, cap and checks intact. Use a single high-memory Colab CPU host. Exclude screen and holdout.
+        """
+    trace [
+        "Keep the 2.5 cap and production verification. Compare the supplied one- and two-point designs at all six targets. Treat any high-Q guard as separate.",
+        "Native patch parity passed with clipped edges, Gaborish plus EPF and a cross-LF-group tile. Direct halo-blurred candidate moments nevertheless scored an identical patch 99.58493.",
+        "Use the algebraic differences B−A, B²−A² and A(B−A) for local blur, adding retained full-frame moments. An unchanged candidate must score 100 without special-casing.",
+        "Source-residual blurs passed the 100-point identity and one-pixel perturbation tests. At Q85 all 328 predicted and 266 selectively requantized cores equaled the full-frame pixels bit for bit.",
+        "Use two tiles on the small tier. Keep full-plan verification and fresh-structure rescue active. Join the archived fixed winner as a label, rescoring both controls on this host.",
+        "On the 672 small requests, one point saved more probes than two. Balanced independent misses rose from 41 to 54 despite a nearly flat family-median BD-rate.",
+        "Median small-frame collection exceeded the proposed budget on both presets. Ranking cost about nine microseconds. Rendering and scoring dominated the first observation.",
+        "Across all six targets, just 8 of 99 Fast and 6 of 99 Balanced new one-probe successes preserved both controls and the independent floor.",
+        "All 619 second-point samples ordered correctly. The secant still increased median winning-scale error over one point, especially on Balanced.",
+        "Six Q85 timings per arm left all four overall confidence intervals crossing parity. Keep production and stop before the screen."
+    ]
+    acceptance {
+        check accuracy {
+            statement """
+                Measure first score and winner-scale errors, retained and moved starts, probes, strict preservation, bytes, matched-score BD-rate, independent scores and misses for both presets.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-spatial-accuracy/1 ]
+        }
+        check cores {
+            statement """
+                Demonstrate bit-identical tile cores against the full post-filter renderer before the sweep and check identity, support, sampling and fixed-cover requantization.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-spatial-cores/1 ]
+        }
+        check cost {
+            statement """
+                Measure tile collection and same-host paired Q85 time including all plans, verify the clean workspace and state promotion disposition.
+                """
+            method observation
+            verified_by [ @jpegxl-rs.evidence.enc-p2-spatial-cost/1 ]
+        }
+    }
+    after [ @jpegxl-rs.work.enc-p2-finalist-replay/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p2-verified-quality/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p3-content/1 : work {
+    title "P3 — Compare byte-constrained routing and selective Fast tools"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Compare the shipped default described by the December verification with the historical jpegxl-rs.work.text-aware-routing study. Measure whether a competing Modular candidate can fit a hard byte ceiling and beat VarDCT on independent score. Evaluate chroma-from-luma, quantization and coefficient decisions separately before combining them.
+        """
+    acceptance {
+        check routing {
+            statement """
+                Compare routing off, existing quality routing and an experimental budget-aware path on matched images. Record candidate bytes, external score, CPU time, route and false positives. Zero emitted over-budget streams and no more than 3% median time added on photo controls for routing alone.
+                """
+            method observation
+        }
+        check tools {
+            statement """
+                Publish at least two single-tool Fast ablations and one combined screen with equal-score size, wall and RSS deltas against P2. Freeze the selected policy before the P3 class and outlier checks.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p2-verified-quality/2 ]
+    derived_from [ @jpegxl-rs.evidence.colab-v2-verification-2026-12-17/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p3-compression/1 ]
+}
+
+record jpegxl-rs.work.enc-p4-kernels/1 : work {
+    title "P4 — Profile live buffers and optimize measured hot paths"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode-policy/**",
+        path "JPXL/crates/jpxl-encode/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Start with stage profiles and peak live allocations on the promoted P3 configuration. Measure a scalar change before adding a parallel or vector variant. Retain the scalar implementation for comparison.
+        """
+    acceptance {
+        check profile {
+            statement """
+                For small and large anchors in both modes, rank at least the three largest sampled CPU costs and three largest contributors to simultaneous live memory. Report unknown fractions and compare against end-to-end time and peak RSS.
+                """
+            method observation
+        }
+        check verification {
+            statement """
+                For every retained candidate attach a paired release A/B with hash comparison, dispatch and thread-count matrix, and profile after the change. Require all P4 checks and zero workspace build, release test, strict Clippy or formatting failures.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p3-compression/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p4-throughput/1 ]
+    author "dk"
+}
+
+record jpegxl-rs.work.enc-p5-effort/1 : work {
+    title "P5 — Choose a lossless operating point and rerun the full comparison"
+    state proposed
+    scope [
+        path "JPXL/crates/jpxl-cli/**",
+        path "JPXL/crates/jpxl-encode/src/lossless.rs",
+        path "JPXL/crates/jpxl-encode/src/modular/**",
+        path "JPXL/tools/**"
+    ]
+    intent """
+        Measure e1–9 before adding a policy. Test sampled predictor and transform choices against a fixed-effort control. Freeze the winning configuration on development data and validate it against the P0 holdout. Keep separate evidence for the recommended default and dense option.
+        """
+    acceptance {
+        check final {
+            statement """
+                Archive the frozen P0 replay for both modes of VarDCT and Modular, with the same scorer and effort grid. Report each P1–P5 gate as pass, fail or unresolved and show per-class and overall confidence intervals. No missing measurements, new correctness failures or unapproved changes to default behavior. Run the full workspace gates.
+                """
+            method observation
+        }
+        check frontier {
+            statement """
+                For every effort and class report geometric mean bytes, paired throughput, RSS and exactness. Compare at least one content-aware alternative to the strongest fixed setting and record choice frequency, overhead and worst regression.
+                """
+            method observation
+        }
+    }
+    after [ @jpegxl-rs.milestone.enc-p4-throughput/1 ]
+    part_of [ @jpegxl-rs.milestone.enc-p5-modular/1 ]
+    author "dk"
+}
+
 record jpegxl-rs.work.encoder-optimization-plan/1 : work {
     title "Encoder optimization plan of record"
     state completed

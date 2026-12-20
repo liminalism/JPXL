@@ -107,17 +107,177 @@ pub(crate) struct TrainedModel {
     pub hybrid_uint: Vec<HybridUintPlan>,
 }
 
+/// Per-config pre-tokenized histogram for exact, allocation-free edge pricing.
+///
+/// Every field is strictly additive across disjoint merges:
+/// `counts[t]` sums per token, `total` sums, and `raw_bits` is an exact integer
+/// count of extra bits represented in `f64` (exact up to `2^53`).
+#[derive(Clone)]
+struct CachedTokens {
+    /// Dense token counts up to the highest nonzero token + 1 (no trailing zeros).
+    counts: Vec<u64>,
+    total: u64,
+    raw_bits: f64,
+}
+
+impl CachedTokens {
+    fn from_values(
+        values: &[(u32, u64)],
+        config: (u32, u32, u32),
+        table: &[(u8, u8)],
+    ) -> Option<Self> {
+        let config = HybridUintConfig::new(config.0, config.1, config.2).ok()?;
+        let mut counts = [0u64; 256];
+        let mut len = 0usize;
+        let mut total = 0u64;
+        let mut raw_bits = 0.0f64;
+        for &(value, count) in values {
+            let (index, bits) =
+                if let Some(&(token, bits)) = table.get(usize::try_from(value).ok()?) {
+                    (usize::from(token), u32::from(bits))
+                } else {
+                    let split = config.tokenize(value).ok()?;
+                    (usize::try_from(split.token).ok()?, split.extra_bits)
+                };
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "counts and bit widths stay far inside f64's exact range"
+            )]
+            {
+                raw_bits += count as f64 * f64::from(bits);
+            }
+            *counts.get_mut(index)? += count;
+            len = len.max(index + 1);
+            total += count;
+        }
+        Some(Self {
+            counts: counts.get(..len)?.to_vec(),
+            total,
+            raw_bits,
+        })
+    }
+
+    fn price_merged(a: &Self, b: &Self) -> f64 {
+        let total = a.total + b.total;
+        if total == 0 {
+            return 0.0;
+        }
+        let len = a.counts.len().max(b.counts.len());
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "counts stay far inside f64's exact range"
+        )]
+        let total_f = total as f64;
+        let mut shannon = 0.0f64;
+        for i in 0..len {
+            let c = a.counts.get(i).copied().unwrap_or(0) + b.counts.get(i).copied().unwrap_or(0);
+            if c != 0 {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "counts stay far inside f64's exact range"
+                )]
+                let cf = c as f64;
+                let p = cf / total_f;
+                shannon += -cf * p.log2();
+            }
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "alphabet sizes stay small; tokens are logarithmic in value"
+        )]
+        let signal = HISTOGRAM_FIXED_BITS + HISTOGRAM_PER_SYMBOL_BITS * len.max(1) as f64;
+        shannon + (a.raw_bits + b.raw_bits) + signal
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if other.counts.len() > self.counts.len() {
+            self.counts.resize(other.counts.len(), 0);
+        }
+        for (dst, &src) in self.counts.iter_mut().zip(&other.counts) {
+            *dst += src;
+        }
+        self.total += other.total;
+        self.raw_bits += other.raw_bits;
+    }
+}
+
+/// Additive sufficient statistics for [`fingerprint`].
+#[derive(Clone, Copy, Default)]
+struct FingerprintStats {
+    total: u64,
+    zeros: u64,
+    class_sum: f64,
+}
+
+impl FingerprintStats {
+    fn from_values(values: &[(u32, u64)]) -> Self {
+        let mut total = 0u64;
+        let mut zeros = 0u64;
+        let mut class_sum = 0.0f64;
+        for &(v, c) in values {
+            total += c;
+            if v == 0 {
+                zeros += c;
+            }
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "counts stay far inside f64's exact range"
+            )]
+            {
+                class_sum += f64::from(32 - v.leading_zeros()) * c as f64;
+            }
+        }
+        Self {
+            total,
+            zeros,
+            class_sum,
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            total: self.total + other.total,
+            zeros: self.zeros + other.zeros,
+            class_sum: self.class_sum + other.class_sum,
+        }
+    }
+
+    fn fingerprint(self) -> (u32, u32) {
+        if self.total == 0 {
+            return (0, 0);
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "counts stay far inside f64's exact range"
+        )]
+        let mean_class = self.class_sum / self.total as f64;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "zero fraction is in 0..=1000 and mean_class * 100 is in 0..=3200, both far inside u32"
+        )]
+        (
+            (self.zeros * 1000 / self.total) as u32,
+            (mean_class * 100.0).max(0.0) as u32,
+        )
+    }
+}
+
 /// One cluster's state during the merge loop.
 #[derive(Clone)]
 struct Cluster {
     /// Which pre-contexts it covers (ascending).
     contexts: Vec<usize>,
-    /// Raw value counts, ascending by value.
+    /// Raw value counts, ascending by value (empty when `cached` handles all configs).
     values: Vec<(u32, u64)>,
+    /// Optional per-candidate-config pre-tokenized counts (exact, additive).
+    cached: Option<Vec<CachedTokens>>,
     /// Cost of coding this cluster alone, in bits.
     cost: f64,
     /// The configuration that cost was achieved with.
     config: (u32, u32, u32),
+    /// Additive sufficient statistics for `fp`.
+    fp_stats: FingerprintStats,
     /// Cached `(zero_permille, mean_class_centis)` fingerprint of `values`.
     fp: (u32, u32),
     /// Bumped on every merge; stale queue entries check it.
@@ -157,35 +317,67 @@ fn merge_values(a: &[(u32, u64)], b: &[(u32, u64)]) -> Vec<(u32, u64)> {
     out
 }
 
-/// Exact data cost of coding `values` under `config`: Shannon over the token
-/// distribution plus the raw bits every value carries.
+// The same coefficient magnitudes recur across neighbouring cluster trials.
+// Cache only what pricing consumes. The encoder's tokenizer remains the source
+// of both the table and the unbounded tail. No frame data survives a request.
+type TokenCosts = Vec<(u8, u8)>;
+
+fn cost_tables() -> &'static [TokenCosts] {
+    static TABLES: std::sync::OnceLock<Vec<TokenCosts>> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        CANDIDATE_CONFIGS
+            .iter()
+            .map(|&(s, m, l)| {
+                let Ok(config) = HybridUintConfig::new(s, m, l) else {
+                    return Vec::new();
+                };
+                (0..2048)
+                    .map_while(|value| {
+                        let split = config.tokenize(value).ok()?;
+                        Some((
+                            u8::try_from(split.token).ok()?,
+                            u8::try_from(split.extra_bits).ok()?,
+                        ))
+                    })
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+#[cfg(any(feature = "g5-bounded-entropy", test))]
 fn data_cost(values: &[(u32, u64)], config: (u32, u32, u32)) -> Option<f64> {
+    price_tokens(values, config, &[])
+}
+
+/// Shannon over the token distribution plus the raw bits every value carries.
+fn price_tokens(values: &[(u32, u64)], config: (u32, u32, u32), table: &[(u8, u8)]) -> Option<f64> {
     let config = HybridUintConfig::new(config.0, config.1, config.2).ok()?;
-    // Hybrid-uint tokens have a compact alphabet. Count them directly by
-    // token instead of maintaining a sorted sparse vector with a binary
-    // search and insertion for every raw value. Iterating the dense vector
-    // below still visits populated tokens in the same ascending order, so the
-    // floating-point cost and strict candidate tie rules remain unchanged.
-    let mut token_counts: Vec<u64> = Vec::new();
+    // Every candidate's largest token fits in a byte (checked in tests).
+    // Only visit the populated prefix, in the original ascending token order.
+    let mut counts = [0u64; 256];
+    let mut len = 0;
+    let mut total = 0u64;
     let mut raw_bits = 0.0f64;
     for &(value, count) in values {
-        let split = config.tokenize(value).ok()?;
+        let (index, bits) = if let Some(&(token, bits)) = table.get(usize::try_from(value).ok()?) {
+            (usize::from(token), u32::from(bits))
+        } else {
+            let split = config.tokenize(value).ok()?;
+            (usize::try_from(split.token).ok()?, split.extra_bits)
+        };
         #[allow(
             clippy::cast_precision_loss,
             reason = "counts and bit widths stay far inside f64's exact range"
         )]
         {
-            raw_bits += count as f64 * f64::from(split.extra_bits);
+            raw_bits += count as f64 * f64::from(bits);
         }
-        let index = usize::try_from(split.token).ok()?;
-        if index >= token_counts.len() {
-            token_counts.resize(index.checked_add(1)?, 0);
-        }
-        if let Some(entry) = token_counts.get_mut(index) {
-            *entry += count;
-        }
+        *counts.get_mut(index)? += count;
+        len = len.max(index + 1);
+        total += count;
     }
-    let total: u64 = token_counts.iter().sum();
+    let token_counts = counts.get(..len)?;
     if total == 0 {
         return Some(0.0);
     }
@@ -228,8 +420,18 @@ fn best_config_with(
     candidates: &[(u32, u32, u32)],
 ) -> (f64, (u32, u32, u32)) {
     let mut best = (f64::INFINITY, (4u32, 2u32, 0u32));
-    for &candidate in candidates {
-        if let Some(cost) = data_cost(values, candidate)
+    let tables = cost_tables();
+    for (index, &candidate) in candidates.iter().enumerate() {
+        // Bounded training ranks a subset in a different order.
+        let slot = if CANDIDATE_CONFIGS.get(index) == Some(&candidate) {
+            Some(index)
+        } else {
+            CANDIDATE_CONFIGS.iter().position(|&c| c == candidate)
+        };
+        let table = slot
+            .and_then(|i| tables.get(i))
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(cost) = price_tokens(values, candidate, table)
             && cost < best.0
         {
             best = (cost, candidate);
@@ -241,6 +443,7 @@ fn best_config_with(
 /// A fingerprint that sorts similar raw distributions near each other: the
 /// zero fraction first (the dominant axis for quantized coefficients), then
 /// the mean magnitude class.
+#[cfg(test)]
 fn fingerprint(values: &[(u32, u64)]) -> (u32, u32) {
     let total: u64 = values.iter().map(|&(_, c)| c).sum();
     if total == 0 {
@@ -686,6 +889,67 @@ fn map_in_order<T: Send>(
     }
 }
 
+fn prepare_cached_tokens(
+    values: &[(u32, u64)],
+    candidates: &[(u32, u32, u32)],
+) -> Option<Vec<CachedTokens>> {
+    if candidates.len() > 2 {
+        return None;
+    }
+    let tables = cost_tables();
+    let mut out = Vec::with_capacity(candidates.len());
+    for (index, &candidate) in candidates.iter().enumerate() {
+        let slot = if CANDIDATE_CONFIGS.get(index) == Some(&candidate) {
+            Some(index)
+        } else {
+            CANDIDATE_CONFIGS.iter().position(|&c| c == candidate)
+        };
+        let table = slot
+            .and_then(|i| tables.get(i))
+            .map_or(&[][..], Vec::as_slice);
+        out.push(CachedTokens::from_values(values, candidate, table)?);
+    }
+    Some(out)
+}
+
+fn best_config_merged(
+    ca: &Cluster,
+    cb: &Cluster,
+    candidates: &[(u32, u32, u32)],
+) -> (f64, (u32, u32, u32)) {
+    if let (Some(ta), Some(tb)) = (&ca.cached, &cb.cached) {
+        let mut best = (f64::INFINITY, (4u32, 2u32, 0u32));
+        for ((a, b), &candidate) in ta.iter().zip(tb).zip(candidates) {
+            let cost = CachedTokens::price_merged(a, b);
+            if cost < best.0 {
+                best = (cost, candidate);
+            }
+        }
+        return best;
+    }
+    let merged = merge_values(&ca.values, &cb.values);
+    best_config_with(&merged, candidates)
+}
+
+fn best_config_single(
+    cached: &[CachedTokens],
+    candidates: &[(u32, u32, u32)],
+) -> (f64, (u32, u32, u32)) {
+    let empty = CachedTokens {
+        counts: Vec::new(),
+        total: 0,
+        raw_bits: 0.0,
+    };
+    let mut best = (f64::INFINITY, (4u32, 2u32, 0u32));
+    for (t, &candidate) in cached.iter().zip(candidates) {
+        let cost = CachedTokens::price_merged(t, &empty);
+        if cost < best.0 {
+            best = (cost, candidate);
+        }
+    }
+    best
+}
+
 fn train_with_configs(
     census: &CensusSink,
     candidates: &[(u32, u32, u32)],
@@ -707,28 +971,46 @@ fn train_with_configs(
         }
         live_values.push((index, values));
     }
-    let costs = map_in_order(executor, live_values.len(), |i| {
-        live_values
-            .get(i)
-            .map(|(_, values)| best_config_with(values, candidates))
-            .unwrap_or((f64::INFINITY, (4, 2, 0)))
+    let init_data = map_in_order(executor, live_values.len(), |i| {
+        live_values.get(i).map_or_else(
+            || {
+                (
+                    (f64::INFINITY, (4, 2, 0)),
+                    None,
+                    FingerprintStats::default(),
+                )
+            },
+            |(_, values)| {
+                let fp_stats = FingerprintStats::from_values(values);
+                if let Some(cached) = prepare_cached_tokens(values, candidates) {
+                    let best = best_config_single(&cached, candidates);
+                    (best, Some(cached), fp_stats)
+                } else {
+                    (best_config_with(values, candidates), None, fp_stats)
+                }
+            },
+        )
     });
     let mut clusters: Vec<Cluster> = Vec::with_capacity(live_values.len());
     let mut context_cluster: Vec<Option<usize>> = vec![None; census.len()];
     let mut live_set: std::collections::BTreeSet<((u32, u32), usize)> =
         std::collections::BTreeSet::new();
-    for ((index, values), (cost, config)) in live_values.into_iter().zip(costs) {
+    for ((index, values), ((cost, config), cached, fp_stats)) in
+        live_values.into_iter().zip(init_data)
+    {
         let cluster_id = clusters.len();
         if let Some(slot) = context_cluster.get_mut(index) {
             *slot = Some(cluster_id);
         }
-        let fp = fingerprint(&values);
+        let fp = fp_stats.fingerprint();
         live_set.insert((fp, cluster_id));
         clusters.push(Cluster {
             contexts: vec![index],
-            values,
+            values: if cached.is_some() { Vec::new() } else { values },
+            cached,
             cost,
             config,
+            fp_stats,
             fp,
             generation: 0,
         });
@@ -752,7 +1034,7 @@ fn train_with_configs(
     // `(fingerprint, cluster_id)` order in O(log N) per merge.
     let order: Vec<usize> = live_set.iter().map(|&(_, i)| i).collect();
 
-    // (saving, a, b, gen_a, gen_b) — BinaryHeap on f64 via sortable bits.
+    // (saving_key, a, b, gen_a, gen_b) — BinaryHeap on f64 via sortable bits.
     let mut queue: std::collections::BinaryHeap<(i64, usize, usize, u32, u32)> =
         std::collections::BinaryHeap::new();
     #[allow(
@@ -766,8 +1048,7 @@ fn train_with_configs(
         let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
             return;
         };
-        let merged = merge_values(&ca.values, &cb.values);
-        let (merged_cost, _) = best_config_with(&merged, candidates);
+        let (merged_cost, _) = best_config_merged(ca, cb, candidates);
         let saving = ca.cost + cb.cost + CLUSTER_OVERHEAD_BITS - merged_cost;
         if saving > 0.0 {
             queue.push(((saving * 256.0) as i64, a, b, ca.generation, cb.generation));
@@ -787,8 +1068,7 @@ fn train_with_configs(
         let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
             return None;
         };
-        let merged = merge_values(&ca.values, &cb.values);
-        Some(best_config_with(&merged, candidates).0)
+        Some(best_config_merged(ca, cb, candidates).0)
     });
     #[allow(
         clippy::cast_possible_truncation,
@@ -817,37 +1097,51 @@ fn train_with_configs(
         if ca.generation != gen_a || cb.generation != gen_b || ca.contexts.is_empty() {
             continue;
         }
-        let merged = merge_values(&ca.values, &cb.values);
-        let (merged_cost, merged_config) = best_config_with(&merged, candidates);
+        let (merged_cost, merged_config) = best_config_merged(ca, cb, candidates);
         if ca.cost + cb.cost + CLUSTER_OVERHEAD_BITS - merged_cost <= 0.0 {
             continue;
         }
         // Merge b into a.
         let old_fp_a = ca.fp;
         let old_fp_b = cb.fp;
+        let new_fp_stats = ca.fp_stats.add(cb.fp_stats);
+        let new_fp_a = new_fp_stats.fingerprint();
+        let merged_values = if ca.cached.is_some() && cb.cached.is_some() {
+            None
+        } else {
+            Some(merge_values(&ca.values, &cb.values))
+        };
         live_set.remove(&(old_fp_a, a));
         live_set.remove(&(old_fp_b, b));
-        let mut moved = clusters
-            .get(b)
-            .map(|c| c.contexts.clone())
+        let (mut moved, moved_cached) = clusters
+            .get_mut(b)
+            .map(|cb| {
+                let contexts = core::mem::take(&mut cb.contexts);
+                cb.values.clear();
+                let cached = cb.cached.take();
+                cb.generation += 1;
+                (contexts, cached)
+            })
             .unwrap_or_default();
         for &ctx in &moved {
             if let Some(slot) = context_cluster.get_mut(ctx) {
                 *slot = Some(a);
             }
         }
-        if let Some(cb) = clusters.get_mut(b) {
-            cb.contexts.clear();
-            cb.values.clear();
-            cb.generation += 1;
-        }
-        let new_fp_a = fingerprint(&merged);
         if let Some(ca) = clusters.get_mut(a) {
             ca.contexts.append(&mut moved);
             ca.contexts.sort_unstable();
-            ca.values = merged;
+            if let (Some(dst), Some(src)) = (&mut ca.cached, &moved_cached) {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    d.merge_from(s);
+                }
+            } else {
+                ca.cached = None;
+                ca.values = merged_values.unwrap_or_default();
+            }
             ca.cost = merged_cost;
             ca.config = merged_config;
+            ca.fp_stats = new_fp_stats;
             ca.fp = new_fp_a;
             ca.generation += 1;
         }
@@ -877,6 +1171,15 @@ fn train_with_configs(
     // Step 4: C.2.2's ceiling. Positive-saving merges are exhausted, so any
     // remaining excess is folded by the least-costly merges among fingerprint
     // neighbours regardless of sign (rare: > 255 genuinely distinct distributions).
+    // A fold only changes one survivor and the adjacencies around removal
+    // and reinsertion. Keep one loss per left endpoint. The right id alone
+    // isn't enough: either endpoint can absorb a cluster and keep its place.
+    // Still scan in fingerprint order, including the original strict tie rule.
+    let mut losses = if live > MAX_CLUSTERS {
+        vec![None; clusters.len()]
+    } else {
+        Vec::new()
+    };
     while live > MAX_CLUSTERS {
         let mut best: Option<(f64, usize, usize)> = None;
         let mut prev: Option<usize> = None;
@@ -884,9 +1187,18 @@ fn train_with_configs(
             if let Some(a) = prev
                 && let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b))
             {
-                let merged = merge_values(&ca.values, &cb.values);
-                let (merged_cost, _) = best_config_with(&merged, candidates);
-                let loss = merged_cost - ca.cost - cb.cost;
+                let key = (ca.generation, b, cb.generation);
+                let loss = match losses.get(a).copied().flatten() {
+                    Some((previous, loss)) if previous == key => loss,
+                    _ => {
+                        let (merged_cost, _) = best_config_merged(ca, cb, candidates);
+                        let loss = merged_cost - ca.cost - cb.cost;
+                        if let Some(slot) = losses.get_mut(a) {
+                            *slot = Some((key, loss));
+                        }
+                        loss
+                    }
+                };
                 if best.is_none_or(|(l, _, _)| loss < l) {
                     best = Some((loss, a, b));
                 }
@@ -894,37 +1206,51 @@ fn train_with_configs(
             prev = Some(b);
         }
         let Some((_, a, b)) = best else { break };
-        let old_fp_a = clusters.get(a).map_or((0, 0), |c| c.fp);
-        let old_fp_b = clusters.get(b).map_or((0, 0), |c| c.fp);
+        let (old_fp_a, old_fp_b, new_fp_stats, merged_cost, merged_config, merged_values) = {
+            let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
+                break;
+            };
+            let (mc, mcfg) = best_config_merged(ca, cb, candidates);
+            let mv = if ca.cached.is_some() && cb.cached.is_some() {
+                None
+            } else {
+                Some(merge_values(&ca.values, &cb.values))
+            };
+            (ca.fp, cb.fp, ca.fp_stats.add(cb.fp_stats), mc, mcfg, mv)
+        };
+        let new_fp_a = new_fp_stats.fingerprint();
         live_set.remove(&(old_fp_a, a));
         live_set.remove(&(old_fp_b, b));
-        let merged = clusters
-            .get(a)
-            .zip(clusters.get(b))
-            .map(|(ca, cb)| merge_values(&ca.values, &cb.values))
-            .unwrap_or_default();
-        let (merged_cost, merged_config) = best_config_with(&merged, candidates);
-        let new_fp_a = fingerprint(&merged);
-        let mut moved = clusters
-            .get(b)
-            .map(|c| c.contexts.clone())
+        let (mut moved, moved_cached) = clusters
+            .get_mut(b)
+            .map(|cb| {
+                let contexts = core::mem::take(&mut cb.contexts);
+                cb.values.clear();
+                let cached = cb.cached.take();
+                (contexts, cached)
+            })
             .unwrap_or_default();
         for &ctx in &moved {
             if let Some(slot) = context_cluster.get_mut(ctx) {
                 *slot = Some(a);
             }
         }
-        if let Some(cb) = clusters.get_mut(b) {
-            cb.contexts.clear();
-            cb.values.clear();
-        }
         if let Some(ca) = clusters.get_mut(a) {
             ca.contexts.append(&mut moved);
             ca.contexts.sort_unstable();
-            ca.values = merged;
+            if let (Some(dst), Some(src)) = (&mut ca.cached, &moved_cached) {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    d.merge_from(s);
+                }
+            } else {
+                ca.cached = None;
+                ca.values = merged_values.unwrap_or_default();
+            }
             ca.cost = merged_cost;
             ca.config = merged_config;
+            ca.fp_stats = new_fp_stats;
             ca.fp = new_fp_a;
+            ca.generation += 1;
         }
         live_set.insert((new_fp_a, a));
         live -= 1;
@@ -950,10 +1276,22 @@ fn train_with_configs(
                             *slot = Some(number);
                         }
                         let cluster = clusters.get(*cluster_index);
-                        let (values, config) = cluster
-                            .map(|c| (c.values.clone(), c.config))
-                            .unwrap_or((vec![(0, 1)], (4, 2, 0)));
-                        histograms.push(token_histogram(&values, config)?);
+                        let config = cluster.map_or((4, 2, 0), |c| c.config);
+                        let histogram =
+                            match cluster.and_then(|c| c.cached.as_ref()).and_then(|cached| {
+                                candidates
+                                    .iter()
+                                    .position(|&cand| cand == config)
+                                    .and_then(|idx| cached.get(idx))
+                            }) {
+                                Some(cached) => histogram_from_cached(cached)?,
+                                None => {
+                                    let values =
+                                        cluster.map(|c| c.values.as_slice()).unwrap_or(&[(0, 1)]);
+                                    token_histogram(values, config)?
+                                }
+                            };
+                        histograms.push(histogram);
                         #[allow(
                             clippy::cast_possible_truncation,
                             reason = "C.2.3 bounds every field below 16"
@@ -986,6 +1324,20 @@ fn train_with_configs(
         histograms,
         hybrid_uint,
     })
+}
+
+/// Converts cached token counts into a wire [`HistogramPlan`], matching
+/// [`token_histogram`]'s empty-histogram fallback and `u32` saturation.
+fn histogram_from_cached(cached: &CachedTokens) -> PlanResult<HistogramPlan> {
+    let mut counts: Vec<u32> = cached
+        .counts
+        .iter()
+        .map(|&c| u32::try_from(c).unwrap_or(u32::MAX))
+        .collect();
+    if counts.is_empty() || counts.iter().all(|&c| c == 0) {
+        counts = vec![1];
+    }
+    HistogramPlan::new(counts)
 }
 
 /// Token counts of `values` under `config`, as a dense histogram.
@@ -1253,6 +1605,131 @@ mod tests {
             model.histograms.len() <= MAX_CLUSTERS,
             "C.2.2 ceiling: {} clusters",
             model.histograms.len()
+        );
+    }
+
+    #[test]
+    fn token_prices_match_direct_splits_including_the_uncached_tail() {
+        assert_eq!(cost_tables().len(), CANDIDATE_CONFIGS.len());
+        for (&candidate, table) in CANDIDATE_CONFIGS.iter().zip(cost_tables()) {
+            let (s, m, l) = candidate;
+            let config = HybridUintConfig::new(s, m, l).expect("valid candidate");
+            assert!(config.max_token(u32::MAX).expect("representable") < 256);
+            assert_eq!(table.len(), 2048);
+            let values = (0..2049)
+                .chain([65535, u32::MAX])
+                .map(|v| (v, u64::from(v % 7) + 1))
+                .collect::<Vec<_>>();
+            let direct = data_cost(&values, candidate).expect("direct price");
+            let cached = price_tokens(&values, candidate, table).expect("cached price");
+            assert_eq!(cached.to_bits(), direct.to_bits());
+        }
+    }
+
+    #[test]
+    fn cached_tokens_and_fingerprint_stats_match_direct_merge_bit_for_bit() {
+        let a: Vec<(u32, u64)> = vec![(0, 120), (1, 45), (2, 19), (5, 7), (17, 3), (3000, 1)];
+        let b: Vec<(u32, u64)> = vec![(0, 80), (1, 12), (3, 9), (5, 4), (400, 2), (3000, 5)];
+        let merged = merge_values(&a, &b);
+        assert_eq!(
+            FingerprintStats::from_values(&a)
+                .add(FingerprintStats::from_values(&b))
+                .fingerprint(),
+            fingerprint(&merged)
+        );
+        for (&candidate, table) in CANDIDATE_CONFIGS.iter().zip(cost_tables()) {
+            let ta = CachedTokens::from_values(&a, candidate, table).expect("cached a");
+            let tb = CachedTokens::from_values(&b, candidate, table).expect("cached b");
+            let cached_cost = CachedTokens::price_merged(&ta, &tb);
+            let direct_cost = price_tokens(&merged, candidate, table).expect("direct merged");
+            assert_eq!(cached_cost.to_bits(), direct_cost.to_bits());
+            let mut combined = ta.clone();
+            combined.merge_from(&tb);
+            let from_merged =
+                CachedTokens::from_values(&merged, candidate, table).expect("cached merged");
+            assert_eq!(combined.counts, from_merged.counts);
+            assert_eq!(combined.total, from_merged.total);
+            assert_eq!(combined.raw_bits.to_bits(), from_merged.raw_bits.to_bits());
+        }
+    }
+
+    #[test]
+    fn forced_folds_match_the_uncached_context_map() {
+        // Every pair uses different tokens with the Fast configuration.
+        // The counts make even a one-token mismatch too costly to merge
+        // voluntarily. The forced folds include many equal-loss neighbours.
+        let value = |t: u32| match t {
+            0..=15 => t,
+            16..=19 => 16 + (t - 16) * 4,
+            20..=23 => 32 + (t - 20) * 8,
+            _ => 64,
+        };
+        let populations: Vec<_> = (0..24u32)
+            .flat_map(|a| (a + 1..25).map(move |b| [(value(a), 800), (value(b), 800)]))
+            .collect();
+        let refs: Vec<_> = populations.iter().map(<[_; 2]>::as_slice).collect();
+        let model =
+            train_with_configs(&census_with(&refs), FAST_CANDIDATE_CONFIGS, None).expect("trains");
+        assert_eq!(model.histograms.len(), MAX_CLUSTERS);
+        let mut seen = std::collections::BTreeMap::new();
+        let mut folds = Vec::new();
+        for (i, id) in model.context_map.iter().enumerate() {
+            let first = *seen.entry(id.get()).or_insert(i);
+            if i != first {
+                folds.push((first, i));
+            }
+        }
+        // All non-singletons from 0.4's uncached scan. Each pair maps a
+        // repeated context to its first occurrence in serialization order.
+        assert_eq!(
+            folds,
+            [
+                (20, 21),
+                (22, 23),
+                (42, 43),
+                (44, 45),
+                (64, 65),
+                (66, 67),
+                (85, 86),
+                (87, 88),
+                (68, 89),
+                (105, 106),
+                (107, 108),
+                (124, 125),
+                (126, 127),
+                (109, 128),
+                (142, 143),
+                (144, 145),
+                (159, 160),
+                (161, 162),
+                (146, 163),
+                (175, 176),
+                (177, 178),
+                (190, 191),
+                (192, 193),
+                (179, 194),
+                (204, 205),
+                (206, 207),
+                (219, 220),
+                (208, 221),
+                (231, 232),
+                (242, 243),
+                (233, 244),
+                (252, 253),
+                (261, 262),
+                (254, 263),
+                (269, 270),
+                (276, 277),
+                (271, 278),
+                (282, 283),
+                (287, 288),
+                (284, 289),
+                (291, 292),
+                (294, 295),
+                (293, 296),
+                (294, 297),
+                (298, 299),
+            ]
         );
     }
 

@@ -212,23 +212,38 @@ const RADIUS_USIZE: usize = 5;
 /// remainder count a band height can produce.
 const ROW_LANES: usize = 6;
 
+thread_local! {
+    /// Per-thread scratch for [`horizontal_band_impl`], avoiding repeated heap
+    /// allocations across bands/supersteps. Every call overwrites its body and
+    /// preserves zero pads, so reuse cannot change any output sample.
+    static HORIZ_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// Horizontal pass over one band: groups of [`ROW_LANES`] rows through the
 /// lane recursion, remainder rows through the scalar one. Every row's output
 /// depends on that row alone and the lane arithmetic is exactly [`step`]'s,
 /// so the grouping cannot change a value. Dispatched to an AVX2 build where
 /// the host supports it.
 pub(crate) fn horizontal_band(input: BlurInput<'_>, out_band: &mut [f32], width: usize) {
-    #[cfg(target_arch = "x86_64")]
-    if crate::cpu::has_avx2() {
-        // SAFETY: `horizontal_band_avx2` only requires that the host support
-        // AVX2, which `has_avx2` has just confirmed.
-        #[allow(unsafe_code)]
-        unsafe {
-            horizontal_band_avx2(input, out_band, width);
+    // Borrow scratch *outside* the `#[target_feature(enable = "avx2,fma")]`
+    // function: a closure inside `LocalKey::with` does not inherit the outer
+    // target feature, which would silently disable AVX2 inside the kernel.
+    HORIZ_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (padded_t, padded) = &mut *guard;
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_avx2() {
+            // SAFETY: `horizontal_band_avx2` only requires that the host support
+            // AVX2, which `has_avx2` has just confirmed.
+            #[allow(unsafe_code)]
+            unsafe {
+                horizontal_band_avx2(input, out_band, width, padded_t, padded);
+            }
+            return;
         }
-        return;
-    }
-    horizontal_band_impl(input, out_band, width);
+        horizontal_band_impl(input, out_band, width, padded_t, padded);
+    });
 }
 
 /// [`horizontal_band`] compiled for AVX2.
@@ -237,32 +252,42 @@ pub(crate) fn horizontal_band(input: BlurInput<'_>, out_band: &mut [f32], width:
 /// [`crate::cpu::has_avx2`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn horizontal_band_avx2(input: BlurInput<'_>, out_band: &mut [f32], width: usize) {
-    horizontal_band_impl(input, out_band, width);
+fn horizontal_band_avx2(
+    input: BlurInput<'_>,
+    out_band: &mut [f32],
+    width: usize,
+    padded_t: &mut Vec<f32>,
+    padded: &mut Vec<f32>,
+) {
+    horizontal_band_impl(input, out_band, width, padded_t, padded);
 }
 
 #[inline(always)]
-fn horizontal_band_impl(input: BlurInput<'_>, out_band: &mut [f32], width: usize) {
+fn horizontal_band_impl(
+    input: BlurInput<'_>,
+    out_band: &mut [f32],
+    width: usize,
+    padded_t: &mut Vec<f32>,
+    padded: &mut Vec<f32>,
+) {
     if width == 0 {
         return;
     }
     let group = width * ROW_LANES;
-    let mut padded_t = Vec::new();
-    let mut padded = Vec::new();
     match input {
         BlurInput::Plane(in_band) => {
             let mut ins = in_band.chunks_exact(group);
             let mut outs = out_band.chunks_exact_mut(group);
             for (rows_in, rows_out) in ins.by_ref().zip(outs.by_ref()) {
-                build_padded_lanes(BlurInput::Plane(rows_in), width, &mut padded_t);
-                horizontal_padded_lanes(rows_out, width, &padded_t);
+                build_padded_lanes(BlurInput::Plane(rows_in), width, padded_t);
+                horizontal_padded_lanes(rows_out, width, padded_t);
             }
             for (row_in, row_out) in ins
                 .remainder()
                 .chunks_exact(width)
                 .zip(outs.into_remainder().chunks_exact_mut(width))
             {
-                horizontal_row(row_in, row_out, &mut padded);
+                horizontal_row(row_in, row_out, padded);
             }
         }
         BlurInput::Product(a, b) => {
@@ -272,8 +297,8 @@ fn horizontal_band_impl(input: BlurInput<'_>, out_band: &mut [f32], width: usize
             for ((a_rows, b_rows), rows_out) in
                 a_groups.by_ref().zip(b_groups.by_ref()).zip(outs.by_ref())
             {
-                build_padded_lanes(BlurInput::Product(a_rows, b_rows), width, &mut padded_t);
-                horizontal_padded_lanes(rows_out, width, &padded_t);
+                build_padded_lanes(BlurInput::Product(a_rows, b_rows), width, padded_t);
+                horizontal_padded_lanes(rows_out, width, padded_t);
             }
             for ((a_row, b_row), row_out) in a_groups
                 .remainder()
@@ -281,7 +306,7 @@ fn horizontal_band_impl(input: BlurInput<'_>, out_band: &mut [f32], width: usize
                 .zip(b_groups.remainder().chunks_exact(width))
                 .zip(outs.into_remainder().chunks_exact_mut(width))
             {
-                horizontal_product_row(a_row, b_row, row_out, &mut padded);
+                horizontal_product_row(a_row, b_row, row_out, padded);
             }
         }
     }
@@ -350,11 +375,6 @@ fn horizontal_padded_lanes(out: &mut [f32], width: usize, padded_t: &[f32]) {
     for i in 0..warm {
         step_lanes(lane_sum(i), &mut prev, &mut prev2);
     }
-    // One `&mut` row per lane, so each lane's output is a plain sequential
-    // walk rather than a stride-`width` scatter. Held as an array of
-    // `Option`s so the lane count follows `ROW_LANES` instead of being spelled
-    // out eight times; a short band that cannot fill every lane returns, as
-    // the eight-way destructuring did.
     let mut chunks = out.chunks_exact_mut(width);
     let mut rows: [Option<&mut [f32]>; ROW_LANES] = core::array::from_fn(|_| chunks.next());
     if rows.iter().any(Option::is_none) {
