@@ -2100,81 +2100,63 @@ impl CflSamples {
     }
 }
 
-/// The searchable HF factor samples of one LF group's 64x64 tiles.
-struct HfCflSamples {
-    tiles: jpxl_encode::vardct::BlockGrid,
+/// Reusable per-worker scratch for one 64-pixel CfL band so HF sample buffers
+/// stay bounded at `O(workers × band_pixels)` instead of retaining a full
+/// frame's HF samples in memory across every band simultaneously.
+struct BandHfScratch {
     x: Vec<CflSamples>,
     b: Vec<CflSamples>,
+    llf_scratch: TransformScratch,
+    y_lf: Vec<f32>,
+    x_lf: Vec<f32>,
+    b_lf: Vec<f32>,
+    q_y_buf: Vec<i32>,
+    d_y_buf: Vec<f32>,
 }
 
-struct GroupCflSamples {
+impl BandHfScratch {
+    fn new() -> Self {
+        Self {
+            x: Vec::new(),
+            b: Vec::new(),
+            llf_scratch: TransformScratch::for_transform(TransformType::Dct64x64),
+            y_lf: Vec::new(),
+            x_lf: Vec::new(),
+            b_lf: Vec::new(),
+            q_y_buf: Vec::new(),
+            d_y_buf: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, tile_count: usize) {
+        if self.x.len() < tile_count {
+            self.x.resize_with(tile_count, CflSamples::default);
+            self.b.resize_with(tile_count, CflSamples::default);
+        } else {
+            self.x.truncate(tile_count);
+            self.b.truncate(tile_count);
+        }
+        for s in &mut self.x {
+            s.regression = CflAccumulator::default();
+            s.samples.clear();
+        }
+        for s in &mut self.b {
+            s.regression = CflAccumulator::default();
+            s.samples.clear();
+        }
+    }
+}
+
+/// Compact output of one 64-pixel CfL band: the LF samples (`1/64`th of
+/// pixels) plus that band's already-refined HF tile factors.
+struct BandCflResult {
+    tiles: jpxl_encode::vardct::BlockGrid,
     lf_x: CflSamples,
     lf_b: CflSamples,
     lf_regression_x: Vec<RegressionSample>,
     lf_regression_b: Vec<RegressionSample>,
-    hf: HfCflSamples,
-}
-
-fn band_cfl_workspace(
-    tiles: jpxl_encode::vardct::BlockGrid,
-    tile_row: u32,
-    decisions: &[VarblockDecision],
-) -> Result<GroupCflSamples> {
-    let tile_count = usize::try_from(tiles.width).unwrap_or(0);
-    let mut hf_capacities = vec![0usize; tile_count];
-    let mut lf_capacity = 0usize;
-    for vb in decisions {
-        let (b_rows, b_cols) = vb.transform.block_dims();
-        let cells = vb
-            .transform
-            .coeff_cols()
-            .checked_mul(vb.transform.coeff_rows())
-            .ok_or(PolicyError::Unsupported {
-                what: "a CfL workspace coefficient count overflow",
-            })?;
-        let lf_cells = b_rows.checked_mul(b_cols).ok_or(PolicyError::Unsupported {
-            what: "a CfL workspace LF count overflow",
-        })?;
-        lf_capacity = lf_capacity
-            .checked_add(lf_cells)
-            .ok_or(PolicyError::Unsupported {
-                what: "a CfL workspace LF capacity overflow",
-            })?;
-        if vb.origin.by() / 8 != tile_row {
-            return Err(PolicyError::Unsupported {
-                what: "a varblock outside its CfL band",
-            });
-        }
-        let tile = usize::try_from(vb.origin.bx() / 8).unwrap_or(usize::MAX);
-        let capacity = hf_capacities
-            .get_mut(tile)
-            .ok_or(PolicyError::Unsupported {
-                what: "a varblock outside its CfL tile grid",
-            })?;
-        *capacity = capacity.checked_add(cells.saturating_sub(lf_cells)).ok_or(
-            PolicyError::Unsupported {
-                what: "a CfL workspace HF capacity overflow",
-            },
-        )?;
-    }
-    Ok(GroupCflSamples {
-        lf_x: CflSamples::with_capacity(lf_capacity),
-        lf_b: CflSamples::with_capacity(lf_capacity),
-        lf_regression_x: Vec::with_capacity(lf_capacity),
-        lf_regression_b: Vec::with_capacity(lf_capacity),
-        hf: HfCflSamples {
-            tiles,
-            x: hf_capacities
-                .iter()
-                .copied()
-                .map(CflSamples::with_capacity)
-                .collect(),
-            b: hf_capacities
-                .into_iter()
-                .map(CflSamples::with_capacity)
-                .collect(),
-        },
-    })
+    hf_x: Vec<CflFactor>,
+    hf_b: Vec<CflFactor>,
 }
 
 /// One unit of CfL sample collection: the varblocks of LF group `group`
@@ -4088,10 +4070,6 @@ fn estimate_cfl(
     // worker scheduling cannot perturb floating-point sums.
     let n_groups = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
     let mut bands: Vec<CflBand> = Vec::new();
-    // Allocate the large sample vectors on the request thread. Workers fill
-    // them without growing, avoiding one allocator arena retaining a frame's
-    // CfL samples after another thread drops the completed plan.
-    let mut sample_workspaces = Vec::new();
     for group in 0..n_groups {
         let index = u64::try_from(group).unwrap_or(u64::MAX);
         let id = LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX));
@@ -4117,15 +4095,6 @@ fn estimate_cfl(
             let end = map
                 .decisions
                 .partition_point(|vb| vb.origin.by() / 8 <= tile_row);
-            let decisions = map
-                .decisions
-                .get(first..end)
-                .ok_or(PolicyError::Unsupported {
-                    what: "a CfL band range outside its block map",
-                })?;
-            sample_workspaces.push(std::sync::Mutex::new(Some(band_cfl_workspace(
-                tiles, tile_row, decisions,
-            )?)));
             bands.push(CflBand {
                 group,
                 tile_row,
@@ -4134,6 +4103,10 @@ fn estimate_cfl(
             });
         }
     }
+    let baseline = hf_quants.baseline(TransformType::Dct8x8)?;
+    let rdo_cfl = hf_quants.scale_by_hf_mul;
+    let pool: std::sync::Mutex<Vec<BandHfScratch>> = std::sync::Mutex::new(Vec::new());
+
     let collect_band = |band_index: usize| {
         let band = bands
             .get(band_index)
@@ -4149,27 +4122,7 @@ fn estimate_cfl(
             .ok_or(PolicyError::Unsupported {
                 what: "an LF group outside the frame's grid",
             })?;
-        let mut workspace = sample_workspaces
-            .get(band_index)
-            .ok_or(PolicyError::Unsupported {
-                what: "a missing CfL sample workspace",
-            })?
-            .lock()
-            .map_err(|_| PolicyError::Unsupported {
-                what: "a poisoned CfL sample workspace",
-            })?
-            .take()
-            .ok_or(PolicyError::Unsupported {
-                what: "a CfL sample workspace used twice",
-            })?;
-        debug_assert_eq!(workspace.hf.tiles, tiles);
-        let mut llf_scratch = TransformScratch::for_transform(TransformType::Dct64x64);
-        let mut y_lf: Vec<f32> = Vec::new();
-        let mut x_lf: Vec<f32> = Vec::new();
-        let mut b_lf: Vec<f32> = Vec::new();
-        let mut q_y_buf: Vec<i32> = Vec::new();
-        let mut d_y_buf: Vec<f32> = Vec::new();
-        let rdo_cfl = hf_quants.scale_by_hf_mul;
+        let tile_count = usize::try_from(tiles.width).unwrap_or(0);
         let map = maps.get(index_usize).ok_or(PolicyError::Unsupported {
             what: "a missing block map for an LF group",
         })?;
@@ -4195,6 +4148,23 @@ fn estimate_cfl(
             });
         }
 
+        let mut lf_capacity = 0usize;
+        for vb in decisions {
+            let (b_rows, b_cols) = vb.transform.block_dims();
+            lf_capacity = lf_capacity.saturating_add(b_rows.saturating_mul(b_cols));
+        }
+        let mut lf_x = CflSamples::with_capacity(lf_capacity);
+        let mut lf_b = CflSamples::with_capacity(lf_capacity);
+        let mut lf_regression_x = Vec::with_capacity(lf_capacity);
+        let mut lf_regression_b = Vec::with_capacity(lf_capacity);
+
+        let mut scratch = pool
+            .lock()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .unwrap_or_else(BandHfScratch::new);
+        scratch.reset(tile_count);
+
         for (offset, (vb, fwd)) in decisions.iter().zip(group_fwd.iter()).enumerate() {
             let vb_index = band.first + offset;
             let [cx, cy, cb] = fwd.coeffs;
@@ -4215,50 +4185,50 @@ fn estimate_cfl(
             let tile = usize::try_from(vb.origin.bx() / 8).unwrap_or(usize::MAX);
 
             // LF: the varblock's `b_rows * b_cols` LF samples.
-            y_lf.resize(lf_cells, 0.0);
-            x_lf.resize(lf_cells, 0.0);
-            b_lf.resize(lf_cells, 0.0);
-            lf_samples_of_varblock(cy, transform, &mut llf_scratch, &mut y_lf)?;
-            lf_samples_of_varblock(cx, transform, &mut llf_scratch, &mut x_lf)?;
-            lf_samples_of_varblock(cb, transform, &mut llf_scratch, &mut b_lf)?;
+            scratch.y_lf.resize(lf_cells, 0.0);
+            scratch.x_lf.resize(lf_cells, 0.0);
+            scratch.b_lf.resize(lf_cells, 0.0);
+            lf_samples_of_varblock(cy, transform, &mut scratch.llf_scratch, &mut scratch.y_lf)?;
+            lf_samples_of_varblock(cx, transform, &mut scratch.llf_scratch, &mut scratch.x_lf)?;
+            lf_samples_of_varblock(cb, transform, &mut scratch.llf_scratch, &mut scratch.b_lf)?;
             #[allow(clippy::cast_possible_truncation, reason = "lambda * 64 fits f32")]
             let lf_rd_x = (hf_quants.lambda[0] * 64.0) as f32;
             #[allow(clippy::cast_possible_truncation, reason = "lambda * 64 fits f32")]
             let lf_rd_b = (hf_quants.lambda[2] * 64.0) as f32;
             for idx in 0..lf_cells {
-                let y = y_lf.get(idx).copied().unwrap_or(0.0);
+                let y = scratch.y_lf.get(idx).copied().unwrap_or(0.0);
                 let q = lf_quant.quantize(y, 1)?;
                 let d_y = lf_quant.reconstruct(q, 1);
                 let gx =
                     rect.x0 / 8 + vb.origin.bx() + u32::try_from(idx % b_cols.max(1)).unwrap_or(0);
                 let gy =
                     rect.y0 / 8 + vb.origin.by() + u32::try_from(idx / b_cols.max(1)).unwrap_or(0);
-                let sx = x_lf.get(idx).copied().unwrap_or(0.0);
-                let sb = b_lf.get(idx).copied().unwrap_or(0.0);
+                let sx = scratch.x_lf.get(idx).copied().unwrap_or(0.0);
+                let sb = scratch.b_lf.get(idx).copied().unwrap_or(0.0);
                 if rdo_cfl {
-                    workspace.lf_x.push_rdo_lf(sx, d_y, (gx, gy), lf_rd_x);
-                    workspace.lf_b.push_rdo_lf(sb, d_y, (gx, gy), lf_rd_b);
+                    lf_x.push_rdo_lf(sx, d_y, (gx, gy), lf_rd_x);
+                    lf_b.push_rdo_lf(sb, d_y, (gx, gy), lf_rd_b);
                     if d_y != 0.0 {
-                        workspace.lf_regression_x.push(RegressionSample {
+                        lf_regression_x.push(RegressionSample {
                             source: sx,
                             y: d_y,
                             weight: 64.0,
                         });
-                        workspace.lf_regression_b.push(RegressionSample {
+                        lf_regression_b.push(RegressionSample {
                             source: sb,
                             y: d_y,
                             weight: 64.0,
                         });
                     }
                 } else {
-                    workspace.lf_x.push(sx, y, d_y, 0);
-                    workspace.lf_b.push(sb, y, d_y, 0);
-                    workspace.lf_regression_x.push(RegressionSample {
+                    lf_x.push(sx, y, d_y, 0);
+                    lf_b.push(sb, y, d_y, 0);
+                    lf_regression_x.push(RegressionSample {
                         source: sx,
                         y,
                         weight: 1.0,
                     });
-                    workspace.lf_regression_b.push(RegressionSample {
+                    lf_regression_b.push(RegressionSample {
                         source: sb,
                         y,
                         weight: 1.0,
@@ -4284,13 +4254,13 @@ fn estimate_cfl(
                 let freq_b = hf_quants.frequency_weights(transform, 2);
 
                 diagnostics::with_choose_stage(diagnostics::ChooseStage::CflY, || {
-                    q_y_buf.resize(cells, 0);
-                    d_y_buf.resize(cells, 0.0);
+                    scratch.q_y_buf.resize(cells, 0);
+                    scratch.d_y_buf.resize(cells, 0.0);
                     hf_quant.quantize_rect_lane_with_recon(
                         1,
                         cy,
-                        &mut q_y_buf,
-                        Some(&mut d_y_buf),
+                        &mut scratch.q_y_buf,
+                        Some(&mut scratch.d_y_buf),
                         c_rows,
                         c_cols,
                         llf_rows,
@@ -4301,13 +4271,13 @@ fn estimate_cfl(
                         let order = transform.natural_coeff_order_ref();
                         hf_quant.truncate_trailing(
                             1,
-                            &mut q_y_buf,
+                            &mut scratch.q_y_buf,
                             order,
                             lf_cells,
                             hf_quant.zero_token_bits(),
                             |cell| cy.get(cell).copied().unwrap_or(0.0),
                             |cell| {
-                                if let Some(slot) = d_y_buf.get_mut(cell) {
+                                if let Some(slot) = scratch.d_y_buf.get_mut(cell) {
                                     *slot = hf_quant.reconstruct(0, 1, cell);
                                 }
                             },
@@ -4317,7 +4287,7 @@ fn estimate_cfl(
                         let first_col = if row < llf_rows { llf_cols } else { 0 };
                         for col in first_col..c_cols {
                             let cell = row * c_cols + col;
-                            let d_y = d_y_buf.get(cell).copied().unwrap_or(0.0);
+                            let d_y = scratch.d_y_buf.get(cell).copied().unwrap_or(0.0);
                             if d_y == 0.0 {
                                 continue;
                             }
@@ -4333,7 +4303,7 @@ fn estimate_cfl(
                                 reason = "Lagrange weight fits f32"
                             )]
                             let rd_b = (hf_quants.lambda[2] * to_sample * wb) as f32;
-                            if let Some(t) = workspace.hf.x.get_mut(tile) {
+                            if let Some(t) = scratch.x.get_mut(tile) {
                                 t.push_rdo_hf(
                                     cx.get(cell).copied().unwrap_or(0.0),
                                     d_y,
@@ -4344,7 +4314,7 @@ fn estimate_cfl(
                                     to_sample * wx,
                                 );
                             }
-                            if let Some(t) = workspace.hf.b.get_mut(tile) {
+                            if let Some(t) = scratch.b.get_mut(tile) {
                                 t.push_rdo_hf(
                                     cb.get(cell).copied().unwrap_or(0.0),
                                     d_y,
@@ -4374,10 +4344,10 @@ fn estimate_cfl(
                         let cell8 = ((cell / c_cols) / fold_r).min(7) * 8
                             + ((cell % c_cols) / fold_c).min(7);
                         let y = cy.get(cell).copied().unwrap_or(0.0);
-                        if let Some(t) = workspace.hf.x.get_mut(tile) {
+                        if let Some(t) = scratch.x.get_mut(tile) {
                             t.push(cx.get(cell).copied().unwrap_or(0.0), y, d_y, cell8);
                         }
-                        if let Some(t) = workspace.hf.b.get_mut(tile) {
+                        if let Some(t) = scratch.b.get_mut(tile) {
                             t.push(cb.get(cell).copied().unwrap_or(0.0), y, d_y, cell8);
                         }
                     }
@@ -4411,9 +4381,42 @@ fn estimate_cfl(
                 Ok::<(), PolicyError>(())
             })?;
         }
-        Ok::<_, PolicyError>(workspace)
+
+        // Refine this band's HF tile factors immediately while its samples are
+        // hot in L3 cache, then return the scratch buffers to the worker pool
+        // instead of holding all bands' HF samples across the frame.
+        let mut hf_x = Vec::with_capacity(tile_count);
+        let mut hf_b = Vec::with_capacity(tile_count);
+        for tile_samples in &scratch.x {
+            let f = if rdo_cfl {
+                refine_hf_factor_rdo(tile_samples, 0.0, 0, hf_quants)?
+            } else {
+                refine_hf_factor(tile_samples, 0.0, 0, baseline)?
+            };
+            hf_x.push(CflFactor::new(f));
+        }
+        for tile_samples in &scratch.b {
+            let f = if rdo_cfl {
+                refine_hf_factor_rdo(tile_samples, 1.0, 2, hf_quants)?
+            } else {
+                refine_hf_factor(tile_samples, 1.0, 2, baseline)?
+            };
+            hf_b.push(CflFactor::new(f));
+        }
+        if let Ok(mut p) = pool.lock() {
+            p.push(scratch);
+        }
+        Ok::<_, PolicyError>(BandCflResult {
+            tiles,
+            lf_x,
+            lf_b,
+            lf_regression_x,
+            lf_regression_b,
+            hf_x,
+            hf_b,
+        })
     };
-    let band_samples = if let Some(executor) = executor {
+    let band_results = if let Some(executor) = executor {
         executor.map_ordered(bands.len(), collect_band)?
     } else {
         (0..bands.len())
@@ -4421,40 +4424,41 @@ fn estimate_cfl(
             .collect::<Result<Vec<_>>>()?
     };
 
-    // Reassemble per LF group, bands in tile-row order: the LF streams are
-    // appended in the original varblock order, and the bands' tile rows are
-    // concatenated into the group's tile raster (row * width + column).
+    // Reassemble per LF group, bands in tile-row order: LF streams are
+    // appended in the original varblock order, and the bands' refined HF
+    // factors are concatenated into each group's tile raster.
     let mut lf_x = CflSamples::default();
     let mut lf_b = CflSamples::default();
-    let mut hf_groups: Vec<HfCflSamples> = Vec::with_capacity(n_groups);
-    for (band, samples) in bands.iter().zip(band_samples) {
-        lf_x.append_ordered(samples.lf_x, samples.lf_regression_x);
-        lf_b.append_ordered(samples.lf_b, samples.lf_regression_b);
+    let mut group_factors: Vec<(
+        jpxl_encode::vardct::BlockGrid,
+        Vec<CflFactor>,
+        Vec<CflFactor>,
+    )> = Vec::with_capacity(n_groups);
+    for (band, res) in bands.iter().zip(band_results) {
+        lf_x.append_ordered(res.lf_x, res.lf_regression_x);
+        lf_b.append_ordered(res.lf_b, res.lf_regression_b);
         if band.tile_row == 0 {
-            hf_groups.push(HfCflSamples {
-                tiles: samples.hf.tiles,
-                x: Vec::with_capacity(usize::try_from(samples.hf.tiles.area()).unwrap_or(0)),
-                b: Vec::with_capacity(usize::try_from(samples.hf.tiles.area()).unwrap_or(0)),
-            });
+            let cap = usize::try_from(res.tiles.area()).unwrap_or(0);
+            group_factors.push((res.tiles, Vec::with_capacity(cap), Vec::with_capacity(cap)));
         }
-        if hf_groups.len() != band.group + 1 {
+        if group_factors.len() != band.group + 1 {
             return Err(PolicyError::Unsupported {
                 what: "a CfL band out of group order",
             });
         }
-        let group = hf_groups.last_mut().ok_or(PolicyError::Unsupported {
+        let (group_tiles, gx, gb) = group_factors.last_mut().ok_or(PolicyError::Unsupported {
             what: "a CfL band before its group's first row",
         })?;
-        if group.tiles != samples.hf.tiles {
+        if *group_tiles != res.tiles {
             return Err(PolicyError::Unsupported {
                 what: "a CfL band whose tile grid disagrees with its group",
             });
         }
-        group.x.extend(samples.hf.x);
-        group.b.extend(samples.hf.b);
+        gx.extend(res.hf_x);
+        gb.extend(res.hf_b);
     }
 
-    let (x_factor, b_factor) = if hf_quants.scale_by_hf_mul {
+    let (x_factor, b_factor) = if rdo_cfl {
         refine_lf_factors_rdo(&lf_x, &lf_b, lf_quant, geometry.frame_blocks())?
     } else {
         refine_lf_factors(&lf_x, &lf_b, lf_quant)?
@@ -4473,38 +4477,9 @@ fn estimate_cfl(
         b_factor_lf,
     };
 
-    let baseline = hf_quants.baseline(TransformType::Dct8x8)?;
-    let rdo_hf = hf_quants.scale_by_hf_mul;
-    let mut groups = Vec::with_capacity(hf_groups.len());
-    for group in hf_groups {
-        let n_x = group.x.len();
-        let refine = |index: usize| -> Result<CflFactor> {
-            if let Some(tile) = group.x.get(index) {
-                let f = if rdo_hf {
-                    refine_hf_factor_rdo(tile, 0.0, 0, hf_quants)?
-                } else {
-                    refine_hf_factor(tile, 0.0, 0, baseline)?
-                };
-                return Ok(CflFactor::new(f));
-            }
-            let tile = group.b.get(index - n_x).ok_or(PolicyError::Unsupported {
-                what: "a CfL tile index outside its group",
-            })?;
-            let f = if rdo_hf {
-                refine_hf_factor_rdo(tile, 1.0, 2, hf_quants)?
-            } else {
-                refine_hf_factor(tile, 1.0, 2, baseline)?
-            };
-            Ok(CflFactor::new(f))
-        };
-        let total = n_x + group.b.len();
-        let mut factors = if let Some(executor) = executor {
-            executor.map_ordered(total, refine)?
-        } else {
-            (0..total).map(refine).collect::<Result<Vec<_>>>()?
-        };
-        let b = factors.split_off(n_x);
-        groups.push(CflGrid::new(group.tiles, factors, b)?);
+    let mut groups = Vec::with_capacity(group_factors.len());
+    for (tiles, x_factors, b_factors) in group_factors {
+        groups.push(CflGrid::new(tiles, x_factors, b_factors)?);
     }
     Ok(CflEstimate {
         correlation,
