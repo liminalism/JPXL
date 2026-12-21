@@ -777,6 +777,8 @@ fn build_pixel_plan(
     .with_dead_zone_scale(request.dead_zone_scale, request.dead_zone_hi_scale)
     .with_zero_token_bits(request.zero_token_bits)
     .with_rate_model(request.cover_rate_model);
+    let low_mem_cache = u64::from(frame.width()).saturating_mul(u64::from(frame.height()))
+        >= LOW_MEMORY_FWD_CACHE_PIXELS;
     let prealloc_families = if cover_mode == CoverMode::FixedDct8x8 {
         &FAST_TRANSFORMS[..]
     } else if !extended_cover {
@@ -784,7 +786,9 @@ fn build_pixel_plan(
     } else {
         &PREALLOC_EXTENDED_FAMILIES[..]
     };
-    cache.prepare_families(&geometry, prealloc_families)?;
+    if !matches!(reuse, AnchorReuse::CoverAndCfl(_)) || !cache.is_empty() {
+        cache.prepare_families(&geometry, prealloc_families)?;
+    }
 
     // The cover is selected before chroma-from-luma is estimated: the estimate
     // regresses over the coefficients of the *selected* transforms, so the
@@ -810,6 +814,34 @@ fn build_pixel_plan(
         }
         let mut groups = anchor.groups.clone();
         retarget_anchor_groups(&mut groups, &aq)?;
+        // If a prior probe evicted the forward cache on a large frame, refill
+        // the selected varblocks for CfL estimation before releasing again.
+        let fill_group = |index: usize| -> Result<()> {
+            let (_, _, rect, varblocks) = groups.get(index).ok_or(PolicyError::Unsupported {
+                what: "a missing planned LF group before CoverOnly CfL",
+            })?;
+            let mut bank = cache
+                .group(index)?
+                .write()
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a poisoned LF-group forward bank",
+                })?;
+            let range = varblocks.range(0, varblocks.len())?;
+            ensure_forwards_cached(
+                transform_frame,
+                range.decisions,
+                (rect.x0, rect.y0),
+                &mut bank,
+                &mut ForwardScratch::new(),
+            )
+        };
+        if let Some(executor) = executor {
+            let _: Vec<()> = executor.map_ordered(groups.len(), fill_group)?;
+        } else {
+            for i in 0..groups.len() {
+                fill_group(i)?;
+            }
+        }
         let maps: Vec<PlannedVarblockRange> = groups
             .iter()
             .map(|(_, _, _, varblocks)| varblocks.range(0, varblocks.len()))
@@ -825,6 +857,9 @@ fn build_pixel_plan(
                 executor,
             )
         })?;
+        if low_mem_cache {
+            cache.release_memory();
+        }
         (groups, Arc::new(cfl))
     } else {
         // Phase 8.2: every LF group owns independent dense transform banks.
@@ -1010,6 +1045,11 @@ fn build_pixel_plan(
                 executor,
             )
         })?;
+        if low_mem_cache {
+            // Release the `12 B/px` forward-DCT cache before allocating the
+            // `6 B/px` quantized coefficient arena so they never overlap in RSS.
+            cache.release_memory();
+        }
         (groups, Arc::new(cfl))
     };
 
@@ -1036,6 +1076,7 @@ fn build_pixel_plan(
                 // drained their whole-group jobs. Fixed-index reduction below
                 // preserves the serial coefficient and LF-plane order.
                 return quantize_groups_parallel(
+                    transform_frame,
                     &groups,
                     &cfl,
                     cache,
@@ -1066,15 +1107,7 @@ fn build_pixel_plan(
                 let group_cfl = cfl.groups.get(index).ok_or(PolicyError::Unsupported {
                     what: "a missing CfL grid for an LF group",
                 })?;
-                let bank = cache
-                    .group(index)?
-                    .read()
-                    .map_err(|_| PolicyError::Unsupported {
-                        what: "a poisoned LF-group forward bank",
-                    })?;
                 let varblock_range = varblocks.range(0, varblocks.len())?;
-                let forwards =
-                    gather_forward_refs(varblock_range.decisions, (rect.x0, rect.y0), &bank)?;
                 let workspace = quant_workspaces
                     .get(index)
                     .ok_or(PolicyError::Unsupported {
@@ -1088,18 +1121,46 @@ fn build_pixel_plan(
                     .ok_or(PolicyError::Unsupported {
                         what: "a quantization workspace used twice",
                     })?;
-                diagnostics::with_choose_stage(diagnostics::ChooseStage::Final, || {
-                    quantize_group(
-                        &lf_quant,
-                        &hf_quants,
-                        &cfl.correlation,
-                        group_cfl,
-                        &varblock_range,
-                        &forwards,
-                        *blocks,
-                        workspace,
-                    )
-                })
+                if cache.is_empty() {
+                    diagnostics::with_choose_stage(diagnostics::ChooseStage::Final, || {
+                        quantize_group(
+                            transform_frame,
+                            (rect.x0, rect.y0),
+                            &lf_quant,
+                            &hf_quants,
+                            &cfl.correlation,
+                            group_cfl,
+                            &varblock_range,
+                            None,
+                            *blocks,
+                            workspace,
+                        )
+                    })
+                } else {
+                    let bank =
+                        cache
+                            .group(index)?
+                            .read()
+                            .map_err(|_| PolicyError::Unsupported {
+                                what: "a poisoned LF-group forward bank",
+                            })?;
+                    let forwards =
+                        gather_forward_refs(varblock_range.decisions, (rect.x0, rect.y0), &bank)?;
+                    diagnostics::with_choose_stage(diagnostics::ChooseStage::Final, || {
+                        quantize_group(
+                            transform_frame,
+                            (rect.x0, rect.y0),
+                            &lf_quant,
+                            &hf_quants,
+                            &cfl.correlation,
+                            group_cfl,
+                            &varblock_range,
+                            Some(&forwards),
+                            *blocks,
+                            workspace,
+                        )
+                    })
+                }
             };
             if let Some(executor) = executor {
                 executor.map_ordered(groups.len(), quantize_one)
@@ -3217,6 +3278,13 @@ impl CandidateGroupBank {
     }
 }
 
+/// Pixel count at or above which `build_pixel_plan` releases the `12 B/px`
+/// forward-DCT cache right after CfL estimation and streams quantization
+/// directly from `transform_frame` into a stack-resident `ForwardScratch`,
+/// preventing `CandidateForwardCache` from overlapping `ValidatedPixelPlan`
+/// (`6 B/px`), `PlanRenderer`, or `emit_codestream` in peak RSS.
+const LOW_MEMORY_FWD_CACHE_PIXELS: u64 = 2_000_000;
+
 /// Cross-probe / within-probe cache of quantizer-independent forward DCTs.
 ///
 /// Built lazily: cover search and post-cover CfL/quantize all hit the same
@@ -3230,6 +3298,17 @@ pub(crate) struct CandidateForwardCache {
 impl CandidateForwardCache {
     fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Drops every LF-group bank and its `f32` coefficient arena, returning
+    /// the full `12 B/px` cache allocation to the OS allocator immediately.
+    pub(crate) fn release_memory(&mut self) {
+        self.groups.clear();
+        self.groups.shrink_to_fit();
     }
 
     pub(crate) fn clear(&mut self) {
@@ -3277,6 +3356,7 @@ impl CandidateForwardCache {
         self.bank_stat(|_| 1)
     }
 
+    #[cfg(test)]
     fn prepare(&mut self, geometry: &VardctGeometry) -> Result<()> {
         self.prepare_families(geometry, &SQUARE_TRANSFORMS)
     }
@@ -3413,8 +3493,11 @@ pub(crate) fn quality_transform_summary(
         bits_per_sample: request.bits_per_sample,
     };
     let geometry = decision.geometry()?;
-    cache.prepare(&geometry)?;
-    let shared: &CandidateForwardCache = cache;
+    // Compute 8x8 DCTs directly into per-worker scratch instead of inserting
+    // `12 B/px` of DCT8x8 blocks into `cache` (hierarchical cover uses its
+    // own `tile_bank` and would otherwise append non-8x8 winners on top,
+    // causing `Vec` capacity doubling to `~34 B/px`).
+    let _ = cache;
     let n_groups = usize::try_from(geometry.num_lf_groups()).unwrap_or(usize::MAX);
 
     let summarize_group = |index: usize| -> Result<TransformPartial> {
@@ -3434,23 +3517,29 @@ pub(crate) fn quality_transform_summary(
             dc_sum: 0.0,
             dc_sumsq: 0.0,
         };
-        let lock = shared.group(index)?;
-        let mut bank = lock.write().map_err(|_| PolicyError::Unsupported {
-            what: "a poisoned forward-cache bank",
+        let id = LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX));
+        let rect = geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
+            what: "an LF group outside the frame's grid",
         })?;
-        let (rect, grid) = (bank.rect, bank.blocks);
+        let grid = geometry
+            .lf_group_blocks(id)
+            .ok_or(PolicyError::Unsupported {
+                what: "an LF group outside the frame's block grid",
+            })?;
         for by in 0..grid.height {
             for bx in 0..grid.width {
                 let px = rect.x0.saturating_add(bx.saturating_mul(8));
                 let py = rect.y0.saturating_add(by.saturating_mul(8));
-                let fwd = bank.get_or_insert(
+                let cells = forward_varblock_all(
                     transform_frame,
                     TransformType::Dct8x8,
                     px,
                     py,
                     &mut scratch,
                 )?;
-                let [cx, cy, cb] = fwd.coeffs;
+                let cx = scratch.coeffs[0].get(..cells).unwrap_or(&[]);
+                let cy = scratch.coeffs[1].get(..cells).unwrap_or(&[]);
+                let cb = scratch.coeffs[2].get(..cells).unwrap_or(&[]);
                 let mut block_y = 0.0f64;
                 for (cell, &value) in cy.iter().enumerate() {
                     if cell == 0 {
@@ -5114,6 +5203,13 @@ impl QuantizationWorkspace {
         }
     }
 
+    pub(crate) fn release_arenas(&mut self) {
+        self.arenas.clear();
+        self.arenas.shrink_to_fit();
+        self.chunk_lf.clear();
+        self.chunk_lf.shrink_to_fit();
+    }
+
     fn take_arena(&mut self, slot: usize, capacity: usize) -> Arc<[i16]> {
         let previous = self
             .arenas
@@ -5295,7 +5391,9 @@ struct QuantizedGroupBuilder {
 /// reduces their LF patches and coefficient handles in group/raster order.
 /// No task crosses an LF-group bank, and the banks are immutable at this
 /// stage, so multiple ranges from the same group can borrow forwards at once.
+#[allow(clippy::too_many_arguments)]
 fn quantize_groups_parallel(
+    transform_frame: &PreparedFrame,
     groups: &[PlannedGroup],
     cfl: &CflEstimate,
     cache: &CandidateForwardCache,
@@ -5350,13 +5448,6 @@ fn quantize_groups_parallel(
             .ok_or(PolicyError::Unsupported {
                 what: "a missing CfL grid for a quantization chunk",
             })?;
-        let bank = cache
-            .group(chunk.group)?
-            .read()
-            .map_err(|_| PolicyError::Unsupported {
-                what: "a poisoned LF-group forward bank",
-            })?;
-        let forwards = gather_forward_refs(varblocks.decisions, (rect.x0, rect.y0), &bank)?;
         let workspace = workspaces
             .get(index)
             .ok_or(PolicyError::Unsupported {
@@ -5370,17 +5461,42 @@ fn quantize_groups_parallel(
             .ok_or(PolicyError::Unsupported {
                 what: "a sub-LF-group quantization workspace used twice",
             })?;
-        diagnostics::with_choose_stage(diagnostics::ChooseStage::Final, || {
-            quantize_chunk(
-                lf_quant,
-                hf_quants,
-                &cfl.correlation,
-                group_cfl,
-                &varblocks,
-                &forwards,
-                workspace,
-            )
-        })
+        if cache.is_empty() {
+            diagnostics::with_choose_stage(diagnostics::ChooseStage::Final, || {
+                quantize_chunk(
+                    transform_frame,
+                    (rect.x0, rect.y0),
+                    lf_quant,
+                    hf_quants,
+                    &cfl.correlation,
+                    group_cfl,
+                    &varblocks,
+                    None,
+                    workspace,
+                )
+            })
+        } else {
+            let bank = cache
+                .group(chunk.group)?
+                .read()
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a poisoned LF-group forward bank",
+                })?;
+            let forwards = gather_forward_refs(varblocks.decisions, (rect.x0, rect.y0), &bank)?;
+            diagnostics::with_choose_stage(diagnostics::ChooseStage::Final, || {
+                quantize_chunk(
+                    transform_frame,
+                    (rect.x0, rect.y0),
+                    lf_quant,
+                    hf_quants,
+                    &cfl.correlation,
+                    group_cfl,
+                    &varblocks,
+                    Some(&forwards),
+                    workspace,
+                )
+            })
+        }
     };
     let quantized_chunks = executor.map_ordered(chunks.len(), quantize_one)?;
 
@@ -5441,27 +5557,33 @@ fn quantize_groups_parallel(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quantize_chunk(
+    transform_frame: &PreparedFrame,
+    origin: (u32, u32),
     lf_quant: &LfQuantizer,
     hf_quants: &HfQuantizers,
     correlation: &LfCorrelationDecision,
     cfl: &CflGrid,
     varblocks: &PlannedVarblockRange,
-    forwards: &[VarblockForward<'_>],
+    forwards: Option<&[VarblockForward<'_>]>,
     mut workspace: QuantChunkWorkspace,
 ) -> Result<QuantizedChunk> {
-    if varblocks.len() != forwards.len() {
+    if let Some(fwds) = forwards
+        && varblocks.len() != fwds.len()
+    {
         return Err(PolicyError::Unsupported {
             what: "a forward cache length that does not match a quantization chunk",
         });
     }
+    let mut fwd_scratch = ForwardScratch::new();
     let mut tscratch = TransformScratch::for_transform(TransformType::Dct64x64);
     let mut qscratch = QuantScratch::new();
     let mut vb_quant = Vec::<i32>::new();
     let mut overflow = Vec::<(u32, i32)>::new();
     let mut cursor = 0usize;
 
-    for (vb_index, (vb, fwd)) in varblocks.decisions.iter().zip(forwards.iter()).enumerate() {
+    for (vb_index, vb) in varblocks.decisions.iter().enumerate() {
         let transform = vb.transform;
         let ch_cells = transform
             .coeff_rows()
@@ -5479,12 +5601,28 @@ fn quantize_chunk(
         vb_quant.clear();
         vb_quant.resize(span, 0);
         let (bx, by) = (vb.origin.bx(), vb.origin.by());
+        let coeffs_ref: [&[f32]; NUM_CHANNELS] = if let Some(fwds) = forwards {
+            fwds.get(vb_index)
+                .ok_or(PolicyError::Unsupported {
+                    what: "a missing forward entry in quantization chunk",
+                })?
+                .coeffs
+        } else {
+            let px = origin.0.saturating_add(bx.saturating_mul(8));
+            let py = origin.1.saturating_add(by.saturating_mul(8));
+            let cells = forward_varblock_all(transform_frame, transform, px, py, &mut fwd_scratch)?;
+            [
+                fwd_scratch.coeffs[0].get(..cells).unwrap_or(&[]),
+                fwd_scratch.coeffs[1].get(..cells).unwrap_or(&[]),
+                fwd_scratch.coeffs[2].get(..cells).unwrap_or(&[]),
+            ]
+        };
         let factors = varblock_cfl(correlation, cfl, bx, by);
         let lf_planes = &mut workspace.lf_values;
         let lf_width = workspace.lf_width;
         let b_cols = transform.block_dims().1.max(1);
         quantize_varblock(
-            &fwd.coeffs,
+            &coeffs_ref,
             transform,
             lf_quant,
             hf_quants.get(transform, varblocks.hf_mul(vb_index)?)?,
@@ -5533,27 +5671,32 @@ fn quantize_chunk(
 /// Quantizes one LF group's **selected** varblocks, in their `BlockInfo` order.
 #[allow(clippy::too_many_arguments)]
 fn quantize_group(
+    transform_frame: &PreparedFrame,
+    origin: (u32, u32),
     lf_quant: &LfQuantizer,
     hf_quants: &HfQuantizers,
     correlation: &LfCorrelationDecision,
     cfl: &CflGrid,
     varblocks: &PlannedVarblockRange,
-    forwards: &[VarblockForward<'_>],
+    forwards: Option<&[VarblockForward<'_>]>,
     blocks: jpxl_encode::vardct::BlockGrid,
     mut workspace: QuantWorkspace,
 ) -> Result<QuantizedGroup> {
-    if varblocks.len() != forwards.len() {
+    if let Some(fwds) = forwards
+        && varblocks.len() != fwds.len()
+    {
         return Err(PolicyError::Unsupported {
             what: "a forward cache length that does not match the block map",
         });
     }
+    let mut fwd_scratch = ForwardScratch::new();
     let mut tscratch = TransformScratch::for_transform(TransformType::Dct64x64);
     let mut qscratch = QuantScratch::new();
     let mut vb_quant = Vec::<i32>::new();
     let mut overflow = Vec::<(u32, i32)>::new();
     let mut cursor = 0usize;
 
-    for (vb_index, (vb, fwd)) in varblocks.decisions.iter().zip(forwards.iter()).enumerate() {
+    for (vb_index, vb) in varblocks.decisions.iter().enumerate() {
         let transform = vb.transform;
         let ch_cells = transform
             .coeff_rows()
@@ -5571,11 +5714,27 @@ fn quantize_group(
         vb_quant.clear();
         vb_quant.resize(span, 0);
         let (bx, by) = (vb.origin.bx(), vb.origin.by());
+        let coeffs_ref: [&[f32]; NUM_CHANNELS] = if let Some(fwds) = forwards {
+            fwds.get(vb_index)
+                .ok_or(PolicyError::Unsupported {
+                    what: "a missing forward entry in quantization group",
+                })?
+                .coeffs
+        } else {
+            let px = origin.0.saturating_add(bx.saturating_mul(8));
+            let py = origin.1.saturating_add(by.saturating_mul(8));
+            let cells = forward_varblock_all(transform_frame, transform, px, py, &mut fwd_scratch)?;
+            [
+                fwd_scratch.coeffs[0].get(..cells).unwrap_or(&[]),
+                fwd_scratch.coeffs[1].get(..cells).unwrap_or(&[]),
+                fwd_scratch.coeffs[2].get(..cells).unwrap_or(&[]),
+            ]
+        };
         let factors = varblock_cfl(correlation, cfl, bx, by);
         let lf_planes = &mut workspace.lf_planes;
         let b_cols = transform.block_dims().1.max(1);
         quantize_varblock(
-            &fwd.coeffs,
+            &coeffs_ref,
             transform,
             lf_quant,
             hf_quants.get(transform, varblocks.hf_mul(vb_index)?)?,

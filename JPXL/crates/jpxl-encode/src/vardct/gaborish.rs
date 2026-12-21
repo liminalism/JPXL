@@ -403,116 +403,148 @@ pub fn gaborish_precondition_plane(
     height: usize,
     kernel: GaborKernel,
 ) -> Vec<f32> {
+    gaborish_precondition_plane_with(plane, width, height, kernel, None)
+}
+
+/// [`gaborish_precondition_plane`] spreading independent 64-row bands across
+/// `executor`. Bit-identical to [`gaborish_precondition_plane`] at any worker
+/// count.
+#[must_use]
+pub fn gaborish_precondition_plane_with(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    kernel: GaborKernel,
+    executor: Option<&crate::EncodeExecutor>,
+) -> Vec<f32> {
+    const BAND_ROWS: usize = 64;
     let n = width.saturating_mul(height);
     if width == 0 || height == 0 || plane.len() < n {
         return plane.to_vec();
     }
     let wiener = WienerKernel5x5::for_kernel(kernel, 0.065);
     let mut out = vec![0.0f32; n];
+    let has_interior = width >= 5 && height >= 5;
+    let h00 = wiener.h00;
+    let h10 = wiener.h10;
+    let h11 = wiener.h11;
+    let h20 = wiener.h20;
+    let h21 = wiener.h21;
+    let h22 = wiener.h22;
 
-    // Fast interior path (`2..width-2`, `2..height-2`): avoids 25 `mirror1d`
-    // calls per pixel while preserving the exact summation order and 3×3
-    // envelope clamp of the boundary fallback below.
-    if width >= 5 && height >= 5 {
-        let h00 = wiener.h00;
-        let h10 = wiener.h10;
-        let h11 = wiener.h11;
-        let h20 = wiener.h20;
-        let h21 = wiener.h21;
-        let h22 = wiener.h22;
-        for y in 2..(height - 2) {
-            let (Some(rm2), Some(rm1), Some(r0), Some(rp1), Some(rp2), Some(dst)) = (
-                plane.get((y - 2) * width..(y - 1) * width),
-                plane.get((y - 1) * width..y * width),
-                plane.get(y * width..(y + 1) * width),
-                plane.get((y + 1) * width..(y + 2) * width),
-                plane.get((y + 2) * width..(y + 3) * width),
-                out.get_mut(y * width..(y + 1) * width),
-            ) else {
+    type GaborBand<'a> = std::sync::Mutex<Option<(usize, &'a mut [f32])>>;
+    let band_len = width.saturating_mul(BAND_ROWS).max(1);
+    let bands: Vec<GaborBand<'_>> = out
+        .chunks_mut(band_len)
+        .enumerate()
+        .map(|(i, sl)| std::sync::Mutex::new(Some((i * BAND_ROWS, sl))))
+        .collect();
+
+    let process_band = |index: usize| {
+        let Some((y0, dst_band)) = bands.get(index).and_then(|m| m.lock().ok()?.take()) else {
+            return;
+        };
+        let rows = dst_band.len() / width.max(1);
+        for local_y in 0..rows {
+            let y = y0 + local_y;
+            let Some(dst) = dst_band.get_mut(local_y * width..(local_y + 1) * width) else {
                 continue;
             };
-            for x in 2..(width - 2) {
-                let (Some(wm2), Some(wm1), Some(w0), Some(wp1), Some(wp2), Some(slot)) = (
-                    rm2.get(x - 2..=x + 2),
-                    rm1.get(x - 2..=x + 2),
-                    r0.get(x - 2..=x + 2),
-                    rp1.get(x - 2..=x + 2),
-                    rp2.get(x - 2..=x + 2),
-                    dst.get_mut(x),
-                ) else {
-                    continue;
-                };
-                if let (
-                    &[a0, a1, a2, a3, a4],
-                    &[b0, b1, b2, b3, b4],
-                    &[c0, c1, c2, c3, c4],
-                    &[d0, d1, d2, d3, d4],
-                    &[e0, e1, e2, e3, e4],
-                ) = (wm2, wm1, w0, wp1, wp2)
-                {
-                    let acc = h22 * (a0 + a4 + e0 + e4)
-                        + h21 * (a1 + a3 + b0 + b4 + d0 + d4 + e1 + e3)
-                        + h20 * (a2 + c0 + c4 + e2)
-                        + h11 * (b1 + b3 + d1 + d3)
-                        + h10 * (b2 + c1 + c3 + d2)
-                        + h00 * c2;
-                    let min3 = b1
-                        .min(b2)
-                        .min(b3)
-                        .min(c1)
-                        .min(c2)
-                        .min(c3)
-                        .min(d1)
-                        .min(d2)
-                        .min(d3);
-                    let max3 = b1
-                        .max(b2)
-                        .max(b3)
-                        .max(c1)
-                        .max(c2)
-                        .max(c3)
-                        .max(d1)
-                        .max(d2)
-                        .max(d3);
-                    let margin = 0.18 * (max3 - min3);
-                    *slot = acc.clamp(min3 - margin, max3 + margin);
-                }
-            }
-        }
-    }
-
-    for y in 0..height {
-        let yi = i32::try_from(y).unwrap_or(i32::MAX);
-        let interior_y = width >= 5 && height >= 5 && y >= 2 && y + 2 < height;
-        for x in 0..width {
-            if interior_y && x >= 2 && x + 2 < width {
-                continue;
-            }
-            let xi = i32::try_from(x).unwrap_or(i32::MAX);
-            let mut acc = 0.0f32;
-            let mut min3 = f32::INFINITY;
-            let mut max3 = f32::NEG_INFINITY;
-            for dy in -2i32..=2 {
-                let sy = mirror1d(yi.saturating_add(dy), height);
-                let row_base = sy.saturating_mul(width);
-                for dx in -2i32..=2 {
-                    let sx = mirror1d(xi.saturating_add(dx), width);
-                    let s = plane
-                        .get(row_base.saturating_add(sx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    acc += wiener.weight_at(dx, dy) * s;
-                    if (-1..=1).contains(&dx) && (-1..=1).contains(&dy) {
-                        min3 = min3.min(s);
-                        max3 = max3.max(s);
+            let interior_y = has_interior && y >= 2 && y + 2 < height;
+            if interior_y
+                && let (Some(rm2), Some(rm1), Some(r0), Some(rp1), Some(rp2)) = (
+                    plane.get((y - 2) * width..(y - 1) * width),
+                    plane.get((y - 1) * width..y * width),
+                    plane.get(y * width..(y + 1) * width),
+                    plane.get((y + 1) * width..(y + 2) * width),
+                    plane.get((y + 2) * width..(y + 3) * width),
+                )
+            {
+                for x in 2..(width - 2) {
+                    if let (
+                        Some(&[a0, a1, a2, a3, a4]),
+                        Some(&[b0, b1, b2, b3, b4]),
+                        Some(&[c0, c1, c2, c3, c4]),
+                        Some(&[d0, d1, d2, d3, d4]),
+                        Some(&[e0, e1, e2, e3, e4]),
+                        Some(slot),
+                    ) = (
+                        rm2.get(x - 2..=x + 2),
+                        rm1.get(x - 2..=x + 2),
+                        r0.get(x - 2..=x + 2),
+                        rp1.get(x - 2..=x + 2),
+                        rp2.get(x - 2..=x + 2),
+                        dst.get_mut(x),
+                    ) {
+                        let acc = h22 * (a0 + a4 + e0 + e4)
+                            + h21 * (a1 + a3 + b0 + b4 + d0 + d4 + e1 + e3)
+                            + h20 * (a2 + c0 + c4 + e2)
+                            + h11 * (b1 + b3 + d1 + d3)
+                            + h10 * (b2 + c1 + c3 + d2)
+                            + h00 * c2;
+                        let min3 = b1
+                            .min(b2)
+                            .min(b3)
+                            .min(c1)
+                            .min(c2)
+                            .min(c3)
+                            .min(d1)
+                            .min(d2)
+                            .min(d3);
+                        let max3 = b1
+                            .max(b2)
+                            .max(b3)
+                            .max(c1)
+                            .max(c2)
+                            .max(c3)
+                            .max(d1)
+                            .max(d2)
+                            .max(d3);
+                        let margin = 0.18 * (max3 - min3);
+                        *slot = acc.clamp(min3 - margin, max3 + margin);
                     }
                 }
             }
-            let margin = 0.18 * (max3 - min3);
-            let clamped = acc.clamp(min3 - margin, max3 + margin);
-            if let Some(slot) = out.get_mut(y.saturating_mul(width).saturating_add(x)) {
-                *slot = clamped;
+            let yi = i32::try_from(y).unwrap_or(i32::MAX);
+            for (x, slot) in dst.iter_mut().enumerate() {
+                if interior_y && x >= 2 && x + 2 < width {
+                    continue;
+                }
+                let xi = i32::try_from(x).unwrap_or(i32::MAX);
+                let mut acc = 0.0f32;
+                let mut min3 = f32::INFINITY;
+                let mut max3 = f32::NEG_INFINITY;
+                for dy in -2i32..=2 {
+                    let sy = mirror1d(yi.saturating_add(dy), height);
+                    let row_base = sy.saturating_mul(width);
+                    for dx in -2i32..=2 {
+                        let sx = mirror1d(xi.saturating_add(dx), width);
+                        let s = plane
+                            .get(row_base.saturating_add(sx))
+                            .copied()
+                            .unwrap_or(0.0);
+                        acc += wiener.weight_at(dx, dy) * s;
+                        if (-1..=1).contains(&dx) && (-1..=1).contains(&dy) {
+                            min3 = min3.min(s);
+                            max3 = max3.max(s);
+                        }
+                    }
+                }
+                let margin = 0.18 * (max3 - min3);
+                *slot = acc.clamp(min3 - margin, max3 + margin);
             }
+        }
+    };
+
+    if let Some(executor) = executor {
+        let _: core::result::Result<Vec<()>, core::convert::Infallible> =
+            executor.map_ordered(bands.len(), |i| {
+                process_band(i);
+                Ok(())
+            });
+    } else {
+        for i in 0..bands.len() {
+            process_band(i);
         }
     }
     out

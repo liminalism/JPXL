@@ -4039,7 +4039,7 @@ fn encode_quality(
         drop(image);
         match channels {
             1 => encoder.encode_gray8_reported(width, height, &samples),
-            3 => encoder.encode_rgb8_reported(width, height, &samples),
+            3 => encoder.encode_rgb8_owned_reported(width, height, samples),
             4 => encoder.encode_rgba8_reported(width, height, &samples),
             _ => unreachable!(),
         }

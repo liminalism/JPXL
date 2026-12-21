@@ -1193,6 +1193,9 @@ impl Navigator<'_, '_, '_, '_, '_> {
         let plan_millis = u64::try_from(plan_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.local.plan_ms = self.local.plan_ms.saturating_add(plan_millis);
 
+        if self.ctx.frame_pixels() >= 1_000_000 {
+            self.ctx.release_probe_arenas();
+        }
         let score_start = Instant::now();
         let (observation, pixels) = self
             .evaluator
@@ -2488,7 +2491,7 @@ pub fn search_frame_perceptual_owned(
 ) -> Result<QualityOutcome> {
     let budget = QualityBudget::for_preset(request.rate_preset);
     if budget.policy_trials == 0 && request.restoration.gaborish {
-        frame.precondition_gaborish_in_place();
+        frame.precondition_gaborish_in_place_with(Some(executor));
         return search_frame_perceptual_inner(
             &frame, &frame, atlas, request, target, evaluator, executor, budget,
         );

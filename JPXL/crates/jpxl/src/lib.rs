@@ -675,6 +675,9 @@ enum PerceptualSource<'a> {
         height: u32,
         /// The samples.
         rgb: &'a [u8],
+        /// Optional pre-shared `Arc<[u8]>` backing `rgb`, avoiding a second
+        /// copy when building a compact scale-0 perceptual reference.
+        shared: Option<&'a std::sync::Arc<[u8]>>,
     },
     /// Interleaved high-precision sRGB.
     Rgb16 {
@@ -1080,7 +1083,12 @@ impl Encoder {
             }
             Mode::Lossy(LossyTarget::Perceptual(target)) => self.perceptual_encode(
                 target,
-                PerceptualSource::Rgb8 { width, height, rgb },
+                PerceptualSource::Rgb8 {
+                    width,
+                    height,
+                    rgb,
+                    shared: None,
+                },
                 || self.encode_lossless(width, height, 3, 8, rgb),
             ),
             Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
@@ -1093,6 +1101,33 @@ impl Encoder {
                 Ok((wrapped, EncodeReport::FixedQuantizer { bytes: count }))
             }
         }
+    }
+
+    /// Encode an owned 8-bit sRGB buffer, sharing it with the perceptual
+    /// evaluator without making a second copy of the source pixels on large
+    /// frames.
+    pub fn encode_rgb8_owned_reported(
+        &self,
+        width: u32,
+        height: u32,
+        rgb: Vec<u8>,
+    ) -> Result<(Vec<u8>, EncodeReport)> {
+        self.require_srgb_for_lossy()?;
+        if let Mode::Lossy(LossyTarget::Perceptual(target)) = self.mode {
+            let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(rgb);
+            let slice: &[u8] = &shared;
+            return self.perceptual_encode(
+                target,
+                PerceptualSource::Rgb8 {
+                    width,
+                    height,
+                    rgb: slice,
+                    shared: Some(&shared),
+                },
+                || self.encode_lossless(width, height, 3, 8, slice),
+            );
+        }
+        self.encode_rgb8_reported(width, height, &rgb)
     }
 
     /// Encode interleaved 8-bit sRGBA samples.
@@ -1571,9 +1606,9 @@ impl Encoder {
         // computed from the source alone and recorded in the trace. It does
         // not touch the search and cannot change a single emitted byte.
         let content_hint = match source {
-            PerceptualSource::Rgb8 { width, height, rgb } => {
-                jpxl_encode_policy::content_class::classify_srgb8(width, height, rgb)
-            }
+            PerceptualSource::Rgb8 {
+                width, height, rgb, ..
+            } => jpxl_encode_policy::content_class::classify_srgb8(width, height, rgb),
             PerceptualSource::Rgba8 {
                 width,
                 height,
@@ -1670,18 +1705,34 @@ impl Encoder {
         };
         let executor = request.resources.executor();
         let (raw_frame, evaluator) = match source {
-            PerceptualSource::Rgb8 { width, height, rgb } => (
-                jpxl_encode_policy::PreparedFrame::from_srgb8_with(
+            PerceptualSource::Rgb8 {
+                width,
+                height,
+                rgb,
+                shared,
+            } => {
+                let prepared = jpxl_encode_policy::PreparedFrame::from_srgb8_with(
                     width,
                     height,
                     rgb,
                     Some(&executor),
-                )?,
-                jpxl_perceptual::PlanRenderEvaluator::from_srgb8(width, height, rgb, &executor)
-                    .map_err(|_| {
-                        Error::Unsupported("the frame cannot be scored by the perceptual metric")
-                    })?,
-            ),
+                )?;
+                let eval = match shared {
+                    Some(arc) => jpxl_perceptual::PlanRenderEvaluator::from_srgb8_arc(
+                        width,
+                        height,
+                        std::sync::Arc::clone(arc),
+                        &executor,
+                    ),
+                    None => jpxl_perceptual::PlanRenderEvaluator::from_srgb8(
+                        width, height, rgb, &executor,
+                    ),
+                }
+                .map_err(|_| {
+                    Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                })?;
+                (prepared, eval)
+            }
             PerceptualSource::Rgba8 {
                 width,
                 height,

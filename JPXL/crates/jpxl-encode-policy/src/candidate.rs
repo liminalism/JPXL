@@ -51,6 +51,18 @@ impl<'a> CandidateSearchContext<'a> {
         self.executor
     }
 
+    /// Releases cached coefficient arenas in `quant_workspace` so dropping a
+    /// candidate `ValidatedPixelPlan` inside a memory-bounded evaluator
+    /// immediately returns the `6 B/px` arena to the allocator.
+    pub(crate) fn release_probe_arenas(&mut self) {
+        self.quant_workspace.release_arenas();
+    }
+
+    /// Frame pixel count (`width * height`).
+    pub(crate) fn frame_pixels(&self) -> u64 {
+        u64::from(self.frame.width()).saturating_mul(u64::from(self.frame.height()))
+    }
+
     /// The request the context was built with.
     ///
     /// The perceptual controller now carries the effective per-policy request on

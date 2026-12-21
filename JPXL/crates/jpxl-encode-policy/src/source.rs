@@ -647,29 +647,35 @@ impl PreparedFrame {
     /// weights), replacing one plane at a time so the original plane is dropped
     /// immediately instead of retaining both source and preconditioned frames
     /// across the search.
-    pub(crate) fn precondition_gaborish_in_place(&mut self) {
+    pub(crate) fn precondition_gaborish_in_place_with(
+        &mut self,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) {
         let width = usize::try_from(self.width).unwrap_or(0);
         let height = usize::try_from(self.height).unwrap_or(0);
         let k = jpxl_encode::vardct::gaborish::GaborKernel::default_j1();
-        let y = jpxl_encode::vardct::gaborish::gaborish_precondition_plane(
+        let y = jpxl_encode::vardct::gaborish::gaborish_precondition_plane_with(
             self.xyb.y.samples(),
             width,
             height,
             k,
+            executor,
         );
         self.xyb.y = PlaneStore::resident(y);
-        let x = jpxl_encode::vardct::gaborish::gaborish_precondition_plane(
+        let x = jpxl_encode::vardct::gaborish::gaborish_precondition_plane_with(
             self.xyb.x.samples(),
             width,
             height,
             k,
+            executor,
         );
         self.xyb.x = PlaneStore::resident(x);
-        let b = jpxl_encode::vardct::gaborish::gaborish_precondition_plane(
+        let b = jpxl_encode::vardct::gaborish::gaborish_precondition_plane_with(
             self.xyb.b.samples(),
             width,
             height,
             k,
+            executor,
         );
         self.xyb.b = PlaneStore::resident(b);
     }

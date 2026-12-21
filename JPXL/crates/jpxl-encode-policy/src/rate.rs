@@ -1221,7 +1221,7 @@ pub fn search_frame_with_executor_owned(
     }
 
     let gaborish_preconditions = if request.restoration.gaborish {
-        frame.precondition_gaborish_in_place();
+        frame.precondition_gaborish_in_place_with(Some(executor));
         1
     } else {
         0
