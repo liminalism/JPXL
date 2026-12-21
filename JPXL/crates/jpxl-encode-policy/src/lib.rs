@@ -713,10 +713,21 @@ fn build_pixel_plan(
     let mut aq_req = *request;
     aq_req.budget.aq_mode = aq_mode;
     let aq = AqSetup::build(atlas, &aq_req, quantizer);
-    let lf_quant = LfQuantizer::new(
+    let default_lf_deq = LfDecision::default().channel_dequant;
+    let lf_channel_dequant = if request.lf_channel_dequant == default_lf_deq {
+        default_lf_deq
+    } else {
+        LfDecision::snap_channel_dequant_f16(request.lf_channel_dequant).map_err(|_| {
+            PolicyError::Unsupported {
+                what: "an unrepresentable F16 LF channel dequantization weight",
+            }
+        })?
+    };
+    let lf_quant = LfQuantizer::with_weights(
         aq.global_scale.get(),
         aq.quant_lf.get(),
         quantizer.extra_precision,
+        lf_channel_dequant,
     );
     // Trailing-truncation is the target-rate Quality policy, but it requires
     // a backwards nonzero scan for every selected block. Fast navigation uses
@@ -1115,6 +1126,10 @@ fn build_pixel_plan(
                 let len = usize::try_from(blocks.area()).unwrap_or(0);
                 SharpnessGrid::new(blocks, vec![7; len])?
             }
+            EpfSharpnessMode::Uniform(val) => {
+                let len = usize::try_from(blocks.area()).unwrap_or(0);
+                SharpnessGrid::new(blocks, vec![val.min(7); len])?
+            }
             EpfSharpnessMode::Adaptive(model) => {
                 let len = usize::try_from(blocks.area()).unwrap_or(0);
                 let mut values = Vec::with_capacity(len);
@@ -1202,6 +1217,7 @@ fn build_pixel_plan(
 
     let mut lf = LfDecision::vardct_neutral();
     lf.extra_precision = quantizer.extra_precision;
+    lf.channel_dequant = lf_channel_dequant;
     lf.correlation = cfl.correlation;
     // Upper-ladder rungs (`extra_precision > 0`) sit above `MAX_GLOBAL_SCALE`
     // where LF steps are already `< 0.06` 8-bit LSB; setting
@@ -1287,6 +1303,11 @@ pub(crate) fn attach_entropy(
     );
     // Slice 18 / 18b: train under the default I.2.2 map, then optionally
     // adopt custom coefficient orders on an exact price win (Full only).
+    #[cfg(feature = "g5-bounded-entropy")]
+    let try_final_orders =
+        request.final_custom_orders && matches!(entropy_search, EntropySearch::BoundedFinal);
+    #[cfg(not(feature = "g5-bounded-entropy"))]
+    let try_final_orders = false;
     let with_default = diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
         train_entropy_with_orders(
             provisional.clone(),
@@ -1297,6 +1318,7 @@ pub(crate) fn attach_entropy(
                 request.rate_preset,
                 RateSearchPreset::Fast | RateSearchPreset::Balanced
             ) && entropy_search.uses_fast_entropy(),
+            try_final_orders,
         )
     })?;
 
@@ -1320,7 +1342,14 @@ pub(crate) fn attach_entropy(
         let mut custom_walk = provisional.clone();
         custom_walk.entropy = entropy_plan(geometry, placeholder_histograms(), candidate_bc)?;
         let mut with_custom = diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
-            train_entropy_with_orders(custom_walk, geometry, EntropySearch::Full, executor, false)
+            train_entropy_with_orders(
+                custom_walk,
+                geometry,
+                EntropySearch::Full,
+                executor,
+                false,
+                false,
+            )
         })?;
         let best_size = best.exact_size(executor)?;
         let custom_size = with_custom.exact_size(executor)?;
@@ -1356,7 +1385,14 @@ pub(crate) fn attach_entropy(
         }
         if let Ok(mut with_presets) =
             diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
-                train_entropy_with_orders(multi, geometry, EntropySearch::Full, executor, false)
+                train_entropy_with_orders(
+                    multi,
+                    geometry,
+                    EntropySearch::Full,
+                    executor,
+                    false,
+                    false,
+                )
             })
         {
             let best_size = best.exact_size(executor)?;
@@ -1456,11 +1492,18 @@ fn price_default_and_custom(
         EntropySearch::Full,
         None,
         false,
+        false,
     )?;
     let mut custom_walk = provisional;
     custom_walk.entropy = entropy_plan(geometry, placeholder_histograms(), candidate)?;
-    let mut with_custom =
-        train_entropy_with_orders(custom_walk, geometry, EntropySearch::Full, None, false)?;
+    let mut with_custom = train_entropy_with_orders(
+        custom_walk,
+        geometry,
+        EntropySearch::Full,
+        None,
+        false,
+        false,
+    )?;
     Ok((
         with_default.exact_size(None)?,
         with_custom.exact_size(None)?,
@@ -1475,12 +1518,13 @@ fn train_entropy_with_orders(
     entropy_search: EntropySearch,
     executor: Option<&jpxl_encode::EncodeExecutor>,
     fast_hybrid_uint: bool,
+    force_custom_orders: bool,
 ) -> Result<TrainedEntropyCandidate> {
     #[cfg(feature = "anchor-sketch")]
     if matches!(entropy_search, EntropySearch::Reuse) {
         return Ok(TrainedEntropyCandidate::unpriced(validate(provisional)?));
     }
-    if entropy_search.uses_fast_entropy() {
+    if entropy_search.uses_fast_entropy() && !force_custom_orders {
         diagnostics::note_census();
         diagnostics::note_entropy_training();
         let natural = train_entropy_for_orders(
@@ -2283,11 +2327,7 @@ impl AqSetup {
         // inside `1..=MAX_INTEROP_HF_MUL` (`256`), so dividing `global_scale`
         // again would only overflow `BlockInfo`'s interoperable `1..=256`
         // `raw_quant` range!
-        let target_baseline = if field.is_fine() {
-            crate::field::FINE_BASELINE
-        } else {
-            2
-        };
+        let target_baseline = field.target_baseline();
         if quantizer.hf_mul.get() >= target_baseline
             && quantizer.hf_mul.get() <= crate::field::MAX_INTEROP_HF_MUL
         {
@@ -2300,7 +2340,9 @@ impl AqSetup {
             };
         }
 
-        let candidates: &[u32] = if field.is_fine() {
+        let candidates: &[u32] = if target_baseline == crate::field::COMPACT_BASELINE {
+            &[crate::field::COMPACT_BASELINE, 4, 2]
+        } else if field.is_fine() {
             &[crate::field::FINE_BASELINE, 8, 4, 2]
         } else {
             &[2]
@@ -2388,6 +2430,16 @@ impl HfTables {
             DequantMatrixMode::SteepLowRate => Some(Arc::new(
                 DequantMatrices::steep_low_rate_preset().map_err(|_| PolicyError::Unsupported {
                     what: "the low-rate I.2.4 dequantization preset",
+                })?,
+            )),
+            DequantMatrixMode::Perceptual => Some(Arc::new(
+                DequantMatrices::perceptual_preset().map_err(|_| PolicyError::Unsupported {
+                    what: "the perceptual I.2.4 dequantization preset",
+                })?,
+            )),
+            DequantMatrixMode::ChromaSteep => Some(Arc::new(
+                DequantMatrices::chroma_steep_preset().map_err(|_| PolicyError::Unsupported {
+                    what: "the chroma-steep I.2.4 dequantization preset",
                 })?,
             )),
         };

@@ -422,6 +422,9 @@ pub enum EpfSharpnessMode {
     /// nonzero multiplier. Phase 5I promoted this for target-rate requests
     /// after it improved Butteraugli in all twelve corpus/rate cells.
     Uniform7,
+    /// Emit a uniform constant sharpness value `0..=7` for every 8x8 block
+    /// (0 extra header bits, like [`Self::Uniform7`]).
+    Uniform(u8),
     /// Phase Q3: activity-adaptive sharpness. Every block starts at 7 (the
     /// full default-LUT sigma) and ramps down toward `floor` as the block's
     /// luma activity `log2(1 + variance_8bit)` rises from `knee` over `span`
@@ -450,6 +453,12 @@ pub enum DequantMatrixMode {
     /// Steeper high-frequency `Mult(v)` rolloff (`1.22x`), damping mosquito
     /// noise at low bitrates.
     SteepLowRate,
+    /// Perceptual asymmetric `Mult(v)` slopes (`[1.25x X, 0.90x Y, 1.25x B]`):
+    /// sharper luma mid/HF with coarser chroma HF.
+    Perceptual,
+    /// Chroma-steep `Mult(v)` slopes (`[1.35x X, 1.00x Y, 1.35x B]`):
+    /// Table I.6 luma with coarser chroma HF.
+    ChromaSteep,
 }
 
 /// The three constants of [`EpfSharpnessMode::Adaptive`].
@@ -930,6 +939,12 @@ pub struct EncodeRequest {
     /// Custom I.2.4 dequantization-matrix selection (`Default` emits the 1-bit
     /// `all_default` table).
     pub dequant_matrices: DequantMatrixMode,
+    /// G.1.2 `LfChannelDequantization` weights `[m_x_lf, m_y_lf, m_b_lf]`
+    /// (Table G.2 default `[1/32, 1/4, 1/2]` emits the 1-bit `all_default` flag).
+    pub lf_channel_dequant: [f32; 3],
+    /// When `true` on `BoundedFinal`, runs I.3.1 custom coefficient-order
+    /// search once at the finalist (keeping 2-config bounded histogram training).
+    pub final_custom_orders: bool,
     /// §F.6 2-pass progressive HF coefficient bit-plane splitting (`shift = [2]`).
     pub progressive: bool,
     /// §K.2 `frame_header.upsampling` (`1, 2, 4, 8`).
@@ -991,6 +1006,8 @@ impl EncodeRequest {
             bits_per_sample: jpxl_encode::vardct::headers::DEFAULT_BITS_PER_SAMPLE,
             adaptive_lf_smoothing: false,
             dequant_matrices: DequantMatrixMode::Default,
+            lf_channel_dequant: [1.0 / 32.0, 1.0 / 4.0, 1.0 / 2.0],
+            final_custom_orders: false,
             progressive: false,
             upsampling: 1,
             enable_patches: false,
@@ -1023,17 +1040,20 @@ impl EncodeRequest {
         request.budget.aq_mode = crate::field::AqMode::Off;
         request.budget.rate.lf_fill_probes = 0;
         request.adaptive_lf_smoothing = true;
+        request.lf_channel_dequant = [0.050, 0.25, 0.50];
         request.restoration.epf_iters = 1;
         request.epf_sharpness = EpfSharpnessMode::Uniform7;
-        request.cover_frequency_weight = CoverFrequencyWeight::QuantDonor;
-        // Phase 7.2 + Wave 3 + Pass 3B: trailing truncation at lambda×4 paired
-        // with a frequency-ramped zero-threshold scale (`1.00` at low-frequency
-        // AC to preserve gradients/low-pass fidelity, ramping linearly to `1.30`
-        // at the Nyquist corner to prune noisy high-frequency coefficients).
+        request.cover_frequency_weight = CoverFrequencyWeight::Csf;
+        // Phase 7.2 + Wave 3 + Pass 3B + Pass 4C: trailing truncation at
+        // lambda×4 paired with a frequency-ramped zero-threshold scale (`1.00`
+        // at low-frequency AC to preserve gradients/low-pass fidelity, ramping
+        // linearly to `1.50` at the Nyquist corner to prune noisy high-frequency
+        // coefficients), CSF cover frequency weighting, and coarser X-channel
+        // LF dequantization (`m_x_lf = 0.050` per G.1.2).
         request.quantizer_choice = QuantizerChoiceMode::TrailingTruncation;
         request.lambda_scale = 4.0;
         request.dead_zone_scale = 1.0;
-        request.dead_zone_hi_scale = 1.30;
+        request.dead_zone_hi_scale = 1.50;
         request.chroma_hf_policy = ChromaHfPolicy::PresetChroma;
         request.cover_rate_model = CoverRateModel::Calibrated;
         request
@@ -1161,8 +1181,8 @@ mod tests {
         );
         assert_eq!(
             EncodeRequest::for_target(RateTarget::BitsPerPixel(1.0)).cover_frequency_weight,
-            CoverFrequencyWeight::QuantDonor,
-            "the target-rate policy carries the promoted weight"
+            CoverFrequencyWeight::Csf,
+            "the target-rate policy carries the Pass 4C promoted CSF cover weight"
         );
         // 6.2b's size penalty stays neutral (honest negative). Phase 7.2
         // promoted trailing truncation at lambda×4 after the unit-scale arms
@@ -1246,7 +1266,8 @@ mod tests {
         assert_eq!(request.quant_lf.get(), 4);
         assert_eq!(request.budget.aq_mode, crate::field::AqMode::Off);
         assert!((request.dead_zone_scale - 1.0).abs() < 1e-6);
-        assert!((request.dead_zone_hi_scale - 1.30).abs() < 1e-6);
+        assert!((request.dead_zone_hi_scale - 1.50).abs() < 1e-6);
+        assert!((request.lf_channel_dequant[0] - 0.050).abs() < 1e-6);
         assert_eq!(request.budget.rate.lf_fill_probes, 0);
         assert!(request.adaptive_lf_smoothing);
         assert_eq!(request.restoration.epf_iters, 1);

@@ -91,12 +91,23 @@ pub enum AqMode {
     /// -> refinement, never coarsened) and dark/smooth gradients, smoothed
     /// along scanlines so `BlockInfo` `HfMul` transitions stay compact.
     EdgeMasked,
+    /// Pass 4C compact-lattice psychovisual contrast-masking AQ (`baseline = 6`,
+    /// `HfMul` in `3..=12`): uses pure high-frequency Laplacian texture
+    /// (`erode_min_3x3(noise_mad_y)`, never total pixel variance so clean edges
+    /// and gradients are never coarsened) modulated by Weber luminance
+    /// sensitivity (`mean_xyb[1]`), keeping `BlockInfo` row-1 residuals tiny.
+    CompactMasked,
 }
 
 /// The `HfMul` baseline the fine lattice is factored around: `global_scale`
 /// is divided by it and `quant_lf` multiplied by it, so the wire baseline is
 /// unchanged and one `HfMul` step is a `1/16` octave near the baseline.
 pub const FINE_BASELINE: u32 = 16;
+
+/// Compact `HfMul` baseline for [`AqMode::CompactMasked`]: `HfMul` stays in
+/// `3..=12`, keeping `BlockInfo` row-1 Modular residuals compact while giving
+/// ~15–20% step granularity.
+pub const COMPACT_BASELINE: u32 = 6;
 
 /// The x265-family strength: how many octaves of adjustment one octave of
 /// activity deviation buys. `0.25` keeps the default field inside `+-1`
@@ -196,9 +207,11 @@ impl AqTuning {
 pub struct DesiredQuantField {
     width: u32,
     adj: Box<[f32]>,
-    /// Whether the field is carried on the fine lattice (no half-octave
-    /// snapping) or the legacy one.
+    /// Whether the field is carried on the fine/compact integer lattice
+    /// (no half-octave snapping) or the legacy baseline-2 lattice.
     fine: bool,
+    /// Preferred wire `HfMul` baseline (`2` legacy, `6` compact, `16` fine).
+    preferred_baseline: u32,
 }
 
 /// Erodes an activity grid: each atom takes the minimum over its 3x3
@@ -246,6 +259,9 @@ impl DesiredQuantField {
             AqMode::EdgeMasked => {
                 return Some(Self::build_edge_masked(atlas, tuning));
             }
+            AqMode::CompactMasked => {
+                return Some(Self::build_compact_masked(atlas, tuning));
+            }
         };
         let edge_refine = mode == AqMode::EdgeRefine;
         let grid = atlas.grid();
@@ -279,6 +295,7 @@ impl DesiredQuantField {
                 width: grid.width,
                 adj,
                 fine,
+                preferred_baseline: FINE_BASELINE,
             });
         }
         if fine {
@@ -305,13 +322,20 @@ impl DesiredQuantField {
             width: grid.width,
             adj,
             fine,
+            preferred_baseline: if fine { FINE_BASELINE } else { 2 },
         })
     }
 
-    /// Whether the field is carried on the fine lattice.
+    /// Whether the field is carried on a continuous integer `HfMul` lattice.
     #[must_use]
     pub fn is_fine(&self) -> bool {
         self.fine
+    }
+
+    /// Preferred wire `HfMul` baseline (`2` legacy, `6` compact, `16` fine).
+    #[must_use]
+    pub fn target_baseline(&self) -> u32 {
+        self.preferred_baseline
     }
 
     /// Whether every atom's snapped adjustment is zero: the field would
@@ -321,7 +345,7 @@ impl DesiredQuantField {
     #[must_use]
     pub fn is_neutral(&self) -> bool {
         if self.fine {
-            let baseline = HfMul::new(FINE_BASELINE).unwrap_or(HfMul::MIN);
+            let baseline = HfMul::new(self.preferred_baseline).unwrap_or(HfMul::MIN);
             self.adj.iter().all(|&a| mul_of(baseline, a) == baseline)
         } else {
             self.adj.iter().all(|a| (a * 2.0).round() == 0.0)
@@ -407,6 +431,7 @@ impl DesiredQuantField {
                 width: grid.width,
                 adj: Box::new([]),
                 fine: true,
+                preferred_baseline: FINE_BASELINE,
             };
         }
 
@@ -522,6 +547,119 @@ impl DesiredQuantField {
             width: grid.width,
             adj: smoothed.into_boxed_slice(),
             fine: true,
+            preferred_baseline: FINE_BASELINE,
+        }
+    }
+
+    /// Builds [`AqMode::CompactMasked`] on the compact `baseline = 6` lattice
+    /// (`HfMul` in `3..=12`):
+    ///
+    /// 1. Uses pure high-frequency Laplacian MAD (`noise_mad_y`, eroded across
+    ///    the 3x3 neighbourhood) as the masking signal so clean edges and smooth
+    ///    ramps are **never** mistaken for texture.
+    /// 2. Modulates sensitivity by Weber luminance (`mean_xyb[1]`): darker and
+    ///    mid-tone blocks receive slightly finer quantization while bright high-
+    ///    texture blocks absorb gentle coarsening.
+    /// 3. Smooths horizontally and clamps amplitude to `±0.35` octaves (scaled
+    ///    by `tuning.strength / AQ_STRENGTH`) so `BlockInfo`'s `mul` row stays
+    ///    tightly clustered around `6` (`4..=8`).
+    fn build_compact_masked(atlas: &AnalysisAtlas, tuning: AqTuning) -> Self {
+        let grid = atlas.grid();
+        let w = usize::try_from(grid.width).unwrap_or(0);
+        let h = usize::try_from(grid.height).unwrap_or(0);
+        let count = w.saturating_mul(h);
+        if count == 0 {
+            return Self {
+                width: grid.width,
+                adj: Box::new([]),
+                fine: true,
+                preferred_baseline: COMPACT_BASELINE,
+            };
+        }
+
+        let mut hf_oct = Vec::with_capacity(count);
+        let mut luma_mean = Vec::with_capacity(count);
+        let mut edge_prot = Vec::with_capacity(count);
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let Some(f) = atlas.atom(x, y) else {
+                    hf_oct.push(0.0);
+                    luma_mean.push(0.5);
+                    edge_prot.push(0.0);
+                    continue;
+                };
+                let mad_var = f.noise_mad_y * f.noise_mad_y * VARIANCE_TO_8BIT;
+                hf_oct.push((1.0 + mad_var).log2());
+                luma_mean.push(f.mean_xyb[1].clamp(0.0, 1.0));
+                let amp_8bit = (f.dynamic_range_y * 255.0).clamp(0.0, 255.0);
+                let prot = ((amp_8bit - 14.0).max(0.0) / 64.0).clamp(0.0, 1.0)
+                    * f.flat_side_asymmetry_y.clamp(0.0, 1.0);
+                edge_prot.push(prot);
+            }
+        }
+        let eroded_hf = erode_min_3x3(&hf_oct, grid.width, grid.height);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "mean of f32 log2 HF activity stays far inside f32"
+        )]
+        let mean_hf = (eroded_hf.iter().map(|&v| f64::from(v)).sum::<f64>() / count as f64) as f32;
+        let scale = (tuning.strength / AQ_STRENGTH.max(1e-6)).clamp(0.0, 4.0);
+        let cap = (0.35 * scale).min(tuning.clamp);
+
+        let mut raw = Vec::with_capacity(count);
+        for i in 0..count {
+            let hf = eroded_hf.get(i).copied().unwrap_or(0.0);
+            let y_m = luma_mean.get(i).copied().unwrap_or(0.5);
+            let prot = edge_prot.get(i).copied().unwrap_or(0.0);
+            // Positive = coarser on high-HF stochastic texture; negative = finer
+            // on smooth dark/mid-tones and flat-bordered edges.
+            let weber = (y_m - 0.35) * 0.12;
+            let tex = (hf - mean_hf) * 0.085;
+            let edge = -prot * 0.25;
+            let a = if prot > 0.15 {
+                (edge * scale).clamp(-cap, 0.0)
+            } else {
+                ((tex + weber) * scale).clamp(-cap, cap)
+            };
+            raw.push(a);
+        }
+
+        // Light separable horizontal IIR smoothing keeps scanline `mul` diffs small.
+        let mut smoothed = raw.clone();
+        const ALPHA: f32 = 0.30;
+        for y in 0..h {
+            let row_start = y * w;
+            for x in 1..w {
+                let prev = smoothed.get(row_start + x - 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA) * *cur + ALPHA * prev;
+                }
+            }
+            for x in (0..w.saturating_sub(1)).rev() {
+                let next = smoothed.get(row_start + x + 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA) * *cur + ALPHA * next;
+                }
+            }
+        }
+        // Zero-center so the global scale keeps its calibrated operating point.
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "mean of clamped f32 octave adjustments stays far inside f32"
+        )]
+        let mean_s = (smoothed.iter().map(|&v| f64::from(v)).sum::<f64>() / count as f64) as f32;
+        for (s, &r) in smoothed.iter_mut().zip(raw.iter()) {
+            *s -= mean_s;
+            if r < -0.05 {
+                *s = s.min(0.0);
+            }
+            *s = s.clamp(-cap, cap);
+        }
+        Self {
+            width: grid.width,
+            adj: smoothed.into_boxed_slice(),
+            fine: true,
+            preferred_baseline: COMPACT_BASELINE,
         }
     }
 }

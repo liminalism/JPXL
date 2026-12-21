@@ -62,7 +62,7 @@ const QUANT_NUMERATOR: f64 = 65536.0;
 const LF_WEIGHT_SCALE: f64 = 128.0;
 
 /// The G.1.2 default LF dequantization weights, before the `/ 128`.
-const DEFAULT_LF_WEIGHTS: [f64; NUM_CHANNELS] = [1.0 / 32.0, 1.0 / 4.0, 1.0 / 2.0];
+const DEFAULT_LF_WEIGHTS: [f32; NUM_CHANNELS] = [1.0 / 32.0, 1.0 / 4.0, 1.0 / 2.0];
 
 /// I.2.3's `base_correlation_x` default: chroma-from-luma leaves X alone.
 const BASE_CORRELATION_X: f32 = 0.0;
@@ -157,9 +157,22 @@ impl LfQuantizer {
     /// the G.1.2 default channel weights.
     #[must_use]
     pub fn new(global_scale: u32, quant_lf: u32, extra_precision: u8) -> Self {
+        Self::with_weights(global_scale, quant_lf, extra_precision, DEFAULT_LF_WEIGHTS)
+    }
+
+    /// Builds the quantizer for a frame's `global_scale`, `quant_lf`, and
+    /// explicit G.1.2 `channel_dequant` weights `[m_x_lf, m_y_lf, m_b_lf]`
+    /// (before the G.1.2 `/ 128` scale).
+    #[must_use]
+    pub fn with_weights(
+        global_scale: u32,
+        quant_lf: u32,
+        extra_precision: u8,
+        weights: [f32; NUM_CHANNELS],
+    ) -> Self {
         let denom = f64::from(global_scale) * f64::from(quant_lf);
         let m_dc = core::array::from_fn(|c| {
-            let w = DEFAULT_LF_WEIGHTS.get(c).copied().unwrap_or(0.0) / LF_WEIGHT_SCALE;
+            let w = f64::from(weights.get(c).copied().unwrap_or(0.0)) / LF_WEIGHT_SCALE;
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "the single deliberate f64 -> f32 narrowing, mirroring \

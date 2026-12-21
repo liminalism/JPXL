@@ -1277,22 +1277,35 @@ impl DequantMatrices {
     /// micro-texture in high-fidelity encodes while keeping unchanged entries
     /// identical to Table I.6 (`EncodingMode::Library` on the wire).
     pub fn high_fidelity_preset() -> Result<Self> {
-        Self::scaled_hf_slope_preset(0.75)
+        Self::scaled_hf_slope_preset([0.75, 0.75, 0.75])
     }
 
     /// Custom I.2.4 preset with steeper high-frequency rolloff (`1.22x` slope
     /// on `Mult(v)` bands for DCT families), suppressing mosquito/corner
     /// noise at low bitrates.
     pub fn steep_low_rate_preset() -> Result<Self> {
-        Self::scaled_hf_slope_preset(1.22)
+        Self::scaled_hf_slope_preset([1.22, 1.22, 1.22])
     }
 
-    fn scaled_hf_slope_preset(slope_scale: f64) -> Result<Self> {
+    /// Custom I.2.4 perceptual preset: sharpens Y mid/high frequencies
+    /// (`0.90x` slope) while coarsening X and B chroma HF (`1.25x` slope),
+    /// shifting bits from invisible chroma HF to luma texture and edges.
+    pub fn perceptual_preset() -> Result<Self> {
+        Self::scaled_hf_slope_preset([1.25, 0.90, 1.25])
+    }
+
+    /// Custom I.2.4 chroma-steep preset: leaves Y at Table I.6 defaults
+    /// (`1.00x`) while coarsening X and B chroma HF slopes (`1.35x`).
+    pub fn chroma_steep_preset() -> Result<Self> {
+        Self::scaled_hf_slope_preset([1.35, 1.00, 1.35])
+    }
+
+    fn scaled_hf_slope_preset(channel_scales: [f64; 3]) -> Result<Self> {
         let mut entries = Vec::with_capacity(NUM_DEQUANT_MATRICES);
         for index in 0..NUM_DEQUANT_MATRICES {
             let mut p = default_params(index)?;
             if matches!(index, 0 | 4 | 5 | 6 | 7 | 8 | 11) {
-                for row in &mut p.dct_params {
+                for (row, &slope_scale) in p.dct_params.iter_mut().zip(channel_scales.iter()) {
                     for slope in row.iter_mut().skip(1) {
                         *slope *= slope_scale;
                     }

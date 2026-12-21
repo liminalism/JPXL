@@ -1038,12 +1038,15 @@ fn cmd_encode(args: &[String]) -> u8 {
     let mut epf_sharpness: Option<jpxl_encode_policy::EpfSharpnessMode> = None;
     let mut gaborish: Option<bool> = None;
     let mut dequant_matrices: Option<jpxl_encode_policy::DequantMatrixMode> = None;
+    let mut lf_channel_dequant: Option<[f32; 3]> = None;
+    let mut final_custom_orders: Option<bool> = None;
     let mut cover_size_penalty: Option<jpxl_encode_policy::CoverSizePenalty> = None;
     let mut cover_frequency_weight: Option<jpxl_encode_policy::CoverFrequencyWeight> = None;
     let mut cover_rate_model: Option<jpxl_encode_policy::CoverRateModel> = None;
     let mut quantizer_choice: Option<jpxl_encode_policy::QuantizerChoiceMode> = None;
     let mut lambda_scale: Option<f32> = None;
     let mut dead_zone_scale: Option<f32> = None;
+    let mut dead_zone_hi_scale: Option<f32> = None;
     let mut zero_token_bits: Option<f32> = None;
     let mut tolerance: Option<f64> = None;
     let mut background = None;
@@ -1169,9 +1172,10 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "fine-uniform" => jpxl_encode_policy::AqMode::FineUniform,
                     "edge-refine" => jpxl_encode_policy::AqMode::EdgeRefine,
                     "edge-masked" => jpxl_encode_policy::AqMode::EdgeMasked,
+                    "compact-masked" => jpxl_encode_policy::AqMode::CompactMasked,
                     _ => {
                         fail(
-                            "`--aq-mode` needs one of: off, masking, uniform, fine-masking, edge-masked",
+                            "`--aq-mode` needs one of: off, masking, uniform, fine-masking, edge-masked, compact-masked",
                         );
                         return EXIT_ERROR;
                     }
@@ -1232,7 +1236,7 @@ fn cmd_encode(args: &[String]) -> u8 {
             "--dequant-matrices" => {
                 let Some(value) = rest.next() else {
                     fail(
-                        "`--dequant-matrices` needs one of: default, high-fidelity, steep-low-rate",
+                        "`--dequant-matrices` needs one of: default, high-fidelity, steep-low-rate, perceptual, chroma-steep",
                     );
                     return EXIT_ERROR;
                 };
@@ -1240,14 +1244,42 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "default" => jpxl_encode_policy::DequantMatrixMode::Default,
                     "high-fidelity" => jpxl_encode_policy::DequantMatrixMode::HighFidelity,
                     "steep-low-rate" => jpxl_encode_policy::DequantMatrixMode::SteepLowRate,
+                    "perceptual" => jpxl_encode_policy::DequantMatrixMode::Perceptual,
+                    "chroma-steep" => jpxl_encode_policy::DequantMatrixMode::ChromaSteep,
                     _ => {
                         fail(
-                            "`--dequant-matrices` needs one of: default, high-fidelity, steep-low-rate",
+                            "`--dequant-matrices` needs one of: default, high-fidelity, steep-low-rate, perceptual, chroma-steep",
                         );
                         return EXIT_ERROR;
                     }
                 });
             }
+            "--lf-dequant" => {
+                let Some(value) = rest.next() else {
+                    fail("`--lf-dequant` needs `x,y,b` positive floats (e.g. 0.055,0.25,0.5)");
+                    return EXIT_ERROR;
+                };
+                let parts: Vec<f32> = value
+                    .split(',')
+                    .filter_map(|p| p.parse::<f32>().ok())
+                    .collect();
+                let [x, y, b] = parts.as_slice() else {
+                    fail("`--lf-dequant` needs three comma-separated positive floats `x,y,b`");
+                    return EXIT_ERROR;
+                };
+                if !(*x > 0.0
+                    && *y > 0.0
+                    && *b > 0.0
+                    && x.is_finite()
+                    && y.is_finite()
+                    && b.is_finite())
+                {
+                    fail("`--lf-dequant` weights must be positive finite floats");
+                    return EXIT_ERROR;
+                }
+                lf_channel_dequant = Some([*x, *y, *b]);
+            }
+            "--final-custom-orders" => final_custom_orders = Some(true),
             "--epf-iters" => {
                 let Some(value) = rest.next().and_then(|v| v.parse::<u8>().ok()) else {
                     fail("`--epf-iters` needs an integer in 0..=3");
@@ -1267,13 +1299,17 @@ fn cmd_encode(args: &[String]) -> u8 {
                 epf_sharpness = Some(match value.as_str() {
                     "zero" => jpxl_encode_policy::EpfSharpnessMode::Zero,
                     "uniform7" => jpxl_encode_policy::EpfSharpnessMode::Uniform7,
+                    "uniform6" => jpxl_encode_policy::EpfSharpnessMode::Uniform(6),
+                    "uniform5" => jpxl_encode_policy::EpfSharpnessMode::Uniform(5),
+                    "uniform4" => jpxl_encode_policy::EpfSharpnessMode::Uniform(4),
+                    "uniform3" => jpxl_encode_policy::EpfSharpnessMode::Uniform(3),
                     "adaptive" => jpxl_encode_policy::EpfSharpnessMode::Adaptive(
                         jpxl_encode_policy::AdaptiveSharpness::default(),
                     ),
                     "edge-border" => jpxl_encode_policy::EpfSharpnessMode::EdgeAndBorderAdaptive,
                     _ => {
                         fail(
-                            "`--epf-sharpness` needs one of: zero, uniform7, adaptive, edge-border",
+                            "`--epf-sharpness` needs one of: zero, uniform3..uniform7, adaptive, edge-border",
                         );
                         return EXIT_ERROR;
                     }
@@ -1425,6 +1461,17 @@ fn cmd_encode(args: &[String]) -> u8 {
                     return EXIT_ERROR;
                 }
                 dead_zone_scale = Some(v);
+            }
+            "--dead-zone-hi-scale" => {
+                let Some(v) = rest.next().and_then(|v| v.parse::<f32>().ok()) else {
+                    fail("`--dead-zone-hi-scale` needs a positive finite multiplier");
+                    return EXIT_ERROR;
+                };
+                if !(v.is_finite() && v > 0.0) {
+                    fail("`--dead-zone-hi-scale` needs a positive finite multiplier");
+                    return EXIT_ERROR;
+                }
+                dead_zone_hi_scale = Some(v);
             }
             "--zero-token-bits" => {
                 let Some(v) = rest.next().and_then(|v| v.parse::<f32>().ok()) else {
@@ -1674,12 +1721,15 @@ fn cmd_encode(args: &[String]) -> u8 {
                 epf_sharpness,
                 gaborish,
                 dequant_matrices,
+                lf_channel_dequant,
+                final_custom_orders,
                 cover_size_penalty,
                 cover_frequency_weight,
                 cover_rate_model,
                 quantizer_choice,
                 lambda_scale,
                 dead_zone_scale,
+                dead_zone_hi_scale,
                 zero_token_bits,
                 tolerance,
                 rate_preset,
@@ -3382,12 +3432,15 @@ struct LossyOverrides {
     epf_sharpness: Option<jpxl_encode_policy::EpfSharpnessMode>,
     gaborish: Option<bool>,
     dequant_matrices: Option<jpxl_encode_policy::DequantMatrixMode>,
+    lf_channel_dequant: Option<[f32; 3]>,
+    final_custom_orders: Option<bool>,
     cover_size_penalty: Option<jpxl_encode_policy::CoverSizePenalty>,
     cover_frequency_weight: Option<jpxl_encode_policy::CoverFrequencyWeight>,
     cover_rate_model: Option<jpxl_encode_policy::CoverRateModel>,
     quantizer_choice: Option<jpxl_encode_policy::QuantizerChoiceMode>,
     lambda_scale: Option<f32>,
     dead_zone_scale: Option<f32>,
+    dead_zone_hi_scale: Option<f32>,
     zero_token_bits: Option<f32>,
     /// Requested undershoot tolerance as a fraction of the target (the preset
     /// still applies its own floor).
@@ -3417,12 +3470,15 @@ fn encode_lossy_to_target(
         || overrides.epf_sharpness.is_some()
         || overrides.gaborish.is_some()
         || overrides.dequant_matrices.is_some()
+        || overrides.lf_channel_dequant.is_some()
+        || overrides.final_custom_orders.is_some()
         || overrides.cover_size_penalty.is_some()
         || overrides.cover_frequency_weight.is_some()
         || overrides.cover_rate_model.is_some()
         || overrides.quantizer_choice.is_some()
         || overrides.lambda_scale.is_some()
         || overrides.dead_zone_scale.is_some()
+        || overrides.dead_zone_hi_scale.is_some()
         || overrides.zero_token_bits.is_some();
 
     let mut request = jpxl_encode_policy::EncodeRequest::for_target(target);
@@ -3469,6 +3525,12 @@ fn encode_lossy_to_target(
     if let Some(dm) = overrides.dequant_matrices {
         request.dequant_matrices = dm;
     }
+    if let Some(lfd) = overrides.lf_channel_dequant {
+        request.lf_channel_dequant = lfd;
+    }
+    if let Some(fco) = overrides.final_custom_orders {
+        request.final_custom_orders = fco;
+    }
     if let Some(penalty) = overrides.cover_size_penalty {
         request.cover_size_penalty = penalty;
     }
@@ -3486,7 +3548,12 @@ fn encode_lossy_to_target(
     }
     if let Some(scale) = overrides.dead_zone_scale {
         request.dead_zone_scale = scale;
-        request.dead_zone_hi_scale = scale;
+        if overrides.dead_zone_hi_scale.is_none() {
+            request.dead_zone_hi_scale = scale;
+        }
+    }
+    if let Some(hi) = overrides.dead_zone_hi_scale {
+        request.dead_zone_hi_scale = hi;
     }
     if let Some(bits) = overrides.zero_token_bits {
         request.zero_token_bits = bits;

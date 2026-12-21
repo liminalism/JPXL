@@ -185,18 +185,21 @@ pub fn check_supported(plan: &EmissionPlan) -> Result<()> {
     if spatial.frame.num_passes == 0 || spatial.frame.num_passes > 2 {
         return Err(EncodeError::unsupported("more than two passes", "F.6"));
     }
-    let neutral_lf = LfDecision::vardct_neutral();
     if spatial.lf.extra_precision > 3 {
         return Err(EncodeError::ValueOutOfRange {
             what: "extra_precision",
             value: i64::from(spatial.lf.extra_precision),
         });
     }
-    if spatial.lf.channel_dequant != neutral_lf.channel_dequant {
-        return Err(EncodeError::unsupported(
-            "non-default LF channel dequantization",
-            "G.1.2",
-        ));
+    if spatial.lf.channel_dequant != LfDecision::default().channel_dequant {
+        for &w in &spatial.lf.channel_dequant {
+            if !(w.is_finite() && w > 0.0) || jpxl_bitstream::f32_to_f16_bits(w).is_err() {
+                return Err(EncodeError::unsupported(
+                    "unrepresentable F16 LF channel dequantization weight",
+                    "G.1.2",
+                ));
+            }
+        }
     }
     if let Some(ref dm) = spatial.dequant_matrices {
         for index in 0..jpxl_core::varblock::NUM_DEQUANT_MATRICES {
@@ -721,8 +724,17 @@ fn write_lf_global(
         }
     }
 
-    // G.1.2 LfChannelDequantization: the Table G.2 defaults.
-    w.write_bool(true);
+    // G.1.2 LfChannelDequantization: 1-bit `all_default` when matching Table G.2
+    // defaults, otherwise three F16() channel multipliers (`m_x_lf`, `m_y_lf`, `m_b_lf`).
+    let lf_deq = plan.spatial.lf.channel_dequant;
+    if lf_deq == LfDecision::default().channel_dequant {
+        w.write_bool(true);
+    } else {
+        w.write_bool(false);
+        for val in lf_deq {
+            w.write_f16(val)?;
+        }
+    }
 
     // I.2.1 Quantizer.
     w.write_u32(
@@ -2189,16 +2201,17 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_lf_smoothing_is_accepted_and_non_neutral_channel_dequant_is_refused() {
+    fn adaptive_lf_smoothing_and_custom_channel_dequant_are_accepted() {
         let mut plan = tiny_plan();
         plan.spatial_mut().lf.adaptive_smoothing = true;
+        plan.spatial_mut().lf.channel_dequant = [0.0625, 0.25, 0.5];
         assert!(check_supported(&plan).is_ok());
         let validated = validate(plan).expect("valid plan");
         let bytes = write_codestream(&validated).expect("codestream");
         assert_eq!(bytes.get(..2), Some(&[0xFFu8, 0x0A][..]));
 
         let mut bad = tiny_plan();
-        bad.spatial_mut().lf.channel_dequant = [1.0, 2.0, 1.0];
+        bad.spatial_mut().lf.channel_dequant = [-0.25, 0.25, 0.5];
         assert!(matches!(
             check_supported(&bad),
             Err(EncodeError::Unsupported {

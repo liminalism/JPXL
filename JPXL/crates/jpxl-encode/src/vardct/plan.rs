@@ -194,6 +194,37 @@ impl Default for LfDecision {
 }
 
 impl LfDecision {
+    /// Rounds G.1.2 `channel_dequant` weights `[m_x_lf, m_y_lf, m_b_lf]`
+    /// through the wire `F16()` representation so encoder quantization,
+    /// `jpxl-plan-render`, and decoders see identical `f32` bit patterns.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError::OutOfRange`] if any weight is non-positive, non-finite, or
+    /// unrepresentable in `F16()`.
+    pub fn snap_channel_dequant_f16(
+        weights: [f32; NUM_CHANNELS],
+    ) -> PlanResult<[f32; NUM_CHANNELS]> {
+        let mut out = [0.0f32; NUM_CHANNELS];
+        for (dst, &w) in out.iter_mut().zip(weights.iter()) {
+            let bits = jpxl_bitstream::f32_to_f16_bits(w).map_err(|_| {
+                PlanError::out_of_range("LF channel dequantization weight", "G.1.2", 0)
+            })?;
+            let back = jpxl_bitstream::f16_bits_to_f32(bits).map_err(|_| {
+                PlanError::out_of_range("LF channel dequantization weight", "G.1.2", 0)
+            })?;
+            if !(back.is_finite() && back > 0.0) {
+                return Err(PlanError::out_of_range(
+                    "LF channel dequantization weight",
+                    "G.1.2",
+                    0,
+                ));
+            }
+            *dst = back;
+        }
+        Ok(out)
+    }
+
     /// The G.1.2 / I.2.3 defaults with I.5.2's adaptive smoothing **declined**.
     ///
     /// This is what the milestone-2 writer emits, and the only `LfDecision` it
