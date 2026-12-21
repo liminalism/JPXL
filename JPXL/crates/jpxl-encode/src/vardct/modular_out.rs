@@ -591,6 +591,9 @@ struct CodedChannel {
     channel_index: u32,
     /// Chosen Table H.3 predictor (`0, 1, 2, 4, 5`).
     predictor: u32,
+    /// Optional row-1 predictor for 2-row control channels (`BlockInfo`: row 0
+    /// is `DctSelect`, row 1 is `HfMul - 1`) split on Table H.4 property `2` (`y`).
+    row1_predictor: Option<u32>,
     width: u32,
     height: u32,
     /// `pack_signed(sample - prediction)`, raster order.
@@ -614,8 +617,100 @@ impl CodedChannel {
             .get(index)
             .copied()
             .ok_or_else(|| EncodeError::unsupported("a control channel past its list", "H.2"))?;
+        if channel.height == 2 && channel.width >= 4 {
+            let width = usize::try_from(channel.width).unwrap_or(0);
+            if channel
+                .samples
+                .get(width..width.saturating_mul(2))
+                .is_some_and(|row1| row1.iter().any(|&v| v != 0))
+            {
+                return Self::analyse_two_row_split(channel, index);
+            }
+        }
         let predictor = choose_channel_predictor(&channel);
         Self::analyse_with_predictor(channels, index, previous_channel_properties, predictor)
+    }
+
+    /// Splits a 2-row control channel (`BlockInfo`: `DctSelect` on `y = 0`,
+    /// non-zero `HfMul - 1` on `y = 1`) on Table H.4 property `2` (`y > 0`) so
+    /// each row chooses its own 1D predictor (`Zero` or `West`) and histogram
+    /// context without `DctSelect` contaminating `HfMul` prediction.
+    fn analyse_two_row_split(channel: OutChannel<'_>, index: usize) -> Result<Self> {
+        let width = usize::try_from(channel.width).unwrap_or(1).max(1);
+        let row0 = channel.samples.get(0..width).unwrap_or(&[]);
+        let row1 = channel
+            .samples
+            .get(width..width.saturating_mul(2))
+            .unwrap_or(&[]);
+        let row0_first = i64::from(row0.first().copied().unwrap_or(0));
+        let pick_1d = |row: &[i32], is_row1: bool| -> u32 {
+            let mut h_z = [0u32; 64];
+            let mut e_z = 0.0f64;
+            let mut h_w = [0u32; 64];
+            let mut e_w = 0.0f64;
+            let mut prev = 0i64;
+            for (x, &s) in row.iter().enumerate() {
+                let (tz, ez) = cheap_token(pack_signed(s));
+                if let Some(slot) = h_z.get_mut(tz.min(63)) {
+                    *slot += 1;
+                }
+                e_z += f64::from(ez);
+                // 18181-1 Table H.3: West at `x == 0, y > 0` falls back to North (`row0[0]`).
+                let w = if x > 0 {
+                    prev
+                } else if is_row1 {
+                    row0_first
+                } else {
+                    0
+                };
+                let rw = narrow_to_i32(i64::from(s) - w);
+                let (tw, ew) = cheap_token(pack_signed(rw));
+                if let Some(slot) = h_w.get_mut(tw.min(63)) {
+                    *slot += 1;
+                }
+                e_w += f64::from(ew);
+                prev = i64::from(s);
+            }
+            if histogram_bits(&h_w, e_w) + 2.0 < histogram_bits(&h_z, e_z) {
+                1
+            } else {
+                0
+            }
+        };
+        let p0 = pick_1d(row0, false);
+        let p1 = pick_1d(row1, true);
+        let mut packed = Vec::with_capacity(width.saturating_mul(2));
+        let mut props = Vec::with_capacity(width.saturating_mul(2));
+        for (y, (row, pred)) in [(row0, p0), (row1, p1)].into_iter().enumerate() {
+            let mut prev = 0i64;
+            for (x, &s) in row.iter().enumerate() {
+                let pval = if pred == 1 {
+                    if x > 0 {
+                        prev
+                    } else if y > 0 {
+                        row0_first
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let res = narrow_to_i32(i64::from(s) - pval);
+                packed.push(pack_signed(res));
+                props.push(i32::try_from(y).unwrap_or(0));
+                prev = i64::from(s);
+            }
+        }
+        Ok(Self {
+            channel_index: u32::try_from(index).unwrap_or(u32::MAX),
+            predictor: p0,
+            row1_predictor: Some(p1),
+            width: channel.width,
+            height: channel.height,
+            packed,
+            properties: vec![2],
+            props,
+        })
     }
 
     fn analyse_with_predictor(
@@ -708,6 +803,7 @@ impl CodedChannel {
         Ok(Self {
             channel_index: u32::try_from(index).unwrap_or(u32::MAX),
             predictor,
+            row1_predictor: None,
             width: channel.width,
             height: channel.height,
             packed,
@@ -804,7 +900,11 @@ fn choose_channel_predictor(channel: &OutChannel<'_>) -> u32 {
     if n < 8 || height == 0 {
         return PREDICTOR_GRADIENT;
     }
-    let stride = n.div_ceil(LEARN_SAMPLE_TARGET).max(1);
+    let stride = if height <= 2 {
+        1
+    } else {
+        n.div_ceil(LEARN_SAMPLE_TARGET).max(1)
+    };
     let mut hists = [[0u32; 64]; PREDICTOR_CANDIDATES.len()];
     let mut extras = [0.0f64; PREDICTOR_CANDIDATES.len()];
 
@@ -1006,6 +1106,21 @@ fn histogram_bits(hist: &[u32], extra_bits: f64) -> f64 {
 /// subsample of about [`LEARN_SAMPLE_TARGET`] samples. Threshold bins and
 /// cheap tokens are computed once per sample; a round only counts them.
 fn learn_channel_tree(channel: &CodedChannel) -> ChannelTree {
+    if channel.row1_predictor.is_some() {
+        return ChannelTree {
+            nodes: vec![
+                ChannelNode::Decision {
+                    column: 0,
+                    value: 0,
+                    left: 1,
+                    right: 2,
+                },
+                ChannelNode::Leaf { local: 1 },
+                ChannelNode::Leaf { local: 0 },
+            ],
+            num_leaves: 2,
+        };
+    }
     let n = channel.packed.len();
     let mut tree = ChannelTree::single_leaf();
     if n < 2 * MIN_LEAF_SAMPLES || channel.num_props() == 0 {
@@ -1016,7 +1131,11 @@ fn learn_channel_tree(channel: &CodedChannel) -> ChannelTree {
     // keep their real neighbourhoods.
     let width = usize::try_from(channel.width).unwrap_or(1).max(1);
     let height = usize::try_from(channel.height).unwrap_or(0);
-    let stride = n.div_ceil(LEARN_SAMPLE_TARGET).max(1);
+    let stride = if height <= 2 {
+        1
+    } else {
+        n.div_ceil(LEARN_SAMPLE_TARGET).max(1)
+    };
     let num_props = channel.num_props();
     let num_thresholds = THRESHOLDS.len();
     let bins = num_thresholds + 1;
@@ -1349,9 +1468,13 @@ impl StreamTree {
                     {
                         *slot = u32::try_from(ctx).unwrap_or(u32::MAX);
                     }
-                    let predictor = coded
-                        .get(channel)
-                        .map_or(PREDICTOR_GRADIENT, |c| c.predictor);
+                    let predictor = coded.get(channel).map_or(PREDICTOR_GRADIENT, |c| {
+                        if local == 1 {
+                            c.row1_predictor.unwrap_or(c.predictor)
+                        } else {
+                            c.predictor
+                        }
+                    });
                     nodes.push(StreamNode::Leaf { predictor });
                     ctx += 1;
                 }

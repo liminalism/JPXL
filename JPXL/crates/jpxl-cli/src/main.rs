@@ -1036,6 +1036,8 @@ fn cmd_encode(args: &[String]) -> u8 {
     let mut b_qm_scale: Option<u8> = None;
     let mut epf_iters: Option<u8> = None;
     let mut epf_sharpness: Option<jpxl_encode_policy::EpfSharpnessMode> = None;
+    let mut gaborish: Option<bool> = None;
+    let mut dequant_matrices: Option<jpxl_encode_policy::DequantMatrixMode> = None;
     let mut cover_size_penalty: Option<jpxl_encode_policy::CoverSizePenalty> = None;
     let mut cover_frequency_weight: Option<jpxl_encode_policy::CoverFrequencyWeight> = None;
     let mut cover_rate_model: Option<jpxl_encode_policy::CoverRateModel> = None;
@@ -1224,6 +1226,27 @@ fn cmd_encode(args: &[String]) -> u8 {
                 } else {
                     b_qm_scale = Some(value);
                 }
+            }
+            "--gaborish" => gaborish = Some(true),
+            "--no-gaborish" => gaborish = Some(false),
+            "--dequant-matrices" => {
+                let Some(value) = rest.next() else {
+                    fail(
+                        "`--dequant-matrices` needs one of: default, high-fidelity, steep-low-rate",
+                    );
+                    return EXIT_ERROR;
+                };
+                dequant_matrices = Some(match value.as_str() {
+                    "default" => jpxl_encode_policy::DequantMatrixMode::Default,
+                    "high-fidelity" => jpxl_encode_policy::DequantMatrixMode::HighFidelity,
+                    "steep-low-rate" => jpxl_encode_policy::DequantMatrixMode::SteepLowRate,
+                    _ => {
+                        fail(
+                            "`--dequant-matrices` needs one of: default, high-fidelity, steep-low-rate",
+                        );
+                        return EXIT_ERROR;
+                    }
+                });
             }
             "--epf-iters" => {
                 let Some(value) = rest.next().and_then(|v| v.parse::<u8>().ok()) else {
@@ -1639,6 +1662,8 @@ fn cmd_encode(args: &[String]) -> u8 {
                 b_qm_scale,
                 epf_iters,
                 epf_sharpness,
+                gaborish,
+                dequant_matrices,
                 cover_size_penalty,
                 cover_frequency_weight,
                 cover_rate_model,
@@ -3342,6 +3367,8 @@ struct LossyOverrides {
     b_qm_scale: Option<u8>,
     epf_iters: Option<u8>,
     epf_sharpness: Option<jpxl_encode_policy::EpfSharpnessMode>,
+    gaborish: Option<bool>,
+    dequant_matrices: Option<jpxl_encode_policy::DequantMatrixMode>,
     cover_size_penalty: Option<jpxl_encode_policy::CoverSizePenalty>,
     cover_frequency_weight: Option<jpxl_encode_policy::CoverFrequencyWeight>,
     cover_rate_model: Option<jpxl_encode_policy::CoverRateModel>,
@@ -3375,6 +3402,8 @@ fn encode_lossy_to_target(
         || overrides.b_qm_scale.is_some()
         || overrides.epf_iters.is_some()
         || overrides.epf_sharpness.is_some()
+        || overrides.gaborish.is_some()
+        || overrides.dequant_matrices.is_some()
         || overrides.cover_size_penalty.is_some()
         || overrides.cover_frequency_weight.is_some()
         || overrides.cover_rate_model.is_some()
@@ -3421,6 +3450,12 @@ fn encode_lossy_to_target(
     if let Some(sharpness) = overrides.epf_sharpness {
         request.epf_sharpness = sharpness;
     }
+    if let Some(gab) = overrides.gaborish {
+        request.restoration.gaborish = gab;
+    }
+    if let Some(dm) = overrides.dequant_matrices {
+        request.dequant_matrices = dm;
+    }
     if let Some(penalty) = overrides.cover_size_penalty {
         request.cover_size_penalty = penalty;
     }
@@ -3438,6 +3473,7 @@ fn encode_lossy_to_target(
     }
     if let Some(scale) = overrides.dead_zone_scale {
         request.dead_zone_scale = scale;
+        request.dead_zone_hi_scale = scale;
     }
     if let Some(bits) = overrides.zero_token_bits {
         request.zero_token_bits = bits;

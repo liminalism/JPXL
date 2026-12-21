@@ -619,6 +619,39 @@ impl HfQuantizer {
         }
     }
 
+    /// Multiplies each HF cell's zero threshold by a factor ramping linearly
+    /// with normalized radial frequency from `lo` at `(0, 0)` to `hi` at the
+    /// Nyquist corner `(rows - 1, cols - 1)`.
+    pub(crate) fn scale_zero_threshold_ramped(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        lo: f32,
+        hi: f32,
+    ) {
+        let cols_nz = cols.max(1);
+        let ry = rows.saturating_sub(1);
+        let rx = cols.saturating_sub(1);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "transform dimensions are at most 256, exact in f32"
+        )]
+        let max_r = ((ry * ry + rx * rx) as f32).sqrt().max(1.0);
+        let delta = hi - lo;
+        for row in &mut self.zero_threshold {
+            for (idx, slot) in row.iter_mut().enumerate() {
+                let y = idx / cols_nz;
+                let x = idx % cols_nz;
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "cell coordinates are at most 256, exact in f32"
+                )]
+                let r = ((x * x + y * y) as f32).sqrt() / max_r;
+                *slot *= delta.mul_add(r, lo);
+            }
+        }
+    }
+
     /// I.5.3's full reconstruction of one coefficient, before I.6.
     #[must_use]
     pub fn reconstruct(&self, q: i32, channel: usize, cell: usize) -> f32 {

@@ -888,8 +888,17 @@ pub struct EncodeRequest {
     /// exact nearest rule and leaves every output byte unchanged; larger
     /// values widen the dead zone. Applied identically in cover scoring, CfL
     /// and the final quantization pass, so a swept value moves the whole
-    /// encoder consistently.
+    /// encoder consistently. When [`Self::dead_zone_hi_scale`] differs from
+    /// this value, the multiplier ramps linearly with normalized radial
+    /// frequency from `dead_zone_scale` at DC `(0, 0)` to
+    /// `dead_zone_hi_scale` at the Nyquist corner.
     pub dead_zone_scale: f32,
+    /// High-frequency (Nyquist corner) endpoint of the radial dead-zone scale
+    /// ramp. Equal to [`Self::dead_zone_scale`] for a flat dead zone (`1.0` on
+    /// fixed-quantizer [`Self::defaults`], bit-identical); `1.30` with
+    /// `dead_zone_scale = 1.0` on target-rate and quality presets to protect
+    /// low-frequency AC gradients while pruning noisy high-frequency corners.
+    pub dead_zone_hi_scale: f32,
     /// What Phase 7.1's trailing-truncation pass charges, in bits, for each
     /// interior zero token that dropping a block's last nonzero would free
     /// (Quality-track research control). The default is the crate's stated
@@ -976,6 +985,7 @@ impl EncodeRequest {
             quantizer_choice: QuantizerChoiceMode::default(),
             lambda_scale: 1.0,
             dead_zone_scale: 1.0,
+            dead_zone_hi_scale: 1.0,
             zero_token_bits: crate::ZERO_TOKEN_BITS,
             resources: jpxl_encode::EncodeResources::auto(),
             bits_per_sample: jpxl_encode::vardct::headers::DEFAULT_BITS_PER_SAMPLE,
@@ -1016,12 +1026,14 @@ impl EncodeRequest {
         request.restoration.epf_iters = 1;
         request.epf_sharpness = EpfSharpnessMode::Uniform7;
         request.cover_frequency_weight = CoverFrequencyWeight::QuantDonor;
-        // Phase 7.2 + Wave 3: trailing truncation at lambda×4 paired with a
-        // 1.12x zero-threshold scale (`~0.52 * step` true R-D deadzone,
-        // compensating `quant_bias = 0.93`'s narrow `0.465 * step` window).
+        // Phase 7.2 + Wave 3 + Pass 3B: trailing truncation at lambda×4 paired
+        // with a frequency-ramped zero-threshold scale (`1.00` at low-frequency
+        // AC to preserve gradients/low-pass fidelity, ramping linearly to `1.30`
+        // at the Nyquist corner to prune noisy high-frequency coefficients).
         request.quantizer_choice = QuantizerChoiceMode::TrailingTruncation;
         request.lambda_scale = 4.0;
-        request.dead_zone_scale = 1.12;
+        request.dead_zone_scale = 1.0;
+        request.dead_zone_hi_scale = 1.30;
         request.chroma_hf_policy = ChromaHfPolicy::PresetChroma;
         request.cover_rate_model = CoverRateModel::Calibrated;
         request
@@ -1233,7 +1245,8 @@ mod tests {
         assert_eq!(request.target, Some(target));
         assert_eq!(request.quant_lf.get(), 4);
         assert_eq!(request.budget.aq_mode, crate::field::AqMode::Off);
-        assert!((request.dead_zone_scale - 1.12).abs() < 1e-6);
+        assert!((request.dead_zone_scale - 1.0).abs() < 1e-6);
+        assert!((request.dead_zone_hi_scale - 1.30).abs() < 1e-6);
         assert_eq!(request.budget.rate.lf_fill_probes, 0);
         assert!(request.adaptive_lf_smoothing);
         assert_eq!(request.restoration.epf_iters, 1);

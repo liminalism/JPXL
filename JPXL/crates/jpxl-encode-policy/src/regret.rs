@@ -788,7 +788,7 @@ mod tests {
             request.lambda_scale,
         )
         .expect("quantizers")
-        .with_dead_zone_scale(request.dead_zone_scale)
+        .with_dead_zone_scale(request.dead_zone_scale, request.dead_zone_hi_scale)
         .with_zero_token_bits(request.zero_token_bits)
         .with_rate_model(request.cover_rate_model)
     }

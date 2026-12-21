@@ -763,7 +763,7 @@ fn build_pixel_plan(
         tables,
         reuse,
     )?
-    .with_dead_zone_scale(request.dead_zone_scale)
+    .with_dead_zone_scale(request.dead_zone_scale, request.dead_zone_hi_scale)
     .with_zero_token_bits(request.zero_token_bits)
     .with_rate_model(request.cover_rate_model);
     let prealloc_families = if cover_mode == CoverMode::FixedDct8x8 {
@@ -2680,14 +2680,29 @@ impl HfQuantizers {
             .and_then(|i| u16::try_from(i).ok())
     }
 
-    /// Widens (or narrows) every quantizer's zero threshold by `scale`
-    /// (Quality-track research control, see
-    /// [`EncodeRequest::dead_zone_scale`]). `1.0`, non-finite and non-positive
-    /// values leave the tables exactly as built.
-    fn with_dead_zone_scale(mut self, scale: f32) -> Self {
-        if scale.is_finite() && scale > 0.0 && scale != 1.0 {
-            for (_, quant) in &mut self.by_key {
-                quant.scale_zero_threshold(scale);
+    /// Widens (or narrows) every quantizer's zero threshold by `lo` at low
+    /// frequency ramping linearly to `hi` at the Nyquist corner (Quality-track
+    /// research control, see [`EncodeRequest::dead_zone_scale`] and
+    /// [`EncodeRequest::dead_zone_hi_scale`]). `1.0 / 1.0`, non-finite and
+    /// non-positive values leave the tables exactly as built.
+    fn with_dead_zone_scale(mut self, lo: f32, hi: f32) -> Self {
+        if !(lo.is_finite() && lo > 0.0 && hi.is_finite() && hi > 0.0) {
+            return self;
+        }
+        if (lo - hi).abs() <= f32::EPSILON {
+            if lo != 1.0 {
+                for (_, quant) in &mut self.by_key {
+                    quant.scale_zero_threshold(lo);
+                }
+            }
+        } else {
+            for ((transform, _), quant) in &mut self.by_key {
+                quant.scale_zero_threshold_ramped(
+                    transform.coeff_rows(),
+                    transform.coeff_cols(),
+                    lo,
+                    hi,
+                );
             }
         }
         self

@@ -410,9 +410,84 @@ pub fn gaborish_precondition_plane(
     let wiener = WienerKernel5x5::for_kernel(kernel, 0.065);
     let mut out = vec![0.0f32; n];
 
+    // Fast interior path (`2..width-2`, `2..height-2`): avoids 25 `mirror1d`
+    // calls per pixel while preserving the exact summation order and 3×3
+    // envelope clamp of the boundary fallback below.
+    if width >= 5 && height >= 5 {
+        let h00 = wiener.h00;
+        let h10 = wiener.h10;
+        let h11 = wiener.h11;
+        let h20 = wiener.h20;
+        let h21 = wiener.h21;
+        let h22 = wiener.h22;
+        for y in 2..(height - 2) {
+            let (Some(rm2), Some(rm1), Some(r0), Some(rp1), Some(rp2), Some(dst)) = (
+                plane.get((y - 2) * width..(y - 1) * width),
+                plane.get((y - 1) * width..y * width),
+                plane.get(y * width..(y + 1) * width),
+                plane.get((y + 1) * width..(y + 2) * width),
+                plane.get((y + 2) * width..(y + 3) * width),
+                out.get_mut(y * width..(y + 1) * width),
+            ) else {
+                continue;
+            };
+            for x in 2..(width - 2) {
+                let (Some(wm2), Some(wm1), Some(w0), Some(wp1), Some(wp2), Some(slot)) = (
+                    rm2.get(x - 2..=x + 2),
+                    rm1.get(x - 2..=x + 2),
+                    r0.get(x - 2..=x + 2),
+                    rp1.get(x - 2..=x + 2),
+                    rp2.get(x - 2..=x + 2),
+                    dst.get_mut(x),
+                ) else {
+                    continue;
+                };
+                if let (
+                    &[a0, a1, a2, a3, a4],
+                    &[b0, b1, b2, b3, b4],
+                    &[c0, c1, c2, c3, c4],
+                    &[d0, d1, d2, d3, d4],
+                    &[e0, e1, e2, e3, e4],
+                ) = (wm2, wm1, w0, wp1, wp2)
+                {
+                    let acc = h22 * (a0 + a4 + e0 + e4)
+                        + h21 * (a1 + a3 + b0 + b4 + d0 + d4 + e1 + e3)
+                        + h20 * (a2 + c0 + c4 + e2)
+                        + h11 * (b1 + b3 + d1 + d3)
+                        + h10 * (b2 + c1 + c3 + d2)
+                        + h00 * c2;
+                    let min3 = b1
+                        .min(b2)
+                        .min(b3)
+                        .min(c1)
+                        .min(c2)
+                        .min(c3)
+                        .min(d1)
+                        .min(d2)
+                        .min(d3);
+                    let max3 = b1
+                        .max(b2)
+                        .max(b3)
+                        .max(c1)
+                        .max(c2)
+                        .max(c3)
+                        .max(d1)
+                        .max(d2)
+                        .max(d3);
+                    let margin = 0.18 * (max3 - min3);
+                    *slot = acc.clamp(min3 - margin, max3 + margin);
+                }
+            }
+        }
+    }
+
     for y in 0..height {
         let yi = i32::try_from(y).unwrap_or(i32::MAX);
+        let interior_y = width >= 5 && height >= 5 && y >= 2 && y + 2 < height;
         for x in 0..width {
+            if interior_y && x >= 2 && x + 2 < width {
+                continue;
+            }
             let xi = i32::try_from(x).unwrap_or(i32::MAX);
             let mut acc = 0.0f32;
             let mut min3 = f32::INFINITY;
