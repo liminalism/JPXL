@@ -1869,8 +1869,8 @@ impl Encoder {
         if q_margin > 0.0 {
             search_target.minimum_score = (target.minimum_score + q_margin).min(99.5);
         }
-        let outcome = jpxl_encode_policy::search_frame_perceptual(
-            &frame,
+        let outcome = jpxl_encode_policy::search_frame_perceptual_owned(
+            frame,
             &atlas,
             &request,
             search_target,

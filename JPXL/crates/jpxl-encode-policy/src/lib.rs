@@ -142,8 +142,8 @@ pub use preanalysis::{
 pub use quality::{
     LadderPoint, PerceptualEvaluator, PerceptualObservation, PolicyTrial, ProbeKind, QualityBudget,
     QualityOutcome, QualityPredictionTrace, QualityProbe, QualityStats, QualityStatus, QualityWork,
-    StructureSource, search_frame_perceptual, search_frame_perceptual_with_budget, status_name,
-    sweep_frame_perceptual,
+    StructureSource, search_frame_perceptual, search_frame_perceptual_owned,
+    search_frame_perceptual_with_budget, status_name, sweep_frame_perceptual,
 };
 pub use quality_features::{SourceFeatures, TransformFeatureSummary, source_features};
 pub use quality_prediction::{QualityPredictionV2, predict, predict_v2, shadow_prediction_trace};
@@ -872,7 +872,6 @@ fn build_pixel_plan(
                                     &mut bank,
                                     &mut ForwardScratch::new(),
                                 )?;
-                                bank.compact_to_selected(&varblocks, (rect.x0, rect.y0));
                                 varblocks
                             }
                             CoverMode::Hierarchical => {
@@ -900,7 +899,6 @@ fn build_pixel_plan(
                                     &mut bank,
                                     &mut ForwardScratch::new(),
                                 )?;
-                                bank.compact_to_selected(&varblocks, (rect.x0, rect.y0));
                                 varblocks
                             }
                         };
@@ -920,40 +918,12 @@ fn build_pixel_plan(
                     };
 
                     if use_split_tail && let Some(executor) = executor {
-                        let tail_count = n_groups - aligned_groups;
-                        // Fill the remainder groups' forward caches in parallel
-                        // across the tail groups first, then run each tail
-                        // group's independent tile DP across all `threads`
-                        // workers (avoiding both nested oversubscription and
-                        // idle cores on non-multiple group counts like 6 on 4).
-                        executor.map_ordered(tail_count, |offset| {
-                            let index_usize = aligned_groups + offset;
-                            let id = LfGroupId::new(u32::try_from(index_usize).unwrap_or(u32::MAX));
-                            let blocks =
-                                geometry
-                                    .lf_group_blocks(id)
-                                    .ok_or(PolicyError::Unsupported {
-                                        what: "an LF group outside the frame's grid",
-                                    })?;
-                            let rect =
-                                geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
-                                    what: "an LF group outside the frame's grid",
-                                })?;
-                            let mut bank = cache.group(index_usize)?.write().map_err(|_| {
-                                PolicyError::Unsupported {
-                                    what: "a poisoned LF-group forward bank",
-                                }
-                            })?;
-                            ensure_cover_candidates_cached(
-                                transform_frame,
-                                blocks,
-                                (rect.x0, rect.y0),
-                                hf_quants.scale_by_hf_mul,
-                                &mut bank,
-                                &mut ForwardScratch::new(),
-                            )
-                        })?;
-
+                        // Run each tail group's independent tile DP across all
+                        // `threads` workers using thread-local 192 KB tile
+                        // banks, inserting only winning varblocks into the LF
+                        // group's tightly-bounded `12 B/px` arena (zero
+                        // unselected heap bloat, zero Vec doubling, zero
+                        // compact copy).
                         for index_usize in aligned_groups..n_groups {
                             let id = LfGroupId::new(u32::try_from(index_usize).unwrap_or(u32::MAX));
                             let blocks =
@@ -966,31 +936,24 @@ fn build_pixel_plan(
                                 geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
                                     what: "an LF group outside the frame's grid",
                                 })?;
-                            let varblocks = {
-                                let bank = cache.group(index_usize)?.read().map_err(|_| {
-                                    PolicyError::Unsupported {
-                                        what: "a poisoned LF-group forward bank",
-                                    }
-                                })?;
-                                select_blocks_cached_parallel(
-                                    transform_frame,
-                                    atlas,
-                                    &lf_quant,
-                                    &hf_quants,
-                                    blocks,
-                                    (rect.x0, rect.y0),
-                                    &aq,
-                                    enable_cfl && !frame.is_grayscale(),
-                                    &bank,
-                                    executor,
-                                )?
-                            };
+                            let bank_lock = cache.group(index_usize)?;
+                            let varblocks = select_blocks_tile_parallel(
+                                transform_frame,
+                                atlas,
+                                &lf_quant,
+                                &hf_quants,
+                                blocks,
+                                (rect.x0, rect.y0),
+                                &aq,
+                                enable_cfl && !frame.is_grayscale(),
+                                bank_lock,
+                                executor,
+                            )?;
                             let needs_insert = {
-                                let bank = cache.group(index_usize)?.read().map_err(|_| {
-                                    PolicyError::Unsupported {
+                                let bank =
+                                    bank_lock.read().map_err(|_| PolicyError::Unsupported {
                                         what: "a poisoned LF-group forward bank",
-                                    }
-                                })?;
+                                    })?;
                                 varblocks.iter().any(|vb| {
                                     bank.get(
                                         vb.transform,
@@ -1001,11 +964,10 @@ fn build_pixel_plan(
                                 })
                             };
                             if needs_insert {
-                                let mut bank = cache.group(index_usize)?.write().map_err(|_| {
-                                    PolicyError::Unsupported {
+                                let mut bank =
+                                    bank_lock.write().map_err(|_| PolicyError::Unsupported {
                                         what: "a poisoned LF-group forward bank",
-                                    }
-                                })?;
+                                    })?;
                                 ensure_forwards_cached(
                                     transform_frame,
                                     &varblocks,
@@ -1013,14 +975,6 @@ fn build_pixel_plan(
                                     &mut bank,
                                     &mut ForwardScratch::new(),
                                 )?;
-                            }
-                            if cover_mode == CoverMode::Hierarchical {
-                                let mut bank = cache.group(index_usize)?.write().map_err(|_| {
-                                    PolicyError::Unsupported {
-                                        what: "a poisoned LF-group forward bank",
-                                    }
-                                })?;
-                                bank.compact_to_selected(&varblocks, (rect.x0, rect.y0));
                             }
                             all_groups.push((id, blocks, rect, PlannedVarblocks::owned(varblocks)));
                         }
@@ -2827,14 +2781,6 @@ impl ForwardScratch {
         }
     }
 
-    fn empty() -> Self {
-        Self {
-            transform: TransformScratch::with_cells(0),
-            samples: Vec::new(),
-            coeffs: core::array::from_fn(|_| Vec::new()),
-        }
-    }
-
     fn ensure_cells(&mut self, cells: usize) {
         if self.samples.len() < cells {
             self.transform = TransformScratch::with_cells(cells);
@@ -2856,15 +2802,15 @@ struct VarblockForward<'a> {
 
 const EMPTY_FORWARD_SLOT: usize = usize::MAX;
 
-/// Dense origin table plus one coefficient arena for one transform family
-/// (supports square, rectangular, intra-8x8, and 64+ transforms).
+/// Dense origin table for one transform family (coefficients live in the
+/// owning [`CandidateGroupBank::coefficients`] arena so all winning varblocks
+/// share a single tightly-bounded buffer without per-family doubling waste).
 struct DenseForwardBank {
     step_x: u32,
     step_y: u32,
     slots_w: u32,
     cells: usize,
     offsets: Vec<usize>,
-    coefficients: Vec<f32>,
     entries: u64,
     hits: u64,
     misses: u64,
@@ -2892,30 +2838,12 @@ impl DenseForwardBank {
             .ok_or(PolicyError::Unsupported {
                 what: "a forward-bank coefficient count overflow",
             })?;
-        // Pre-reserve full arena capacity only for the 5 workhorse families;
-        // gated families start with a tiny initial vector and grow only for
-        // chosen blocks.
-        let pre_reserve = matches!(
-            transform,
-            TransformType::Dct8x8 | TransformType::Dct16x16 | TransformType::Dct32x32
-        );
-        let capacity = if pre_reserve {
-            slots
-                .checked_mul(NUM_CHANNELS)
-                .and_then(|n| n.checked_mul(cells))
-                .ok_or(PolicyError::Unsupported {
-                    what: "a forward-bank arena capacity overflow",
-                })?
-        } else {
-            0
-        };
         Ok(Self {
             step_x: step_x.max(1),
             step_y: step_y.max(1),
             slots_w,
             cells,
             offsets: vec![EMPTY_FORWARD_SLOT; slots],
-            coefficients: Vec::with_capacity(capacity),
             entries: 0,
             hits: 0,
             misses: 0,
@@ -2940,7 +2868,7 @@ impl DenseForwardBank {
         Ok(slot)
     }
 
-    fn view(&self, offset: usize) -> Result<VarblockForward<'_>> {
+    fn view<'a>(&self, coefficients: &'a [f32], offset: usize) -> Result<VarblockForward<'a>> {
         let x_end = offset
             .checked_add(self.cells)
             .ok_or(PolicyError::Unsupported {
@@ -2958,17 +2886,17 @@ impl DenseForwardBank {
             })?;
         Ok(VarblockForward {
             coeffs: [
-                self.coefficients
+                coefficients
                     .get(offset..x_end)
                     .ok_or(PolicyError::Unsupported {
                         what: "a missing X lane in a forward bank",
                     })?,
-                self.coefficients
+                coefficients
                     .get(x_end..y_end)
                     .ok_or(PolicyError::Unsupported {
                         what: "a missing Y lane in a forward bank",
                     })?,
-                self.coefficients
+                coefficients
                     .get(y_end..b_end)
                     .ok_or(PolicyError::Unsupported {
                         what: "a missing B lane in a forward bank",
@@ -2983,9 +2911,8 @@ struct CandidateGroupBank {
     rect: jpxl_encode::vardct::Rect,
     blocks: jpxl_encode::vardct::BlockGrid,
     banks: [Option<DenseForwardBank>; 27],
-    cover_complete: bool,
-    extended_complete: bool,
-    complete_hits: std::sync::atomic::AtomicU64,
+    coefficients: Vec<f32>,
+    read_hits: std::sync::atomic::AtomicU64,
 }
 
 impl CandidateGroupBank {
@@ -3006,14 +2933,128 @@ impl CandidateGroupBank {
                 *slot = Some(DenseForwardBank::new(blocks, transform)?);
             }
         }
+        // Reserve one winning-cover worth of coefficients (`12 B/px` upper
+        // bound over the block grid): exact for hierarchical cover +
+        // FixedDct8x8, zero doubling overshoot, zero wasted unselected arenas.
+        let one_cover = usize::try_from(
+            u64::from(blocks.width)
+                .saturating_mul(u64::from(blocks.height))
+                .saturating_mul(64)
+                .saturating_mul(NUM_CHANNELS as u64),
+        )
+        .unwrap_or(0);
         Ok(Self {
             rect,
             blocks,
             banks,
-            cover_complete: false,
-            extended_complete: false,
-            complete_hits: std::sync::atomic::AtomicU64::new(0),
+            coefficients: Vec::with_capacity(one_cover),
+            read_hits: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Tiny reusable tile-local candidate bank (max `8x8` blocks = `64x64` px)
+    /// so unselected cover-DP candidates stay in L2 cache instead of inflating
+    /// per-LF-group heap arenas.
+    fn new_tile(
+        rect: jpxl_encode::vardct::Rect,
+        blocks: jpxl_encode::vardct::BlockGrid,
+    ) -> Result<Self> {
+        let tile_cap = 8usize * 8 * 64 * NUM_CHANNELS * 4;
+        let mut banks: [Option<DenseForwardBank>; 27] = core::array::from_fn(|_| None);
+        for &transform in &SQUARE_TRANSFORMS {
+            if let Some(index) = Self::family(transform)
+                && let Some(slot) = banks.get_mut(index)
+            {
+                *slot = Some(DenseForwardBank::new(blocks, transform)?);
+            }
+        }
+        Ok(Self {
+            rect,
+            blocks,
+            banks,
+            coefficients: Vec::with_capacity(tile_cap),
+            read_hits: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn reset_tile(&mut self, rect: jpxl_encode::vardct::Rect) {
+        self.rect = rect;
+        self.coefficients.clear();
+        for bank in self.banks.iter_mut().flatten() {
+            bank.offsets.fill(EMPTY_FORWARD_SLOT);
+            bank.entries = 0;
+            bank.hits = 0;
+            bank.misses = 0;
+        }
+    }
+
+    fn insert_from_view(
+        &mut self,
+        transform: TransformType,
+        px: u32,
+        py: u32,
+        view: VarblockForward<'_>,
+    ) -> Result<()> {
+        let family = Self::family(transform).ok_or(PolicyError::Unsupported {
+            what: "a non-square transform in the dense forward cache",
+        })?;
+        let (bx, by) = self.local_block(px, py)?;
+        if self.banks.get(family).and_then(Option::as_ref).is_none() {
+            let bank = DenseForwardBank::new(self.blocks, transform)?;
+            if let Some(slot) = self.banks.get_mut(family) {
+                *slot = Some(bank);
+            }
+        }
+        let bank = self.banks.get_mut(family).and_then(Option::as_mut).ok_or(
+            PolicyError::Unsupported {
+                what: "a missing dense forward bank after creation",
+            },
+        )?;
+        let slot = bank.slot(bx, by)?;
+        if bank
+            .offsets
+            .get(slot)
+            .copied()
+            .unwrap_or(EMPTY_FORWARD_SLOT)
+            != EMPTY_FORWARD_SLOT
+        {
+            return Ok(());
+        }
+        let cells = bank.cells;
+        let offset = self.coefficients.len();
+        for channel in 0..NUM_CHANNELS {
+            let lane = view.coeffs.get(channel).copied().unwrap_or(&[]);
+            if lane.len() != cells {
+                return Err(PolicyError::Unsupported {
+                    what: "a forward transform whose size disagrees with its bank",
+                });
+            }
+            self.coefficients.extend_from_slice(lane);
+        }
+        if let Some(stored) = bank.offsets.get_mut(slot) {
+            *stored = offset;
+        }
+        bank.entries = bank.entries.saturating_add(1);
+        bank.misses = bank.misses.saturating_add(1);
+        diagnostics::note_candidate_forward(cells.saturating_mul(NUM_CHANNELS));
+        Ok(())
+    }
+
+    fn copy_selected_from_tile(
+        &mut self,
+        tile: &Self,
+        varblocks: &[VarblockDecision],
+        origin: (u32, u32),
+    ) -> Result<()> {
+        let (x0, y0) = origin;
+        for vb in varblocks {
+            let px = x0.saturating_add(vb.origin.bx().saturating_mul(8));
+            let py = y0.saturating_add(vb.origin.by().saturating_mul(8));
+            if let Some(view) = tile.get(vb.transform, px, py) {
+                self.insert_from_view(vb.transform, px, py, view)?;
+            }
+        }
+        Ok(())
     }
 
     const fn family(transform: TransformType) -> Option<usize> {
@@ -3071,7 +3112,7 @@ impl CandidateGroupBank {
             .unwrap_or(EMPTY_FORWARD_SLOT);
         if offset != EMPTY_FORWARD_SLOT {
             bank.hits = bank.hits.saturating_add(1);
-            return bank.view(offset);
+            return bank.view(&self.coefficients, offset);
         }
 
         let cells = forward_varblock_all(frame, transform, px, py, scratch)?;
@@ -3080,7 +3121,7 @@ impl CandidateGroupBank {
                 what: "a forward transform whose size disagrees with its bank",
             });
         }
-        let offset = bank.coefficients.len();
+        let offset = self.coefficients.len();
         for channel in 0..NUM_CHANNELS {
             let lane = scratch
                 .coeffs
@@ -3089,7 +3130,7 @@ impl CandidateGroupBank {
                 .ok_or(PolicyError::Unsupported {
                     what: "a missing forward-transform scratch lane",
                 })?;
-            bank.coefficients.extend_from_slice(lane);
+            self.coefficients.extend_from_slice(lane);
         }
         if let Some(stored) = bank.offsets.get_mut(slot) {
             *stored = offset;
@@ -3097,7 +3138,7 @@ impl CandidateGroupBank {
         bank.entries = bank.entries.saturating_add(1);
         bank.misses = bank.misses.saturating_add(1);
         diagnostics::note_candidate_forward(cells.saturating_mul(NUM_CHANNELS));
-        bank.view(offset)
+        bank.view(&self.coefficients, offset)
     }
 
     fn get(&self, transform: TransformType, px: u32, py: u32) -> Option<VarblockForward<'_>> {
@@ -3107,82 +3148,23 @@ impl CandidateGroupBank {
         let slot = bank.slot(bx, by).ok()?;
         let offset = bank.offsets.get(slot).copied()?;
         (offset != EMPTY_FORWARD_SLOT)
-            .then(|| bank.view(offset).ok())
+            .then(|| bank.view(&self.coefficients, offset).ok())
             .flatten()
     }
 
-    /// Retains only the forward coefficients belonging to `varblocks`,
-    /// freeing rejected cover-DP candidates and over-reserved bank capacity.
-    ///
-    /// Clears `cover_complete` / `extended_complete` so any subsequent
-    /// `AnchorReuse::None` cover pass lazily recomputes any entry it needs;
-    /// anchored probes (`CoverOnly` / `CoverAndCfl`) read only `varblocks`
-    /// and remain 100% cache-hit and bit-identical.
-    fn compact_to_selected(&mut self, varblocks: &[VarblockDecision], origin: (u32, u32)) {
-        let (x0, y0) = origin;
-        let mut keep: [Vec<usize>; 27] = core::array::from_fn(|_| Vec::new());
-        for vb in varblocks {
-            let Some(family) = Self::family(vb.transform) else {
-                continue;
-            };
-            let px = x0.saturating_add(vb.origin.bx().saturating_mul(8));
-            let py = y0.saturating_add(vb.origin.by().saturating_mul(8));
-            let Ok((bx, by)) = self.local_block(px, py) else {
-                continue;
-            };
-            let Some(bank) = self.banks.get(family).and_then(Option::as_ref) else {
-                continue;
-            };
-            let Ok(slot) = bank.slot(bx, by) else {
-                continue;
-            };
-            if let Some(slots) = keep.get_mut(family) {
-                slots.push(slot);
-            }
+    /// Resets every origin slot and clears the coefficient arena while keeping
+    /// the `one_cover` allocation warm, preventing a fresh `AnchorReuse::None`
+    /// rebuild from doubling the arena past `12 B/px`.
+    fn clear(&mut self) {
+        self.coefficients.clear();
+        self.read_hits
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        for bank in self.banks.iter_mut().flatten() {
+            bank.offsets.fill(EMPTY_FORWARD_SLOT);
+            bank.entries = 0;
+            bank.hits = 0;
+            bank.misses = 0;
         }
-        for (family, slots) in keep.into_iter().enumerate() {
-            let Some(slot_ref) = self.banks.get_mut(family) else {
-                continue;
-            };
-            if slots.is_empty() {
-                *slot_ref = None;
-                continue;
-            }
-            let Some(bank) = slot_ref.as_mut() else {
-                continue;
-            };
-            let stride = bank.cells.saturating_mul(NUM_CHANNELS);
-            let new_len = slots.len().saturating_mul(stride);
-            // Skip compaction if it wouldn't reclaim meaningful memory (< 25% waste).
-            if bank.coefficients.capacity() <= new_len.saturating_add(new_len / 4) {
-                continue;
-            }
-            let mut new_coeffs = Vec::with_capacity(new_len);
-            let mut new_offsets = vec![EMPTY_FORWARD_SLOT; bank.offsets.len()];
-            for slot in slots {
-                let Some(&old_off) = bank.offsets.get(slot) else {
-                    continue;
-                };
-                if old_off == EMPTY_FORWARD_SLOT {
-                    continue;
-                }
-                let Some(slice) = bank
-                    .coefficients
-                    .get(old_off..old_off.saturating_add(stride))
-                else {
-                    continue;
-                };
-                let dst_off = new_coeffs.len();
-                new_coeffs.extend_from_slice(slice);
-                if let Some(dst) = new_offsets.get_mut(slot) {
-                    *dst = dst_off;
-                }
-            }
-            bank.offsets = new_offsets;
-            bank.coefficients = new_coeffs;
-        }
-        self.cover_complete = false;
-        self.extended_complete = false;
     }
 }
 
@@ -3201,20 +3183,24 @@ impl CandidateForwardCache {
         Self::default()
     }
 
+    pub(crate) fn clear(&mut self) {
+        for group in &self.groups {
+            if let Ok(mut bank) = group.write() {
+                bank.clear();
+            }
+        }
+    }
+
     /// Hit count for Opt-V2 rate-loop telemetry.
     pub(crate) fn hits(&self) -> u64 {
         let mutable_hits = self.bank_stat(|bank| bank.hits);
-        let immutable_hits = self
+        let read_hits = self
             .groups
             .iter()
             .filter_map(|group| group.read().ok())
-            .map(|group| {
-                group
-                    .complete_hits
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
+            .map(|group| group.read_hits.load(std::sync::atomic::Ordering::Relaxed))
             .fold(0, u64::saturating_add);
-        mutable_hits.saturating_add(immutable_hits)
+        mutable_hits.saturating_add(read_hits)
     }
 
     /// Miss count for Opt-V2 rate-loop telemetry.
@@ -3227,11 +3213,15 @@ impl CandidateForwardCache {
     }
 
     pub(crate) fn payload_bytes(&self) -> u64 {
-        self.bank_stat(|bank| {
-            u64::try_from(bank.coefficients.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(4)
-        })
+        self.groups
+            .iter()
+            .filter_map(|group| group.read().ok())
+            .map(|group| {
+                u64::try_from(group.coefficients.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(4)
+            })
+            .fold(0, u64::saturating_add)
     }
 
     pub(crate) fn allocations(&self) -> u64 {
@@ -3321,58 +3311,6 @@ fn ensure_forwards_cached(
         let px = x0 + vb.origin.bx() * 8;
         let py = y0 + vb.origin.by() * 8;
         cache.get_or_insert(frame, vb.transform, px, py, scratch)?;
-    }
-    Ok(())
-}
-
-/// Completes one LF group's square-transform candidate cache.
-///
-/// A hierarchical cover is a forest of independent aligned 4x4-atom trees.
-/// Once every DCT8x8/DCT16x16/DCT32x32 node is present, later trees can score
-/// through immutable cache reads and therefore fan out within an LF group.
-fn ensure_cover_candidates_cached(
-    frame: &PreparedFrame,
-    grid: jpxl_encode::vardct::BlockGrid,
-    origin: (u32, u32),
-    extended: bool,
-    cache: &mut CandidateGroupBank,
-    scratch: &mut ForwardScratch,
-) -> Result<()> {
-    if cache.cover_complete && (!extended || cache.extended_complete) {
-        return Ok(());
-    }
-    let (x0, y0) = origin;
-    for by in 0..grid.height {
-        for bx in 0..grid.width {
-            let px = x0.saturating_add(bx.saturating_mul(8));
-            let py = y0.saturating_add(by.saturating_mul(8));
-            if !cache.cover_complete {
-                cache.get_or_insert(frame, TransformType::Dct8x8, px, py, scratch)?;
-                if bx.is_multiple_of(2)
-                    && by.is_multiple_of(2)
-                    && bx.saturating_add(2) <= grid.width
-                    && by.saturating_add(2) <= grid.height
-                {
-                    cache.get_or_insert(frame, TransformType::Dct16x16, px, py, scratch)?;
-                }
-                if bx.is_multiple_of(4)
-                    && by.is_multiple_of(4)
-                    && bx.saturating_add(4) <= grid.width
-                    && by.saturating_add(4) <= grid.height
-                {
-                    cache.get_or_insert(frame, TransformType::Dct32x32, px, py, scratch)?;
-                }
-            }
-            if extended && !cache.extended_complete {
-                // Extended cover uses the same square `8/16/32` forward bank
-                // plus lazily evaluated `64x64` and flat-bordered intra-8x8
-                // edge atoms; no rectangular families need pre-population.
-            }
-        }
-    }
-    cache.cover_complete = true;
-    if extended {
-        cache.extended_complete = true;
     }
     Ok(())
 }
@@ -3644,6 +3582,9 @@ fn gather_forward_refs<'cache>(
             })?;
         out.push(fwd);
     }
+    cache
+        .read_hits
+        .fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok(out)
 }
 
@@ -5898,10 +5839,6 @@ fn cheap_stage_would_prune(
 
 enum CoverForwardBank<'a> {
     Lazy(&'a mut CandidateGroupBank),
-    Complete {
-        cache: &'a CandidateGroupBank,
-        hits: &'a mut u64,
-    },
 }
 
 impl CoverForwardBank<'_> {
@@ -5915,24 +5852,6 @@ impl CoverForwardBank<'_> {
     ) -> Result<VarblockForward<'b>> {
         match self {
             Self::Lazy(cache) => cache.get_or_insert(frame, transform, px, py, scratch),
-            Self::Complete { cache, hits } => {
-                if let Some(view) = cache.get(transform, px, py) {
-                    **hits = hits.saturating_add(1);
-                    return Ok(view);
-                }
-                // Rare gated candidate (`Dct64*`, `Dct32x16`, `Afv*`, `Dct4x4`):
-                // compute on demand into `scratch` without mutating the shared
-                // read-locked bank; selected winners are inserted afterwards.
-                let cells = forward_varblock_all(frame, transform, px, py, scratch)?;
-                let [cx, cy, cb] = &scratch.coeffs;
-                Ok(VarblockForward {
-                    coeffs: [
-                        cx.get(..cells).unwrap_or(&[]),
-                        cy.get(..cells).unwrap_or(&[]),
-                        cb.get(..cells).unwrap_or(&[]),
-                    ],
-                })
-            }
         }
     }
 }
@@ -6977,7 +6896,17 @@ fn select_blocks(
     scratch: &mut ForwardScratch,
 ) -> Result<Vec<VarblockDecision>> {
     let (x0, y0) = origin;
-    let mut cache = CoverForwardBank::Lazy(cache);
+    let init_rect = jpxl_encode::vardct::Rect {
+        x0,
+        y0,
+        width: grid.width.min(8).saturating_mul(8),
+        height: grid.height.min(8).saturating_mul(8),
+    };
+    let init_blocks = jpxl_encode::vardct::BlockGrid {
+        width: 8,
+        height: 8,
+    };
+    let mut tile_bank = CandidateGroupBank::new_tile(init_rect, init_blocks)?;
     if hf_quants.scale_by_hf_mul {
         let mut d_y_hf = vec![0.0f32; 64 * 64];
         let mut lf_tscratch = TransformScratch::with_cells(64);
@@ -6986,6 +6915,15 @@ fn select_blocks(
         while sby < grid.height {
             let mut sbx = 0u32;
             while sbx < grid.width {
+                let tile_w = grid.width.saturating_sub(sbx).min(8);
+                let tile_h = grid.height.saturating_sub(sby).min(8);
+                tile_bank.reset_tile(jpxl_encode::vardct::Rect {
+                    x0: x0.saturating_add(sbx.saturating_mul(8)),
+                    y0: y0.saturating_add(sby.saturating_mul(8)),
+                    width: tile_w.saturating_mul(8),
+                    height: tile_h.saturating_mul(8),
+                });
+                let mut access = CoverForwardBank::Lazy(&mut tile_bank);
                 let mut region = tile_cfl_region_8x8(
                     frame,
                     atlas,
@@ -6998,11 +6936,12 @@ fn select_blocks(
                     x0,
                     y0,
                     enable_cfl,
-                    &mut cache,
+                    &mut access,
                     scratch,
                     &mut lf_tscratch,
                     &mut d_y_hf,
                 )?;
+                cache.copy_selected_from_tile(&tile_bank, &region, origin)?;
                 blocks.append(&mut region);
                 sbx += 8;
             }
@@ -7019,6 +6958,15 @@ fn select_blocks(
     while sby < grid.height {
         let mut sbx = 0u32;
         while sbx < grid.width {
+            let tile_w = grid.width.saturating_sub(sbx).min(4);
+            let tile_h = grid.height.saturating_sub(sby).min(4);
+            tile_bank.reset_tile(jpxl_encode::vardct::Rect {
+                x0: x0.saturating_add(sbx.saturating_mul(8)),
+                y0: y0.saturating_add(sby.saturating_mul(8)),
+                width: tile_w.saturating_mul(8),
+                height: tile_h.saturating_mul(8),
+            });
+            let mut access = CoverForwardBank::Lazy(&mut tile_bank);
             let (_, mut region) = tile_region_with(
                 frame,
                 hf_quants,
@@ -7029,10 +6977,11 @@ fn select_blocks(
                 aq,
                 x0,
                 y0,
-                &mut cache,
+                &mut access,
                 scratch,
                 &mut d_y_hf,
             )?;
+            cache.copy_selected_from_tile(&tile_bank, &region, origin)?;
             blocks.append(&mut region);
             sbx += 4;
         }
@@ -7043,7 +6992,7 @@ fn select_blocks(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn select_blocks_cached_parallel(
+fn select_blocks_tile_parallel(
     frame: &PreparedFrame,
     atlas: &AnalysisAtlas,
     lf_quant: &LfQuantizer,
@@ -7052,52 +7001,75 @@ fn select_blocks_cached_parallel(
     origin: (u32, u32),
     aq: &AqSetup,
     enable_cfl: bool,
-    cache: &CandidateGroupBank,
+    cache_lock: &std::sync::RwLock<CandidateGroupBank>,
     executor: &jpxl_encode::EncodeExecutor,
 ) -> Result<Vec<VarblockDecision>> {
     let (x0, y0) = origin;
-    if hf_quants.scale_by_hf_mul {
-        let regions_w = usize::try_from(grid.width.div_ceil(8)).unwrap_or(0);
-        let regions_h = usize::try_from(grid.height.div_ceil(8)).unwrap_or(0);
-        let regions = regions_w.saturating_mul(regions_h);
-        let workers = executor.resources().threads.max(1);
-        let stride = regions.div_ceil(workers.saturating_mul(16)).clamp(1, 4);
-        let chunks = regions.div_ceil(stride);
-        let pool: std::sync::Mutex<Vec<(ForwardScratch, TransformScratch, Vec<f32>)>> =
-            std::sync::Mutex::new(Vec::new());
-        let planned = executor.map_ordered(chunks, |chunk| {
-            let lo = chunk.saturating_mul(stride);
-            let hi = lo.saturating_add(stride).min(regions);
-            let (mut scratch, mut lf_tscratch, mut d_y_hf) = pool
-                .lock()
-                .ok()
-                .and_then(|mut p| p.pop())
-                .unwrap_or_else(|| {
-                    (
-                        ForwardScratch::new(),
-                        TransformScratch::with_cells(64),
-                        vec![0.0f32; 64 * 64],
-                    )
-                });
-            let mut cache_hits = 0u64;
-            let mut chunk_blocks = Vec::new();
-            for index in lo..hi {
-                let rx = index % regions_w.max(1);
-                let ry = index / regions_w.max(1);
-                let bx = u32::try_from(rx).unwrap_or(u32::MAX).saturating_mul(8);
-                let by = u32::try_from(ry).unwrap_or(u32::MAX).saturating_mul(8);
-                let mut access = CoverForwardBank::Complete {
-                    cache,
-                    hits: &mut cache_hits,
-                };
-                let mut region = tile_cfl_region_8x8(
+    let init_rect = jpxl_encode::vardct::Rect {
+        x0,
+        y0,
+        width: grid.width.min(8).saturating_mul(8),
+        height: grid.height.min(8).saturating_mul(8),
+    };
+    let init_blocks = jpxl_encode::vardct::BlockGrid {
+        width: 8,
+        height: 8,
+    };
+    let tile_step: u32 = if hf_quants.scale_by_hf_mul { 8 } else { 4 };
+    let regions_w = usize::try_from(grid.width.div_ceil(tile_step)).unwrap_or(0);
+    let regions_h = usize::try_from(grid.height.div_ceil(tile_step)).unwrap_or(0);
+    let regions = regions_w.saturating_mul(regions_h);
+    let workers = executor.resources().threads.max(1);
+    let stride = regions.div_ceil(workers.saturating_mul(16)).clamp(1, 4);
+    let chunks = regions.div_ceil(stride);
+    type TileWorkerScratch = (
+        CandidateGroupBank,
+        ForwardScratch,
+        TransformScratch,
+        Vec<f32>,
+    );
+    let pool: std::sync::Mutex<Vec<TileWorkerScratch>> = std::sync::Mutex::new(Vec::new());
+    let planned = executor.map_ordered(chunks, |chunk| {
+        let lo = chunk.saturating_mul(stride);
+        let hi = lo.saturating_add(stride).min(regions);
+        let (mut tile_bank, mut scratch, mut lf_tscratch, mut d_y_hf) =
+            match pool.lock().ok().and_then(|mut p| p.pop()) {
+                Some(entry) => entry,
+                None => (
+                    CandidateGroupBank::new_tile(init_rect, init_blocks)?,
+                    ForwardScratch::new(),
+                    TransformScratch::with_cells(64),
+                    vec![0.0f32; 64 * 64],
+                ),
+            };
+        let mut chunk_blocks = Vec::new();
+        for index in lo..hi {
+            let rx = index % regions_w.max(1);
+            let ry = index / regions_w.max(1);
+            let sbx = u32::try_from(rx)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(tile_step);
+            let sby = u32::try_from(ry)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(tile_step);
+            let tile_w = grid.width.saturating_sub(sbx).min(tile_step);
+            let tile_h = grid.height.saturating_sub(sby).min(tile_step);
+            tile_bank.reset_tile(jpxl_encode::vardct::Rect {
+                x0: x0.saturating_add(sbx.saturating_mul(8)),
+                y0: y0.saturating_add(sby.saturating_mul(8)),
+                width: tile_w.saturating_mul(8),
+                height: tile_h.saturating_mul(8),
+            });
+            let mut region = if hf_quants.scale_by_hf_mul {
+                let mut access = CoverForwardBank::Lazy(&mut tile_bank);
+                tile_cfl_region_8x8(
                     frame,
                     atlas,
                     lf_quant,
                     hf_quants,
                     grid,
-                    bx,
-                    by,
+                    sbx,
+                    sby,
                     aq,
                     x0,
                     y0,
@@ -7106,71 +7078,45 @@ fn select_blocks_cached_parallel(
                     &mut scratch,
                     &mut lf_tscratch,
                     &mut d_y_hf,
+                )?
+            } else {
+                let mut access = CoverForwardBank::Lazy(&mut tile_bank);
+                let (_, vbs) = tile_region_with(
+                    frame,
+                    hf_quants,
+                    grid,
+                    sbx,
+                    sby,
+                    4,
+                    aq,
+                    x0,
+                    y0,
+                    &mut access,
+                    &mut scratch,
+                    &mut d_y_hf,
                 )?;
-                chunk_blocks.append(&mut region);
-            }
-            if let Ok(mut p) = pool.lock() {
-                p.push((scratch, lf_tscratch, d_y_hf));
-            }
-            Ok::<_, PolicyError>((cache_hits, chunk_blocks))
-        })?;
-        let mut cache_hits = 0u64;
-        let mut blocks = Vec::new();
-        for (hits, mut region) in planned {
-            cache_hits = cache_hits.saturating_add(hits);
-            blocks.append(&mut region);
-        }
-        cache
-            .complete_hits
-            .fetch_add(cache_hits, std::sync::atomic::Ordering::Relaxed);
-        prune_stray_intra_edge_blocks(&mut blocks);
-        blocks.sort_by_key(|b| (b.origin.by(), b.origin.bx()));
-        return Ok(blocks);
-    }
-
-    let regions_w = usize::try_from(grid.width.div_ceil(4)).unwrap_or(0);
-    let regions_h = usize::try_from(grid.height.div_ceil(4)).unwrap_or(0);
-    let regions = regions_w.saturating_mul(regions_h);
-    let planned = executor.map_ordered(regions, |index| {
-        let rx = index % regions_w.max(1);
-        let ry = index / regions_w.max(1);
-        let bx = u32::try_from(rx).unwrap_or(u32::MAX).saturating_mul(4);
-        let by = u32::try_from(ry).unwrap_or(u32::MAX).saturating_mul(4);
-        let mut cache_hits = 0u64;
-        let mut scratch = ForwardScratch::empty();
-        let mut d_y_hf = vec![0.0f32; 32 * 32];
-        let blocks = {
-            let mut access = CoverForwardBank::Complete {
-                cache,
-                hits: &mut cache_hits,
+                vbs
             };
-            let (_, blocks) = tile_region_with(
-                frame,
-                hf_quants,
-                grid,
-                bx,
-                by,
-                4,
-                aq,
-                x0,
-                y0,
-                &mut access,
-                &mut scratch,
-                &mut d_y_hf,
-            )?;
-            blocks
-        };
-        Ok::<_, PolicyError>((cache_hits, blocks))
+            {
+                let mut bank = cache_lock.write().map_err(|_| PolicyError::Unsupported {
+                    what: "a poisoned LF-group forward bank",
+                })?;
+                bank.copy_selected_from_tile(&tile_bank, &region, origin)?;
+            }
+            chunk_blocks.append(&mut region);
+        }
+        if let Ok(mut p) = pool.lock() {
+            p.push((tile_bank, scratch, lf_tscratch, d_y_hf));
+        }
+        Ok::<_, PolicyError>(chunk_blocks)
     })?;
-    let mut cache_hits = 0u64;
     let mut blocks = Vec::new();
-    for (hits, mut region) in planned {
-        cache_hits = cache_hits.saturating_add(hits);
+    for mut region in planned {
         blocks.append(&mut region);
     }
-    cache
-        .complete_hits
-        .fetch_add(cache_hits, std::sync::atomic::Ordering::Relaxed);
+    if hf_quants.scale_by_hf_mul {
+        prune_stray_intra_edge_blocks(&mut blocks);
+    }
     blocks.sort_by_key(|b| (b.origin.by(), b.origin.bx()));
     Ok(blocks)
 }
@@ -7369,7 +7315,7 @@ pub fn encode_srgb8_to_target(
     let raw_frame = PreparedFrame::from_srgb8_with(width, height, rgb, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// Encodes a high-precision sRGB image to a byte or bits-per-pixel target.
@@ -7404,7 +7350,7 @@ pub fn encode_srgb16_to_target(
         PreparedFrame::from_srgb16_with(width, height, rgb, bits_per_sample, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// [`encode_srgb16_to_target`] without a rate target: the request's own
@@ -7455,7 +7401,7 @@ pub fn encode_gray8_to_target(
     let raw_frame = PreparedFrame::from_gray8_with(width, height, gray, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// Encodes 8-bit sRGB greyscale samples as a naked kVarDCT codestream
@@ -7500,7 +7446,7 @@ pub fn encode_gray16_to_target(
         PreparedFrame::from_gray16_with(width, height, gray, bits_per_sample, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// Encodes `1..=16`-bit sRGB greyscale samples as a naked kVarDCT codestream
@@ -7549,7 +7495,7 @@ pub fn encode_rgba8_to_target(
         PreparedFrame::from_rgba8_with(width, height, rgba, premultiplied, Some(&executor))?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// Encodes interleaved 8-bit sRGBA samples as a naked kVarDCT codestream.
@@ -7602,7 +7548,7 @@ pub fn encode_rgba16_to_target(
     )?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// Encodes interleaved `1..=16`-bit sRGBA samples as a naked kVarDCT codestream.
@@ -7681,7 +7627,7 @@ pub fn encode_linear_srgb_to_target(
     let raw_frame = PreparedFrame::from_linear_srgb(width, height, r, g, b)?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
-    rate::search_frame_with_executor(&frame, &atlas, &resolved, target, &executor)
+    rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
 }
 
 /// [`encode_linear_srgb_to_target`] without a rate target when `request.target`

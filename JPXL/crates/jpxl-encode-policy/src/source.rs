@@ -643,6 +643,37 @@ impl PreparedFrame {
         })
     }
 
+    /// Preconditions each XYB plane in place for decoder Gaborish (default J.1
+    /// weights), replacing one plane at a time so the original plane is dropped
+    /// immediately instead of retaining both source and preconditioned frames
+    /// across the search.
+    pub(crate) fn precondition_gaborish_in_place(&mut self) {
+        let width = usize::try_from(self.width).unwrap_or(0);
+        let height = usize::try_from(self.height).unwrap_or(0);
+        let k = jpxl_encode::vardct::gaborish::GaborKernel::default_j1();
+        let y = jpxl_encode::vardct::gaborish::gaborish_precondition_plane(
+            self.xyb.y.samples(),
+            width,
+            height,
+            k,
+        );
+        self.xyb.y = PlaneStore::resident(y);
+        let x = jpxl_encode::vardct::gaborish::gaborish_precondition_plane(
+            self.xyb.x.samples(),
+            width,
+            height,
+            k,
+        );
+        self.xyb.x = PlaneStore::resident(x);
+        let b = jpxl_encode::vardct::gaborish::gaborish_precondition_plane(
+            self.xyb.b.samples(),
+            width,
+            height,
+            k,
+        );
+        self.xyb.b = PlaneStore::resident(b);
+    }
+
     /// Converts interleaved 8-bit sRGBA samples to XYB plus a stored integer alpha plane.
     pub fn from_rgba8(width: u32, height: u32, rgba: &[u8], premultiplied: bool) -> Result<Self> {
         Self::from_rgba8_with(width, height, rgba, premultiplied, None)

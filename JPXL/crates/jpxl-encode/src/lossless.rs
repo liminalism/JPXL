@@ -990,7 +990,7 @@ fn plan_by_full_search(
             best_tree.clone(),
             true,
         )
-        .with_fast_lz77(budget.fast_lz77);
+        .with_fast_lz77(true);
         best_cost = total_cost_source(&ma_source, group_size_shift, PriceTier::Exact { workers })?;
         let high_depth = score_planes
             .iter()
@@ -1006,7 +1006,7 @@ fn plan_by_full_search(
                 grad_tree.clone(),
                 true,
             )
-            .with_fast_lz77(budget.fast_lz77);
+            .with_fast_lz77(true);
             let grad_cost =
                 total_cost_source(&grad_src, group_size_shift, PriceTier::Exact { workers })?;
             if grad_cost < best_cost {
@@ -1025,7 +1025,7 @@ fn plan_by_full_search(
             best_cost,
             group_size_shift,
             workers,
-            budget.fast_lz77,
+            true,
         )?
     {
         best_cost = cost;
@@ -1142,7 +1142,7 @@ fn plan_by_full_search(
             tree.clone(),
             true,
         )?
-        .with_fast_lz77(budget.fast_lz77);
+        .with_fast_lz77(true);
         let cost = total_cost_source(&source, group_size_shift, PriceTier::Exact { workers })?;
         if cost < best_cost {
             best_tree = tree;

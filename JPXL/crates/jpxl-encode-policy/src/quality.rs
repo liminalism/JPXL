@@ -2470,6 +2470,32 @@ pub fn search_frame_perceptual(
     search_frame_perceptual_with_budget(frame, atlas, request, target, evaluator, executor, budget)
 }
 
+/// [`search_frame_perceptual`] taking ownership of `frame` so presets whose
+/// policy bank is disabled (`policy_trials == 0`, i.e. Fast and Balanced)
+/// precondition Gaborish in place instead of keeping duplicate XYB planes live
+/// across the perceptual search.
+///
+/// # Errors
+///
+/// As [`search_frame_perceptual`].
+pub fn search_frame_perceptual_owned(
+    mut frame: PreparedFrame,
+    atlas: &AnalysisAtlas,
+    request: &EncodeRequest,
+    target: PerceptualTarget,
+    evaluator: &mut dyn PerceptualEvaluator,
+    executor: &jpxl_encode::EncodeExecutor,
+) -> Result<QualityOutcome> {
+    let budget = QualityBudget::for_preset(request.rate_preset);
+    if budget.policy_trials == 0 && request.restoration.gaborish {
+        frame.precondition_gaborish_in_place();
+        return search_frame_perceptual_inner(
+            &frame, &frame, atlas, request, target, evaluator, executor, budget,
+        );
+    }
+    search_frame_perceptual_with_budget(&frame, atlas, request, target, evaluator, executor, budget)
+}
+
 /// [`search_frame_perceptual`] with an explicit budget, so a caller can
 /// override the policy-bank breadth — notably `policy_trials: 0` to reproduce
 /// the fixed-policy (baseline-only) result for an equal-score comparison.
@@ -2491,10 +2517,6 @@ pub fn search_frame_perceptual_with_budget(
     executor: &jpxl_encode::EncodeExecutor,
     budget: QualityBudget,
 ) -> Result<QualityOutcome> {
-    let preset = request.rate_preset;
-    let target_score = target.minimum_score;
-    let (enable_cfl, structure_tier, finalist_entropy) = planning_tiers(preset);
-
     // Gaborish preconditioning depends only on the transform frame, which no
     // bank axis changes, so build it once and share it across every policy.
     let transform_owned = if request.restoration.gaborish {
@@ -2503,6 +2525,32 @@ pub fn search_frame_perceptual_with_budget(
         None
     };
     let transform_frame = transform_owned.as_ref().unwrap_or(frame);
+    search_frame_perceptual_inner(
+        frame,
+        transform_frame,
+        atlas,
+        request,
+        target,
+        evaluator,
+        executor,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_frame_perceptual_inner(
+    frame: &PreparedFrame,
+    transform_frame: &PreparedFrame,
+    atlas: &AnalysisAtlas,
+    request: &EncodeRequest,
+    target: PerceptualTarget,
+    evaluator: &mut dyn PerceptualEvaluator,
+    executor: &jpxl_encode::EncodeExecutor,
+    budget: QualityBudget,
+) -> Result<QualityOutcome> {
+    let preset = request.rate_preset;
+    let target_score = target.minimum_score;
+    let (enable_cfl, structure_tier, finalist_entropy) = planning_tiers(preset);
     let features = source_features(
         atlas,
         frame.width(),

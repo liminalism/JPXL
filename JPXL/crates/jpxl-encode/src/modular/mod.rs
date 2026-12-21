@@ -1063,7 +1063,7 @@ fn residual_lz77_lookback(dist_multiplier: u32) -> usize {
     let many_rows = (dist_multiplier as usize)
         .saturating_mul(256)
         .saturating_add(16);
-    RESIDUAL_LZ77_LOOKBACK_FLOOR.max(many_rows).min(1 << 20)
+    RESIDUAL_LZ77_LOOKBACK_FLOOR.max(many_rows).min(1 << 18)
 }
 
 /// One channel's samples in raster order, as fed to H.3.
@@ -4091,10 +4091,10 @@ fn greedy_lz77_events_lookback(
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
         let search_start = at_idx.saturating_sub(lookback);
-        if min_len >= 3 && at_idx + 2 < n {
-            let a0 = events.get(at_idx).map(|e| e.1);
-            let a1 = events.get(at_idx + 1).map(|e| e.1);
-            let a2 = events.get(at_idx + 2).map(|e| e.1);
+        if min_len >= 3
+            && let Some(at_tail) = events.get(at_idx..)
+            && let Some(&[(_, a0), (_, a1), (_, a2)]) = at_tail.first_chunk::<3>()
+        {
             let h = residual_lz77_hash3(events, at_idx, bucket_mask);
             let mut pos = head_ref.get(h).copied().unwrap_or(NONE);
             let mut steps = 0usize;
@@ -4103,22 +4103,24 @@ fn greedy_lz77_events_lookback(
                 if start < search_start {
                     break;
                 }
-                let dist = at_idx - start;
-                if events.get(start).map(|e| e.1) == a0
-                    && events.get(start + 1).map(|e| e.1) == a1
-                    && events.get(start + 2).map(|e| e.1) == a2
+                if let Some(st_tail) = events.get(start..)
+                    && let Some(&[(_, s0), (_, s1), (_, s2)]) = st_tail.first_chunk::<3>()
+                    && s0 == a0
+                    && s1 == a1
+                    && s2 == a2
                 {
-                    let mut len = 3usize;
-                    while len < max_len
-                        && at_idx + len < n
-                        && events.get(start + len).map(|e| e.1)
-                            == events.get(at_idx + len).map(|e| e.1)
-                    {
-                        len += 1;
-                    }
+                    let len = 3usize
+                        + st_tail
+                            .get(3..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .zip(at_tail.get(3..).unwrap_or(&[]))
+                            .take(max_len.saturating_sub(3))
+                            .take_while(|(x, y)| x.1 == y.1)
+                            .count();
                     if len >= min_len && len > best_len {
                         best_len = len;
-                        best_dist = dist;
+                        best_dist = at_idx - start;
                         if best_len == max_len {
                             return (best_len, best_dist);
                         }
@@ -4135,18 +4137,21 @@ fn greedy_lz77_events_lookback(
                 if start < search_start {
                     continue;
                 }
-                if events.get(start).map(|e| e.1) == a0
-                    && events.get(start + 1).map(|e| e.1) == a1
-                    && events.get(start + 2).map(|e| e.1) == a2
+                if let Some(st_tail) = events.get(start..)
+                    && let Some(&[(_, s0), (_, s1), (_, s2)]) = st_tail.first_chunk::<3>()
+                    && s0 == a0
+                    && s1 == a1
+                    && s2 == a2
                 {
-                    let mut len = 3usize;
-                    while len < max_len
-                        && at_idx + len < n
-                        && events.get(start + len).map(|e| e.1)
-                            == events.get(at_idx + len).map(|e| e.1)
-                    {
-                        len += 1;
-                    }
+                    let len = 3usize
+                        + st_tail
+                            .get(3..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .zip(at_tail.get(3..).unwrap_or(&[]))
+                            .take(max_len.saturating_sub(3))
+                            .take_while(|(x, y)| x.1 == y.1)
+                            .count();
                     if len >= min_len && (len > best_len || (len == best_len && dist < best_dist)) {
                         best_len = len;
                         best_dist = dist;
@@ -5479,7 +5484,7 @@ mod tests {
         assert_eq!(residual_lz77_lookback(0), 262_144);
         assert_eq!(residual_lz77_lookback(128), 262_144);
         assert_eq!(residual_lz77_lookback(512), 262_144);
-        assert_eq!(residual_lz77_lookback(2048), 2048 * 256 + 16);
+        assert_eq!(residual_lz77_lookback(2048), 262_144);
     }
 
     #[test]

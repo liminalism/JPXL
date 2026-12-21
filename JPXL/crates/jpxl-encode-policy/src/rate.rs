@@ -1185,7 +1185,67 @@ pub fn search_frame_with_executor(
     };
     let transform_frame = transform_owned.as_ref().unwrap_or(frame);
     let gaborish_preconditions = u32::from(transform_owned.is_some());
+    search_frame_with_frames(
+        frame,
+        transform_frame,
+        atlas,
+        request,
+        target,
+        executor,
+        gaborish_preconditions,
+    )
+}
 
+/// [`search_frame_with_executor`] taking ownership of `frame` so Gaborish
+/// preconditioning replaces the XYB planes in place instead of holding both
+/// source and preconditioned copies across the entire rate search.
+///
+/// # Errors
+///
+/// As [`search_frame_with_executor`].
+pub fn search_frame_with_executor_owned(
+    mut frame: crate::PreparedFrame,
+    atlas: &crate::AnalysisAtlas,
+    request: &EncodeRequest,
+    target: RateTarget,
+    executor: &jpxl_encode::EncodeExecutor,
+) -> Result<RateOutcome> {
+    #[cfg(not(feature = "anchor-sketch"))]
+    if matches!(
+        request.rate_preset,
+        crate::request::RateSearchPreset::Fast | crate::request::RateSearchPreset::Balanced
+    ) {
+        return Err(PolicyError::Unsupported {
+            what: "an anchored rate preset without the anchor-sketch crate feature",
+        });
+    }
+
+    let gaborish_preconditions = if request.restoration.gaborish {
+        frame.precondition_gaborish_in_place();
+        1
+    } else {
+        0
+    };
+    search_frame_with_frames(
+        &frame,
+        &frame,
+        atlas,
+        request,
+        target,
+        executor,
+        gaborish_preconditions,
+    )
+}
+
+fn search_frame_with_frames(
+    frame: &crate::PreparedFrame,
+    transform_frame: &crate::PreparedFrame,
+    atlas: &crate::AnalysisAtlas,
+    request: &EncodeRequest,
+    target: RateTarget,
+    executor: &jpxl_encode::EncodeExecutor,
+    gaborish_preconditions: u32,
+) -> Result<RateOutcome> {
     #[cfg(feature = "anchor-sketch")]
     {
         if request.rate_preset == RateSearchPreset::Quality {
@@ -1743,6 +1803,10 @@ fn search_frame_two_anchor(
     let refresh_bounded_entropy = false;
     let mut second_captured = None;
     let second_plan = if rebuild_structure {
+        // `first_plan` is already dropped and `second_captured` replaces
+        // `anchor`, so clear the previous cover's coefficients before the
+        // fresh build to keep `fwd_cache` strictly bounded at `12 B/px`.
+        prepared.fwd_cache.clear();
         prepared.plan_anchor(
             second_quantizer,
             enable_cfl,
