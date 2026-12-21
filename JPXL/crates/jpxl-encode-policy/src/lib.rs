@@ -7555,7 +7555,8 @@ pub fn encode_srgb8_to_target(
     // Phase 38: one worker pool for the whole encode; the source conversion
     // uses it too instead of running on the calling thread alone.
     let executor = resolved.resources.executor();
-    let raw_frame = PreparedFrame::from_srgb8_with(width, height, rgb, Some(&executor))?;
+    let raw_frame =
+        PreparedFrame::from_srgb8_with_preanalysis(width, height, rgb, Some(&executor), false)?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)
@@ -7589,8 +7590,14 @@ pub fn encode_srgb16_to_target(
     resolved.b_qm_scale = request.effective_b_qm_scale();
     resolved.x_qm_scale = request.effective_x_qm_scale();
     let executor = resolved.resources.executor();
-    let raw_frame =
-        PreparedFrame::from_srgb16_with(width, height, rgb, bits_per_sample, Some(&executor))?;
+    let raw_frame = PreparedFrame::from_srgb16_with_preanalysis(
+        width,
+        height,
+        rgb,
+        bits_per_sample,
+        Some(&executor),
+        false,
+    )?;
     let frame = preprocess_frame_owned(raw_frame, &resolved)?;
     let atlas = AnalysisAtlas::analyze_for_request_with(&frame, &resolved, Some(&executor));
     rate::search_frame_with_executor_owned(frame, &atlas, &resolved, target, &executor)

@@ -130,20 +130,186 @@ pub fn parse_background(value: &str) -> Result<Background, String> {
     Ok(out)
 }
 
-/// Decode any supported raster file into the codec's validated pixel type.
-pub fn decode_input(
+/// Decoded raster input preserving native 8-bit interleaved buffers without
+/// widening to `Vec<u16>` and planar `Vec<i32>` when lossy paths consume
+/// interleaved bytes directly.
+pub enum DecodedInput {
+    Rgb8 {
+        width: u32,
+        height: u32,
+        rgb: Vec<u8>,
+    },
+    Gray8 {
+        width: u32,
+        height: u32,
+        gray: Vec<u8>,
+    },
+    Rgba8 {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Image(jpxl_encode::Image),
+}
+
+impl DecodedInput {
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Rgb8 { width, .. } | Self::Gray8 { width, .. } | Self::Rgba8 { width, .. } => {
+                *width
+            }
+            Self::Image(img) => img.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Rgb8 { height, .. } | Self::Gray8 { height, .. } | Self::Rgba8 { height, .. } => {
+                *height
+            }
+            Self::Image(img) => img.height(),
+        }
+    }
+
+    pub fn num_channels(&self) -> usize {
+        match self {
+            Self::Gray8 { .. } => 1,
+            Self::Rgb8 { .. } => 3,
+            Self::Rgba8 { .. } => 4,
+            Self::Image(img) => img.num_channels(),
+        }
+    }
+
+    pub fn bits_per_sample(&self) -> u32 {
+        match self {
+            Self::Rgb8 { .. } | Self::Gray8 { .. } | Self::Rgba8 { .. } => 8,
+            Self::Image(img) => img.bits_per_sample(),
+        }
+    }
+
+    pub fn into_image(self) -> Result<jpxl_encode::Image, String> {
+        match self {
+            Self::Rgb8 { width, height, rgb } => from_u8(width, height, 3, rgb),
+            Self::Gray8 {
+                width,
+                height,
+                gray,
+            } => from_u8(width, height, 1, gray),
+            Self::Rgba8 {
+                width,
+                height,
+                rgba,
+            } => from_u8(width, height, 4, rgba),
+            Self::Image(img) => Ok(img),
+        }
+    }
+}
+
+/// Fast-path parser for standard binary 8-bit Netpbm (`P5`/`P6`, `maxval == 255`),
+/// avoiding `image` crate overhead and intermediate widening copies.
+fn try_decode_netpbm8(bytes: &[u8]) -> Option<DecodedInput> {
+    let (channels, rest) = match bytes.get(..2) {
+        Some(b"P5") => (1usize, bytes.get(2..)?),
+        Some(b"P6") => (3usize, bytes.get(2..)?),
+        _ => return None,
+    };
+    let mut cursor = 0usize;
+    let mut fields = [0u32; 3];
+    for field in &mut fields {
+        while let Some(&b) = rest.get(cursor) {
+            if b.is_ascii_whitespace() {
+                cursor += 1;
+            } else if b == b'#' {
+                while let Some(&c) = rest.get(cursor) {
+                    cursor += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        let start = cursor;
+        while let Some(&b) = rest.get(cursor) {
+            if b.is_ascii_digit() {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        if start == cursor {
+            return None;
+        }
+        let s = core::str::from_utf8(rest.get(start..cursor)?).ok()?;
+        *field = s.parse::<u32>().ok()?;
+        // Standard binary Netpbm separates the maxval token from raw sample
+        // bytes with exactly one whitespace byte.
+        if !rest.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            return None;
+        }
+        cursor += 1;
+    }
+    let [width, height, maxval] = fields;
+    if width == 0 || height == 0 || maxval != 255 {
+        return None;
+    }
+    let needed = usize::try_from(
+        u64::from(width)
+            .checked_mul(u64::from(height))?
+            .checked_mul(channels as u64)?,
+    )
+    .ok()?;
+    let body = rest.get(cursor..)?;
+    if body.len() < needed {
+        return None;
+    }
+    let raw = body.get(..needed)?.to_vec();
+    if channels == 3 {
+        Some(DecodedInput::Rgb8 {
+            width,
+            height,
+            rgb: raw,
+        })
+    } else {
+        Some(DecodedInput::Gray8 {
+            width,
+            height,
+            gray: raw,
+        })
+    }
+}
+
+/// Decode any supported raster file, keeping 8-bit inputs in their native
+/// interleaved `Vec<u8>` buffer to avoid redundant widening and planar copies.
+pub fn decode_input_fast(
     bytes: &[u8],
     background: Option<Background>,
-) -> Result<jpxl_encode::Image, String> {
+) -> Result<DecodedInput, String> {
+    if let Some(fast) = try_decode_netpbm8(bytes) {
+        return Ok(fast);
+    }
     let dynamic =
         image::load_from_memory(bytes).map_err(|error| format!("cannot decode image: {error}"))?;
     let (width, height) = (dynamic.width(), dynamic.height());
 
     match dynamic {
-        DynamicImage::ImageLuma8(buffer) => from_u8(width, height, 1, buffer.into_raw()),
-        DynamicImage::ImageRgb8(buffer) => from_u8(width, height, 3, buffer.into_raw()),
-        DynamicImage::ImageLuma16(buffer) => from_u16(width, height, 1, 16, buffer.into_raw()),
-        DynamicImage::ImageRgb16(buffer) => from_u16(width, height, 3, 16, buffer.into_raw()),
+        DynamicImage::ImageLuma8(buffer) => Ok(DecodedInput::Gray8 {
+            width,
+            height,
+            gray: buffer.into_raw(),
+        }),
+        DynamicImage::ImageRgb8(buffer) => Ok(DecodedInput::Rgb8 {
+            width,
+            height,
+            rgb: buffer.into_raw(),
+        }),
+        DynamicImage::ImageLuma16(buffer) => {
+            from_u16(width, height, 1, 16, buffer.into_raw()).map(DecodedInput::Image)
+        }
+        DynamicImage::ImageRgb16(buffer) => {
+            from_u16(width, height, 3, 16, buffer.into_raw()).map(DecodedInput::Image)
+        }
         DynamicImage::ImageLumaA8(buffer) => {
             let raw = buffer.into_raw();
             if alpha_is_opaque(&raw, 2, u8::MAX) {
@@ -151,7 +317,11 @@ pub fn decode_input(
                     .chunks_exact(2)
                     .filter_map(|pixel| pixel.first().copied())
                     .collect();
-                from_u8(width, height, 1, gray)
+                Ok(DecodedInput::Gray8 {
+                    width,
+                    height,
+                    gray,
+                })
             } else if let Some(bg) = background {
                 let mut rgb = Vec::with_capacity(raw.len() / 2 * 3);
                 for pixel in raw.chunks_exact(2) {
@@ -162,26 +332,34 @@ pub fn decode_input(
                         composite8(*gray, bg[2], *alpha),
                     ]);
                 }
-                from_u8(width, height, 3, rgb)
+                Ok(DecodedInput::Rgb8 { width, height, rgb })
             } else {
                 let mut rgba = Vec::with_capacity(raw.len() * 2);
                 for pixel in raw.chunks_exact(2) {
                     let [gray, alpha] = pixel else { continue };
                     rgba.extend_from_slice(&[*gray, *gray, *gray, *alpha]);
                 }
-                from_u8(width, height, 4, rgba)
+                Ok(DecodedInput::Rgba8 {
+                    width,
+                    height,
+                    rgba,
+                })
             }
         }
         DynamicImage::ImageRgba8(buffer) => {
             let raw = buffer.into_raw();
             if alpha_is_opaque(&raw, 4, u8::MAX) {
                 let rgb = rgba8_to_rgb(&raw, None)?;
-                from_u8(width, height, 3, rgb)
+                Ok(DecodedInput::Rgb8 { width, height, rgb })
             } else if let Some(bg) = background {
                 let rgb = rgba8_to_rgb(&raw, Some(bg))?;
-                from_u8(width, height, 3, rgb)
+                Ok(DecodedInput::Rgb8 { width, height, rgb })
             } else {
-                from_u8(width, height, 4, raw)
+                Ok(DecodedInput::Rgba8 {
+                    width,
+                    height,
+                    rgba: raw,
+                })
             }
         }
         DynamicImage::ImageLumaA16(buffer) => {
@@ -191,7 +369,7 @@ pub fn decode_input(
                     .chunks_exact(2)
                     .filter_map(|pixel| pixel.first().copied())
                     .collect();
-                from_u16(width, height, 1, 16, gray)
+                from_u16(width, height, 1, 16, gray).map(DecodedInput::Image)
             } else if let Some(bg) = background {
                 let bg = bg.map(|channel| u16::from(channel) * 257);
                 let mut rgb = Vec::with_capacity(raw.len() / 2 * 3);
@@ -203,35 +381,43 @@ pub fn decode_input(
                         composite16(*gray, bg[2], *alpha),
                     ]);
                 }
-                from_u16(width, height, 3, 16, rgb)
+                from_u16(width, height, 3, 16, rgb).map(DecodedInput::Image)
             } else {
                 let mut rgba = Vec::with_capacity(raw.len() * 2);
                 for pixel in raw.chunks_exact(2) {
                     let [gray, alpha] = pixel else { continue };
                     rgba.extend_from_slice(&[*gray, *gray, *gray, *alpha]);
                 }
-                from_u16(width, height, 4, 16, rgba)
+                from_u16(width, height, 4, 16, rgba).map(DecodedInput::Image)
             }
         }
         DynamicImage::ImageRgba16(buffer) => {
             let raw = buffer.into_raw();
             if alpha_is_opaque(&raw, 4, u16::MAX) {
                 let rgb = rgba16_to_rgb(&raw, None)?;
-                from_u16(width, height, 3, 16, rgb)
+                from_u16(width, height, 3, 16, rgb).map(DecodedInput::Image)
             } else if let Some(bg) = background {
                 let rgb = rgba16_to_rgb(&raw, Some(bg))?;
-                from_u16(width, height, 3, 16, rgb)
+                from_u16(width, height, 3, 16, rgb).map(DecodedInput::Image)
             } else {
-                from_u16(width, height, 4, 16, raw)
+                from_u16(width, height, 4, 16, raw).map(DecodedInput::Image)
             }
         }
         other => {
             // HDR/float formats are normalised by image's documented dynamic
             // conversion, then retained at 16-bit precision for JPXL.
             let rgb = other.into_rgb16().into_raw();
-            from_u16(width, height, 3, 16, rgb)
+            from_u16(width, height, 3, 16, rgb).map(DecodedInput::Image)
         }
     }
+}
+
+/// Decode any supported raster file into the codec's validated pixel type.
+pub fn decode_input(
+    bytes: &[u8],
+    background: Option<Background>,
+) -> Result<jpxl_encode::Image, String> {
+    decode_input_fast(bytes, background)?.into_image()
 }
 
 fn transparency_message() -> String {

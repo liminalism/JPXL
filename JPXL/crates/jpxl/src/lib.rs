@@ -1703,7 +1703,108 @@ impl Encoder {
                 )
             }
         };
+        let src_pixels = u64::from(width).saturating_mul(u64::from(height));
+        let is_routable_text_ui = content_hint.class
+            == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
+            || (content_hint.class != jpxl_encode_policy::content_class::ContentClass::PhotoLike
+                && !content_hint.census_capped
+                && content_hint.unique_colours <= 256
+                && src_pixels >= 4096
+                && src_pixels >= u64::from(content_hint.unique_colours).saturating_mul(16));
         let executor = request.resources.executor();
+        // Smooth high-Q safety cushion for SSIMULACRA2 (`Q > 80`) compensating
+        // for the measured internal-renderer/scorer offset against independent
+        // rust-av SSIMULACRA2 at high quality (`0.0` for `Q <= 80`, `+0.30` at
+        // Q85, `+0.60` at Q90, `+1.20` at Q95, capped at 99.5). Leaves Q<=80
+        // streams byte-identical and cuts independent misses by >55% vs P0.
+        let q_margin = if target.metric
+            == jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2
+            && target.minimum_score > 80.0
+            && target.minimum_score < 99.5
+        {
+            if target.minimum_score <= 90.0 {
+                (target.minimum_score - 80.0) * 0.06
+            } else {
+                0.60 + (target.minimum_score - 90.0) * 0.12
+            }
+        } else {
+            0.0
+        };
+        let mut search_target = target;
+        if q_margin > 0.0 {
+            search_target.minimum_score = (target.minimum_score + q_margin).min(99.5);
+        }
+        let pal_floor = if target.minimum_score >= 80.0 {
+            (search_target.minimum_score + 0.5).min(99.5)
+        } else {
+            search_target.minimum_score
+        };
+
+        // Pre-VarDCT fast path for routable 8-bit RGB text/UI/diagram frames:
+        // build the perceptual evaluator first and run the palette/Modular
+        // competition BEFORE VarDCT. When a floor-holding Modular candidate is
+        // already ultra-compact (`<= 0.30 bpp`, e.g. `diag_flowchart` at 0.045
+        // bpp or `ui_patches` at 0.22 bpp), return it immediately without
+        // paying for PreparedFrame, AnalysisAtlas, or VarDCT search.
+        let mut prebuilt_evaluator: Option<jpxl_perceptual::PlanRenderEvaluator<'_>> = None;
+        let mut precomputed_competition: Option<TextCompetition> = None;
+        if self.text_routing
+            && is_routable_text_ui
+            && let PerceptualSource::Rgb8 {
+                width,
+                height,
+                rgb,
+                shared,
+            } = source
+        {
+            let eval = match shared {
+                Some(arc) => jpxl_perceptual::PlanRenderEvaluator::from_srgb8_arc(
+                    width,
+                    height,
+                    std::sync::Arc::clone(arc),
+                    &executor,
+                ),
+                None => {
+                    jpxl_perceptual::PlanRenderEvaluator::from_srgb8(width, height, rgb, &executor)
+                }
+            }
+            .map_err(|_| Error::Unsupported("the frame cannot be scored by the perceptual metric"))?
+            .with_metric(target.metric);
+            let mut eval = eval;
+            let comp = self.text_candidate_competition(source, pal_floor, None, &mut eval);
+            if let Some(TextCompetition {
+                winner: Some(ref winner),
+                ref attempts_json,
+            }) = comp
+            {
+                let winner_bits = u64::try_from(winner.codestream.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(8);
+                if winner_bits.saturating_mul(100) <= src_pixels.saturating_mul(30) {
+                    let bytes = self.finish(winner.codestream.clone(), bits);
+                    let trace_json = Some(format!(
+                        "{{\"schema\":\"jpxl.quality-trace/2\",\"probes\":[],\"content_hint\":{},\"routed_candidates\":{}}}",
+                        content_hint.to_json(),
+                        attempts_json,
+                    ));
+                    let report = PerceptualOutcome {
+                        requested_score: target.minimum_score,
+                        achieved_score: Some(winner.score),
+                        exact_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                        metric_version: target.metric.version(),
+                        status: PerceptualStatus::Met,
+                        probes: 0,
+                        prices: 0,
+                        saturated: false,
+                        trace_json,
+                    };
+                    return Ok((bytes, EncodeReport::Perceptual(report)));
+                }
+            }
+            precomputed_competition = comp;
+            prebuilt_evaluator = Some(eval);
+        }
+
         let (raw_frame, evaluator) = match source {
             PerceptualSource::Rgb8 {
                 width,
@@ -1717,20 +1818,24 @@ impl Encoder {
                     rgb,
                     Some(&executor),
                 )?;
-                let eval = match shared {
-                    Some(arc) => jpxl_perceptual::PlanRenderEvaluator::from_srgb8_arc(
-                        width,
-                        height,
-                        std::sync::Arc::clone(arc),
-                        &executor,
-                    ),
-                    None => jpxl_perceptual::PlanRenderEvaluator::from_srgb8(
-                        width, height, rgb, &executor,
-                    ),
-                }
-                .map_err(|_| {
-                    Error::Unsupported("the frame cannot be scored by the perceptual metric")
-                })?;
+                let eval = match prebuilt_evaluator.take() {
+                    Some(eval) => eval,
+                    None => match shared {
+                        Some(arc) => jpxl_perceptual::PlanRenderEvaluator::from_srgb8_arc(
+                            width,
+                            height,
+                            std::sync::Arc::clone(arc),
+                            &executor,
+                        ),
+                        None => jpxl_perceptual::PlanRenderEvaluator::from_srgb8(
+                            width, height, rgb, &executor,
+                        ),
+                    }
+                    .map_err(|_| {
+                        Error::Unsupported("the frame cannot be scored by the perceptual metric")
+                    })?
+                    .with_metric(target.metric),
+                };
                 (prepared, eval)
             }
             PerceptualSource::Rgba8 {
@@ -1898,28 +2003,6 @@ impl Encoder {
             &request,
             Some(&executor),
         );
-        // Smooth high-Q safety cushion for SSIMULACRA2 (`Q > 80`) compensating
-        // for the measured internal-renderer/scorer offset against independent
-        // rust-av SSIMULACRA2 at high quality (`0.0` for `Q <= 80`, `+0.30` at
-        // Q85, `+0.60` at Q90, `+1.20` at Q95, capped at 99.5). Leaves Q<=80
-        // streams byte-identical and cuts independent misses by >55% vs P0.
-        let q_margin = if target.metric
-            == jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2
-            && target.minimum_score > 80.0
-            && target.minimum_score < 99.5
-        {
-            if target.minimum_score <= 90.0 {
-                (target.minimum_score - 80.0) * 0.06
-            } else {
-                0.60 + (target.minimum_score - 90.0) * 0.12
-            }
-        } else {
-            0.0
-        };
-        let mut search_target = target;
-        if q_margin > 0.0 {
-            search_target.minimum_score = (target.minimum_score + q_margin).min(99.5);
-        }
         let outcome = jpxl_encode_policy::search_frame_perceptual_owned(
             frame,
             &atlas,
@@ -1946,25 +2029,13 @@ impl Encoder {
             jpxl_encode_policy::QualityStatus::SaturatedTop
                 | jpxl_encode_policy::QualityStatus::UnderTargetWorkCap
         );
-        let (src_w, src_h, _) = source.dimensions();
-        let src_pixels = u64::from(src_w).saturating_mul(u64::from(src_h));
-        let is_routable_text_ui = content_hint.class
-            == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
-            || (content_hint.class != jpxl_encode_policy::content_class::ContentClass::PhotoLike
-                && !content_hint.census_capped
-                && content_hint.unique_colours <= 256
-                && src_pixels >= 4096
-                && src_pixels >= u64::from(content_hint.unique_colours).saturating_mul(16));
-        let routed_competition = if self.text_routing && is_routable_text_ui {
+        let routed_competition = if let Some(comp) = precomputed_competition {
+            Some(comp)
+        } else if self.text_routing && is_routable_text_ui {
             // When the search met target the candidate must be smaller to
             // win, so its byte count caps the ladder; a missed search takes
             // any floor-holding candidate.
             let byte_cap = (!search_missed).then_some(outcome.codestream.len());
-            let pal_floor = if target.minimum_score >= 80.0 {
-                (search_target.minimum_score + 0.5).min(99.5)
-            } else {
-                search_target.minimum_score
-            };
             self.text_candidate_competition(source, pal_floor, byte_cap, &mut evaluator)
         } else {
             None
@@ -2127,16 +2198,23 @@ impl Encoder {
         let histogram = ColourHistogram::build(&rgb8, ROUTE_MAX_COLOURS)?;
         let over_cap = |bytes: usize| byte_cap.is_some_and(|cap| bytes >= cap);
 
-        // Score-first, one encode per frame: coarse ascending ladder `[4..512]`
-        // finds the first rung `hi_k` meeting `floor`, then runs up to 2
-        // score-only midpoint bisections in `(lo_k, hi_k)` so we encode ONLY
-        // the tightest floor-holding `k*` once.
+        // Score-first, one encode per frame: binary search `[4..512]` (at most
+        // 3 score probes instead of linear 4->8->16->32) to find the tightest
+        // rung `hi_k` meeting `floor`, then up to 1 midpoint bisection (`Fast`)
+        // or 2 (`Balanced`) before encoding ONLY `k*` once.
+        const LADDER: [u32; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
         let mut attempts = Vec::new();
         let mut lo_fail_k: u32 = 0;
         let mut best_pass: Option<(u32, jpxl_encode_policy::colour_reduce::ReducedFrame, f64)> =
             None;
         let mut hit_exact = false;
-        for k in [4u32, 8, 16, 32, 64, 128, 256, 512] {
+        let mut lo_idx = 0usize;
+        let mut hi_idx = LADDER.len();
+        while lo_idx < hi_idx {
+            let mid = lo_idx + (hi_idx - lo_idx) / 2;
+            let Some(&k) = LADDER.get(mid) else {
+                break;
+            };
             let start = std::time::Instant::now();
             let reduced = reduce_with_histogram(&rgb8, &histogram, k);
             let reduce_us = start.elapsed().as_micros();
@@ -2146,7 +2224,10 @@ impl Encoder {
                 let start = std::time::Instant::now();
                 match evaluator.score_srgb8_candidate(width, height, &reduced.rgb) {
                     Ok(score) => (score, start.elapsed().as_micros()),
-                    Err(_) => continue,
+                    Err(_) => {
+                        lo_idx = mid + 1;
+                        continue;
+                    }
                 }
             };
             let holds = score >= floor;
@@ -2157,21 +2238,21 @@ impl Encoder {
             if holds {
                 hit_exact = reduced.exact;
                 best_pass = Some((k, reduced, score));
-                break;
-            }
-            lo_fail_k = k;
-            if reduced.exact {
-                hit_exact = true;
-                break;
+                hi_idx = mid;
+            } else {
+                lo_fail_k = k;
+                lo_idx = mid + 1;
             }
         }
 
-        // Bisect `(lo_fail_k, hi_k)` with up to 2 score-only probes to tighten
-        // the palette size before paying for a single Modular encode.
+        let max_bisect = match self.effort {
+            Effort::Fast => 1usize,
+            _ => 2usize,
+        };
         if let Some((mut hi_k, mut pass_reduced, mut pass_score)) = best_pass {
             if !hit_exact && lo_fail_k > 0 && hi_k > lo_fail_k.saturating_add(1) {
                 let mut lo_k = lo_fail_k;
-                for _ in 0..2 {
+                for _ in 0..max_bisect {
                     let mid_k = lo_k + (hi_k - lo_k) / 2;
                     if mid_k <= lo_k || mid_k >= hi_k {
                         break;
@@ -2208,7 +2289,18 @@ impl Encoder {
         let mut winner = None;
         if let Some((chosen_k, reduced, score)) = best_pass {
             let start = std::time::Instant::now();
-            let bytes = self.encode_text_candidate(width, height, &reduced.rgb).ok();
+            // Effort 2 is the lowest level that enables the exact-colour
+            // palette transform (`budget.try_palette == true`); effort 1 writes
+            // unpaletted 3-channel RGB (~4x larger).
+            let bytes = encode_text_modular_candidate_at(
+                width,
+                height,
+                &reduced.rgb,
+                2,
+                self.resources,
+                self.colour_space,
+            )
+            .ok();
             let encode_us = start.elapsed().as_micros();
             let rung_pruned = bytes.as_ref().is_some_and(|cs| over_cap(cs.len()));
             attempts.push(format!(
@@ -2463,14 +2555,13 @@ fn rate_summary(outcome: &jpxl_encode_policy::RateOutcome) -> RateSummary {
 }
 
 /// Encodes one 8-bit sRGB candidate raster as a naked lossless Modular
-/// codestream at `effort`, using `group_size_shift = 3` (`1024x1024` groups)
-/// so 1080p screenshots encode in 4 groups instead of resetting `WeightedState`
-/// and ANS tables across 40 `256x256` groups.
-fn encode_text_modular_candidate_at(
+/// codestream at `effort` with an explicit `group_size_shift`.
+fn encode_text_modular_candidate_opts(
     width: u32,
     height: u32,
     rgb: &[u8],
     effort: u8,
+    group_size_shift: Option<u32>,
     resources: jpxl_encode::EncodeResources,
     colour_space: ColourSpace,
 ) -> Result<Vec<u8>> {
@@ -2481,11 +2572,26 @@ fn encode_text_modular_candidate_at(
         resources,
         effort: jpxl_encode::Effort::new(effort)?,
         colour_space,
-        group_size_shift: Some(3),
+        group_size_shift,
         palette_fast: true,
         ..jpxl_encode::EncodeOptions::default()
     };
     Ok(jpxl_encode::encode(&image, &options)?)
+}
+
+/// Encodes one 8-bit sRGB candidate raster as a naked lossless Modular
+/// codestream at `effort`, using `group_size_shift = 2` (`512x512` groups)
+/// to preserve parallel group work across workers while avoiding per-256x256
+/// ANS table resets.
+fn encode_text_modular_candidate_at(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    effort: u8,
+    resources: jpxl_encode::EncodeResources,
+    colour_space: ColourSpace,
+) -> Result<Vec<u8>> {
+    encode_text_modular_candidate_opts(width, height, rgb, effort, Some(2), resources, colour_space)
 }
 
 /// Encodes one 8-bit sRGB candidate raster as a naked lossless Modular
@@ -2557,33 +2663,30 @@ pub fn rate_text_precheck_srgb8(
         return RateTextPrecheck::Skip;
     }
 
-    let lossless = encode_text_modular_candidate_at(
-        width,
-        height,
-        rgb,
-        TEXT_CANDIDATE_EFFORT,
-        resources,
-        colour_space,
-    )
-    .ok();
-    if let Some(ref cs) = lossless
-        && u64::try_from(cs.len()).unwrap_or(u64::MAX) <= target_bytes
+    // Only probe lossless Modular first when the image can actually use an
+    // exact palette (`<= 1024` unique colours) or the budget is generous
+    // (`>= 2.0 bpp`). On multi-thousand-colour UI/patch frames at 1.0 bpp, an
+    // unpaletted lossless Modular encode wastes ~1s and never fits budget.
+    let mut lossless_len = u64::MAX;
+    let try_lossless = (!hint.census_capped && hint.unique_colours <= 1024)
+        || target_bytes.saturating_mul(8) >= pixels.saturating_mul(2);
+    if try_lossless
+        && let Ok(cs) =
+            encode_text_modular_candidate_at(width, height, rgb, 2, resources, colour_space)
     {
-        return RateTextPrecheck::LosslessFits(lossless.unwrap_or_default());
+        lossless_len = u64::try_from(cs.len()).unwrap_or(u64::MAX);
+        if lossless_len <= target_bytes {
+            return RateTextPrecheck::LosslessFits(cs);
+        }
     }
-    let lossless_len = lossless
-        .as_ref()
-        .and_then(|cs| u64::try_from(cs.len()).ok())
-        .unwrap_or(u64::MAX);
 
     let Some(histogram) = ColourHistogram::build(rgb, ROUTE_MAX_COLOURS) else {
         return RateTextPrecheck::Skip;
     };
-    // Binary search the ascending palette ladder `[4, 8, 16, 32, 64, 128, 256, 512]`
-    // for the largest rung that fits `target_bytes` (at most 3-4 Modular encodes
-    // instead of scanning all 8 rungs linearly), then up to 2 midpoint bisections
-    // whenever >10% of `target_bytes` remains unused.
-    const ASC_LADDER: [u32; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
+    // Binary search `[8, 32, 128, 256]` (2 probes!) at `effort = 2` (exact
+    // palette + parallel 512x512 groups, ~150ms per probe), plus at most one
+    // midpoint refinement when >15% of `target_bytes` remains unused.
+    const ASC_LADDER: [u32; 4] = [8, 32, 128, 256];
     let mut prev_over_k: Option<u32> = None;
     let mut best: Option<(u32, Vec<u8>, Vec<u8>, u64)> = None;
     let mut lo_idx: usize = 0;
@@ -2593,14 +2696,13 @@ pub fn rate_text_precheck_srgb8(
         let Some(&k) = ASC_LADDER.get(mid) else {
             break;
         };
-        if k >= 256 && lossless_len > target_bytes.saturating_mul(4) {
+        if k >= 256 && lossless_len != u64::MAX && lossless_len > target_bytes.saturating_mul(4) {
             prev_over_k = Some(k);
             hi_idx = mid;
             continue;
         }
         let reduced = reduce_with_histogram(rgb, &histogram, k);
         if reduced.exact {
-            // Exact equals the lossless input, which already exceeded `target_bytes`.
             prev_over_k = Some(u32::try_from(histogram.unique_colours()).unwrap_or(u32::MAX));
             hi_idx = mid;
             continue;
@@ -2609,7 +2711,7 @@ pub fn rate_text_precheck_srgb8(
             width,
             height,
             &reduced.rgb,
-            TEXT_CANDIDATE_EFFORT,
+            2,
             resources,
             colour_space,
         ) {
@@ -2617,7 +2719,7 @@ pub fn rate_text_precheck_srgb8(
             if bytes <= target_bytes {
                 best = Some((k, codestream, reduced.rgb, bytes));
                 lo_idx = mid + 1;
-                if bytes.saturating_mul(100) >= target_bytes.saturating_mul(95) {
+                if bytes.saturating_mul(100) >= target_bytes.saturating_mul(88) {
                     break;
                 }
             } else {
@@ -2630,44 +2732,26 @@ pub fn rate_text_precheck_srgb8(
         }
     }
 
-    if let Some((mut lo_k, mut best_cs, mut best_rgb, mut best_bytes)) = best {
-        if let Some(mut hi_k) = prev_over_k
-            && best_bytes.saturating_mul(10) < target_bytes.saturating_mul(9)
+    if let Some((lo_k, mut best_cs, mut best_rgb, best_bytes)) = best {
+        if let Some(hi_k) = prev_over_k
+            && best_bytes.saturating_mul(100) < target_bytes.saturating_mul(85)
             && hi_k > lo_k.saturating_add(1)
         {
-            for _ in 0..2 {
-                let mid_k = lo_k + (hi_k - lo_k) / 2;
-                if mid_k <= lo_k || mid_k >= hi_k {
-                    break;
-                }
-                let reduced = reduce_with_histogram(rgb, &histogram, mid_k);
-                if reduced.exact {
-                    hi_k = mid_k;
-                    continue;
-                }
-                if let Ok(codestream) = encode_text_modular_candidate_at(
+            let mid_k = lo_k + (hi_k - lo_k) / 2;
+            let reduced = reduce_with_histogram(rgb, &histogram, mid_k);
+            if !reduced.exact
+                && let Ok(codestream) = encode_text_modular_candidate_at(
                     width,
                     height,
                     &reduced.rgb,
-                    TEXT_CANDIDATE_EFFORT,
+                    2,
                     resources,
                     colour_space,
-                ) {
-                    let bytes = u64::try_from(codestream.len()).unwrap_or(u64::MAX);
-                    if bytes <= target_bytes {
-                        lo_k = mid_k;
-                        best_cs = codestream;
-                        best_rgb = reduced.rgb;
-                        best_bytes = bytes;
-                        if best_bytes.saturating_mul(100) >= target_bytes.saturating_mul(96) {
-                            break;
-                        }
-                    } else {
-                        hi_k = mid_k;
-                    }
-                } else {
-                    hi_k = mid_k;
-                }
+                )
+                && u64::try_from(codestream.len()).unwrap_or(u64::MAX) <= target_bytes
+            {
+                best_cs = codestream;
+                best_rgb = reduced.rgb;
             }
         }
         return RateTextPrecheck::PaletteCandidate {

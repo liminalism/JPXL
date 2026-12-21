@@ -318,26 +318,30 @@ fn preanalysis_features_with(
     executor: &jpxl_encode::EncodeExecutor,
 ) -> Option<PreanalysisFeatures> {
     let (width, height) = (width as usize, height as usize);
-    if width / CELL == 0 || height / CELL == 0 {
+    let cells_x = width / CELL;
+    let cells_y = height / CELL;
+    if cells_x == 0 || cells_y == 0 {
         return None;
     }
-    let pixels = width * height;
-    let band = width.saturating_mul(CELL).max(1);
-    let bands = executor
-        .map_ordered(pixels.div_ceil(band), |index| {
-            let start = index * band;
-            let mut part = YccPlanes::zeros(band.min(pixels - start));
-            part.fill(start, &pixel);
-            Ok::<_, core::convert::Infallible>(part)
+    // Stream one 32-row cell band (plus a 1-row top/bottom Sobel halo) per job
+    // instead of materializing full-frame YCbCr planes (`~140 MiB` on 15.5 MP).
+    // Every pixel and cell uses the exact same integer arithmetic as
+    // `features_from_planes`, and `map_ordered` concatenates cell rows in
+    // raster order, so the output is bit-identical across thread counts.
+    let cell_rows = executor
+        .map_ordered(cells_y, |cy| {
+            let y0 = cy * CELL;
+            let y1 = y0 + CELL;
+            let y_lo = y0.saturating_sub(1);
+            let y_hi = (y1 + 1).min(height);
+            let strip_rows = y_hi - y_lo;
+            let mut strip = YccPlanes::zeros(strip_rows * width);
+            strip.fill(y_lo * width, &pixel);
+            Ok::<_, core::convert::Infallible>(compute_cell_row(width, height, cy, y_lo, &strip))
         })
         .ok()?;
-    let mut planes = YccPlanes::default();
-    for part in bands {
-        planes.luma.extend_from_slice(&part.luma);
-        planes.cb.extend_from_slice(&part.cb);
-        planes.cr.extend_from_slice(&part.cr);
-    }
-    features_from_planes(width, height, &planes, Some(executor))
+    let cells: Vec<Cell> = cell_rows.into_iter().flatten().collect();
+    aggregate_cells(&cells)
 }
 
 /// The integer BT.601 planes the analysis runs on: 8-bit, rounded.
@@ -375,14 +379,129 @@ impl YccPlanes {
     }
 }
 
-/// The per-cell statistics and their aggregation, over converted planes.
+/// Computes one 32-row band of cells from `planes`, whose row `0` corresponds
+/// to frame row `y_origin`.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    clippy::too_many_lines,
-    reason = "cell sums fit i64, the q8 shares are bounded by construction, and the pass is one straight-line loop"
+    reason = "cell sums fit i64 and the q8 shares are bounded by construction"
 )]
+fn compute_cell_row(
+    width: usize,
+    height: usize,
+    cy: usize,
+    y_origin: usize,
+    planes: &YccPlanes,
+) -> Vec<Cell> {
+    let cells_x = width / CELL;
+    let (luma, cb, cr) = (&planes.luma, &planes.cb, &planes.cr);
+    let max_x = width as i64 - 1;
+    let max_y = height as i64 - 1;
+    let lum = |x: i64, y: i64| -> i32 {
+        let sx = x.clamp(0, max_x) as usize;
+        let sy = (y.clamp(0, max_y) as usize).saturating_sub(y_origin);
+        luma.get(sy * width + sx).copied().map_or(0, i32::from)
+    };
+    let n = (CELL * CELL) as i64;
+    let mut cells: Vec<Cell> = Vec::with_capacity(cells_x);
+    for cx in 0..cells_x {
+        let x0 = (cx * CELL) as i64;
+        let y0 = (cy * CELL) as i64;
+        let mut sum = 0i64;
+        let mut sum_sq = 0i64;
+        let mut edge_count = 0i64;
+        let mut flat_count = 0i64;
+        let mut noise_sum = 0i64;
+        let mut weak_count = 0i64;
+        let mut dir = [0i64; 4];
+        let mut cb_sum = 0i64;
+        let mut cb_sq = 0i64;
+        let mut cr_sum = 0i64;
+        let mut cr_sq = 0i64;
+        for y in y0..y0 + CELL as i64 {
+            let local_row = (y as usize - y_origin) * width;
+            for x in x0..x0 + CELL as i64 {
+                let c = lum(x, y);
+                sum += i64::from(c);
+                sum_sq += i64::from(c * c);
+                let tl = lum(x - 1, y - 1);
+                let tc = lum(x, y - 1);
+                let tr = lum(x + 1, y - 1);
+                let ml = lum(x - 1, y);
+                let mr = lum(x + 1, y);
+                let bl = lum(x - 1, y + 1);
+                let bc = lum(x, y + 1);
+                let br = lum(x + 1, y + 1);
+                let gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
+                let gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
+                let grad = gx.abs() + gy.abs();
+                if grad > EDGE_GRAD {
+                    edge_count += 1;
+                    let ax = gx.abs();
+                    let ay = gy.abs();
+                    let bin = if ax >= 2 * ay {
+                        0
+                    } else if ay >= 2 * ax {
+                        1
+                    } else if (gx > 0) == (gy > 0) {
+                        2
+                    } else {
+                        3
+                    };
+                    if let Some(d) = dir.get_mut(bin) {
+                        *d += 1;
+                    }
+                }
+                if grad < FLAT_GRAD {
+                    flat_count += 1;
+                }
+                if grad < WEAK_GRAD {
+                    let box_mean = (tl + tc + tr + ml + c + mr + bl + bc + br) / 9;
+                    noise_sum += i64::from((c - box_mean).abs());
+                    weak_count += 1;
+                }
+                let index = local_row + x as usize;
+                let vb = i64::from(cb.get(index).copied().unwrap_or(128));
+                let vr = i64::from(cr.get(index).copied().unwrap_or(128));
+                cb_sum += vb;
+                cb_sq += vb * vb;
+                cr_sum += vr;
+                cr_sq += vr * vr;
+            }
+        }
+        let mean = sum / n;
+        let variance = ((sum_sq / n) - mean * mean).max(0) as u32;
+        let cb_mean = cb_sum / n;
+        let cr_mean = cr_sum / n;
+        let chroma = (((cb_sq / n) - cb_mean * cb_mean).max(0)
+            + ((cr_sq / n) - cr_mean * cr_mean).max(0))
+        .min(i64::from(u16::MAX)) as u32;
+        let edge_total = dir.iter().sum::<i64>();
+        let denominator = edge_total.max(1);
+        let dir_max = dir.iter().copied().max().unwrap_or(0);
+        let mut cell = Cell {
+            class: CellClass::Texture,
+            variance,
+            edge_q8: ((edge_count * 256) / n) as u16,
+            flat_q8: ((flat_count * 256) / n) as u16,
+            noise: if weak_count > 0 {
+                (noise_sum / weak_count) as u16
+            } else {
+                0
+            },
+            chroma,
+            has_edges: edge_total > 0,
+            entropy_q8: entropy4_q8(&dir, edge_total),
+            dominance_q8: ((dir_max * 256) / denominator) as u16,
+            axis_q8: (((dir[0] + dir[1]) * 256) / denominator) as u16,
+        };
+        cell.class = classify(&cell);
+        cells.push(cell);
+    }
+    cells
+}
+
+/// The per-cell statistics and their aggregation, over converted planes.
 fn features_from_planes(
     width: usize,
     height: usize,
@@ -394,125 +513,35 @@ fn features_from_planes(
     if cells_x == 0 || cells_y == 0 {
         return None;
     }
-    let (luma, cb, cr) = (&planes.luma, &planes.cb, &planes.cr);
-    let lum = |x: i64, y: i64| -> i32 {
-        let sx = x.clamp(0, width as i64 - 1) as usize;
-        let sy = y.clamp(0, height as i64 - 1) as usize;
-        luma.get(sy * width + sx).copied().map_or(0, i32::from)
-    };
-    let n = (CELL * CELL) as i64;
-    let cell_row = |cy: usize| -> Vec<Cell> {
-        let mut cells: Vec<Cell> = Vec::with_capacity(cells_x);
-        for cx in 0..cells_x {
-            let x0 = (cx * CELL) as i64;
-            let y0 = (cy * CELL) as i64;
-            let mut sum = 0i64;
-            let mut sum_sq = 0i64;
-            let mut edge_count = 0i64;
-            let mut flat_count = 0i64;
-            let mut noise_sum = 0i64;
-            let mut weak_count = 0i64;
-            let mut dir = [0i64; 4];
-            let mut cb_sum = 0i64;
-            let mut cb_sq = 0i64;
-            let mut cr_sum = 0i64;
-            let mut cr_sq = 0i64;
-            for y in y0..y0 + CELL as i64 {
-                for x in x0..x0 + CELL as i64 {
-                    let c = lum(x, y);
-                    sum += i64::from(c);
-                    sum_sq += i64::from(c * c);
-                    let tl = lum(x - 1, y - 1);
-                    let tc = lum(x, y - 1);
-                    let tr = lum(x + 1, y - 1);
-                    let ml = lum(x - 1, y);
-                    let mr = lum(x + 1, y);
-                    let bl = lum(x - 1, y + 1);
-                    let bc = lum(x, y + 1);
-                    let br = lum(x + 1, y + 1);
-                    let gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
-                    let gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
-                    let grad = gx.abs() + gy.abs();
-                    if grad > EDGE_GRAD {
-                        edge_count += 1;
-                        let ax = gx.abs();
-                        let ay = gy.abs();
-                        let bin = if ax >= 2 * ay {
-                            0
-                        } else if ay >= 2 * ax {
-                            1
-                        } else if (gx > 0) == (gy > 0) {
-                            2
-                        } else {
-                            3
-                        };
-                        if let Some(d) = dir.get_mut(bin) {
-                            *d += 1;
-                        }
-                    }
-                    if grad < FLAT_GRAD {
-                        flat_count += 1;
-                    }
-                    if grad < WEAK_GRAD {
-                        let box_mean = (tl + tc + tr + ml + c + mr + bl + bc + br) / 9;
-                        noise_sum += i64::from((c - box_mean).abs());
-                        weak_count += 1;
-                    }
-                    let index = y as usize * width + x as usize;
-                    let vb = i64::from(cb.get(index).copied().unwrap_or(128));
-                    let vr = i64::from(cr.get(index).copied().unwrap_or(128));
-                    cb_sum += vb;
-                    cb_sq += vb * vb;
-                    cr_sum += vr;
-                    cr_sq += vr * vr;
-                }
-            }
-            let mean = sum / n;
-            let variance = ((sum_sq / n) - mean * mean).max(0) as u32;
-            let cb_mean = cb_sum / n;
-            let cr_mean = cr_sum / n;
-            let chroma = (((cb_sq / n) - cb_mean * cb_mean).max(0)
-                + ((cr_sq / n) - cr_mean * cr_mean).max(0))
-            .min(i64::from(u16::MAX)) as u32;
-            let edge_total = dir.iter().sum::<i64>();
-            let denominator = edge_total.max(1);
-            let dir_max = dir.iter().copied().max().unwrap_or(0);
-            let mut cell = Cell {
-                class: CellClass::Texture,
-                variance,
-                edge_q8: ((edge_count * 256) / n) as u16,
-                flat_q8: ((flat_count * 256) / n) as u16,
-                noise: if weak_count > 0 {
-                    (noise_sum / weak_count) as u16
-                } else {
-                    0
-                },
-                chroma,
-                has_edges: edge_total > 0,
-                entropy_q8: entropy4_q8(&dir, edge_total),
-                dominance_q8: ((dir_max * 256) / denominator) as u16,
-                axis_q8: (((dir[0] + dir[1]) * 256) / denominator) as u16,
-            };
-            cell.class = classify(&cell);
-            cells.push(cell);
-        }
-        cells
-    };
     let cells: Vec<Cell> = match executor {
         Some(executor) => executor
             .map_ordered(cells_y, |cy| {
-                Ok::<_, core::convert::Infallible>(cell_row(cy))
+                Ok::<_, core::convert::Infallible>(compute_cell_row(width, height, cy, 0, planes))
             })
             .ok()?
             .into_iter()
             .flatten()
             .collect(),
-        None => (0..cells_y).flat_map(cell_row).collect(),
+        None => (0..cells_y)
+            .flat_map(|cy| compute_cell_row(width, height, cy, 0, planes))
+            .collect(),
     };
+    aggregate_cells(&cells)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "summary reductions are plain f64 means/quantiles narrowed to f32"
+)]
+fn aggregate_cells(cells: &[Cell]) -> Option<PreanalysisFeatures> {
+    if cells.is_empty() {
+        return None;
+    }
 
     let count = cells.len() as f64;
     let mut share = [0.0f32; 7];
-    for cell in &cells {
+    for cell in cells {
         if let Some(s) = share.get_mut(cell.class as usize) {
             *s += 1.0;
         }

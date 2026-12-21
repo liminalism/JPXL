@@ -124,16 +124,19 @@ impl AnalysisMask {
         let noise_and_coherence = !matches!(request.budget.aq_mode, crate::AqMode::Off)
             || matches!(request.epf_sharpness, crate::EpfSharpnessMode::Adaptive(_))
             || request.enable_noise;
+        // `flat_side_asymmetry_y` is read by AQ/adaptive-EPF/noise
+        // (`noise_and_coherence`) and by the extended cover's intra-8x8 edge
+        // atoms, which `RateSearchPreset::Fast` never enables (`extended_cover`
+        // is always false on Fast).
         let edge_asymmetry = noise_and_coherence
-            || !matches!(request.rate_preset, crate::RateSearchPreset::Fast)
-            || !matches!(
-                request.quantizer_choice,
-                crate::QuantizerChoiceMode::Nearest
-            )
-            || !matches!(
-                request.cover_frequency_weight,
-                crate::CoverFrequencyWeight::Flat
-            );
+            || (!matches!(request.rate_preset, crate::RateSearchPreset::Fast)
+                && (!matches!(
+                    request.quantizer_choice,
+                    crate::QuantizerChoiceMode::Nearest
+                ) || !matches!(
+                    request.cover_frequency_weight,
+                    crate::CoverFrequencyWeight::Flat
+                )));
         Self {
             edge_asymmetry,
             noise_and_coherence,

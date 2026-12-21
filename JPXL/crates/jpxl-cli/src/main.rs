@@ -1640,8 +1640,8 @@ fn cmd_encode(args: &[String]) -> u8 {
         };
     }
 
-    let image = match image_io::decode_input(&bytes, background) {
-        Ok(image) => image,
+    let decoded = match image_io::decode_input_fast(&bytes, background) {
+        Ok(decoded) => decoded,
         Err(err) => {
             fail(&format!("{input}: {err}"));
             return EXIT_ERROR;
@@ -1652,10 +1652,10 @@ fn cmd_encode(args: &[String]) -> u8 {
     drop(bytes);
 
     let (img_width, img_height, img_channels, img_bps) = (
-        image.width(),
-        image.height(),
-        image.num_channels(),
-        image.bits_per_sample(),
+        decoded.width(),
+        decoded.height(),
+        decoded.num_channels(),
+        decoded.bits_per_sample(),
     );
 
     // Exactly one lossy target: --quality (the normal contract), --bpp /
@@ -1676,7 +1676,7 @@ fn cmd_encode(args: &[String]) -> u8 {
     let encoded = if let Some(explicit) = quality {
         let score = explicit.unwrap_or_else(|| lossy_effort.default_score());
         match encode_quality(
-            image,
+            decoded,
             score,
             perceptual_metric,
             &options,
@@ -1695,6 +1695,13 @@ fn cmd_encode(args: &[String]) -> u8 {
             }
         }
     } else if let Some(gs) = global_scale {
+        let image = match decoded.into_image() {
+            Ok(img) => img,
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        };
         match encode_global_scale(image, gs, fixed_quant_lf, &options) {
             Ok((bytes, mode)) => {
                 mode_label = Some(mode);
@@ -1707,7 +1714,7 @@ fn cmd_encode(args: &[String]) -> u8 {
         }
     } else if let Some(target) = rate_target {
         match encode_lossy_to_target(
-            image,
+            decoded,
             target,
             &options,
             text_routing,
@@ -1747,6 +1754,13 @@ fn cmd_encode(args: &[String]) -> u8 {
             }
         }
     } else {
+        let image = match decoded.into_image() {
+            Ok(img) => img,
+            Err(err) => {
+                fail(&format!("{input}: {err}"));
+                return EXIT_ERROR;
+            }
+        };
         match jpxl_encode::encode(&image, &options) {
             Ok(encoded) => {
                 drop(image);
@@ -3449,17 +3463,17 @@ struct LossyOverrides {
 }
 
 fn encode_lossy_to_target(
-    image: jpxl_encode::Image,
+    decoded: image_io::DecodedInput,
     target: jpxl_encode_policy::RateTarget,
     options: &jpxl_encode::EncodeOptions,
     text_routing: bool,
     overrides: LossyOverrides,
 ) -> Result<LossyReport, String> {
-    let channels = image.num_channels();
+    let channels = decoded.num_channels();
     if !matches!(channels, 1 | 3 | 4) {
         return Err(format!(
             "lossy encoding needs greyscale, RGB, or RGBA input; this is {channels} channel(s) at {} bits",
-            image.bits_per_sample()
+            decoded.bits_per_sample()
         ));
     }
     let has_research_override = overrides.aq_mode.is_some()
@@ -3592,11 +3606,25 @@ fn encode_lossy_to_target(
             }
         };
 
-    if image.bits_per_sample() == 8 {
-        let (width, height, interleaved) = image_to_interleaved8(&image)?;
-        // Free the `3 × Vec<i32>` input planes (`12 B/px`) immediately once
-        // packed into `interleaved`, before building `PreparedFrame`.
-        drop(image);
+    if decoded.bits_per_sample() == 8 {
+        let (width, height, interleaved) = match decoded {
+            image_io::DecodedInput::Rgb8 { width, height, rgb } => (width, height, rgb),
+            image_io::DecodedInput::Gray8 {
+                width,
+                height,
+                gray,
+            } => (width, height, gray),
+            image_io::DecodedInput::Rgba8 {
+                width,
+                height,
+                rgba,
+            } => (width, height, rgba),
+            image_io::DecodedInput::Image(image) => {
+                let res = image_to_interleaved8(&image)?;
+                drop(image);
+                res
+            }
+        };
         request.bits_per_sample = 8;
         let target_bytes = target.bytes_for(width, height);
         let precheck = if channels == 3 && text_routing && !has_research_override {
@@ -3635,11 +3663,12 @@ fn encode_lossy_to_target(
                     &interleaved,
                     Some(&executor),
                 ),
-                3 => jpxl_encode_policy::PreparedFrame::from_srgb8_with(
+                3 => jpxl_encode_policy::PreparedFrame::from_srgb8_with_preanalysis(
                     width,
                     height,
                     &interleaved,
                     Some(&executor),
+                    false,
                 ),
                 4 => jpxl_encode_policy::PreparedFrame::from_rgba8_with(
                     width,
@@ -3773,6 +3802,7 @@ fn encode_lossy_to_target(
         };
     }
 
+    let image = decoded.into_image()?;
     let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(&image)?;
     drop(image);
     let mut resolved = request;
@@ -3788,12 +3818,13 @@ fn encode_lossy_to_target(
             bits_per_sample,
             Some(&executor),
         ),
-        3 => jpxl_encode_policy::PreparedFrame::from_srgb16_with(
+        3 => jpxl_encode_policy::PreparedFrame::from_srgb16_with_preanalysis(
             width,
             height,
             &interleaved,
             bits_per_sample,
             Some(&executor),
+            false,
         ),
         4 => jpxl_encode_policy::PreparedFrame::from_rgba16_with(
             width,
@@ -4005,7 +4036,7 @@ fn image_to_interleaved16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, 
 /// `fallback` is [`jpxl::QualityFallback::Refuse`], this returns `Err` and
 /// the caller writes nothing.
 fn encode_quality(
-    image: jpxl_encode::Image,
+    decoded: image_io::DecodedInput,
     score: f64,
     metric: jpxl_encode_policy::request::PerceptualMetric,
     options: &jpxl_encode::EncodeOptions,
@@ -4013,7 +4044,6 @@ fn encode_quality(
     fallback: jpxl::QualityFallback,
     text_routing: bool,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let channels = image.num_channels();
     let builder = jpxl::Encoder::new()
         .with_resources(options.resources)
         .with_container(options.container)
@@ -4034,23 +4064,41 @@ fn encode_quality(
         jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2 => "ssimulacra2",
         jpxl_encode_policy::request::PerceptualMetric::Hybrid => "hybrid",
     };
-    let result = if image.bits_per_sample() == 8 {
-        let (width, height, samples) = image_to_interleaved8(&image)?;
-        drop(image);
-        match channels {
-            1 => encoder.encode_gray8_reported(width, height, &samples),
-            3 => encoder.encode_rgb8_owned_reported(width, height, samples),
-            4 => encoder.encode_rgba8_reported(width, height, &samples),
-            _ => unreachable!(),
+    let result = match decoded {
+        image_io::DecodedInput::Gray8 {
+            width,
+            height,
+            gray,
+        } => encoder.encode_gray8_reported(width, height, &gray),
+        image_io::DecodedInput::Rgb8 { width, height, rgb } => {
+            encoder.encode_rgb8_owned_reported(width, height, rgb)
         }
-    } else {
-        let (width, height, bits_per_sample, samples) = image_to_interleaved16(&image)?;
-        drop(image);
-        match channels {
-            1 => encoder.encode_gray16_reported(width, height, bits_per_sample, &samples),
-            3 => encoder.encode_rgb16_reported(width, height, bits_per_sample, &samples),
-            4 => encoder.encode_rgba16_reported(width, height, bits_per_sample, &samples),
-            _ => unreachable!(),
+        image_io::DecodedInput::Rgba8 {
+            width,
+            height,
+            rgba,
+        } => encoder.encode_rgba8_reported(width, height, &rgba),
+        image_io::DecodedInput::Image(image) => {
+            let channels = image.num_channels();
+            if image.bits_per_sample() == 8 {
+                let (width, height, samples) = image_to_interleaved8(&image)?;
+                drop(image);
+                match channels {
+                    1 => encoder.encode_gray8_reported(width, height, &samples),
+                    3 => encoder.encode_rgb8_owned_reported(width, height, samples),
+                    4 => encoder.encode_rgba8_reported(width, height, &samples),
+                    _ => unreachable!(),
+                }
+            } else {
+                let (width, height, bits_per_sample, samples) = image_to_interleaved16(&image)?;
+                drop(image);
+                match channels {
+                    1 => encoder.encode_gray16_reported(width, height, bits_per_sample, &samples),
+                    3 => encoder.encode_rgb16_reported(width, height, bits_per_sample, &samples),
+                    4 => encoder.encode_rgba16_reported(width, height, bits_per_sample, &samples),
+                    _ => unreachable!(),
+                }
+            }
         }
     };
     match result {
@@ -4224,6 +4272,11 @@ fn parse_sample_budget(s: &str) -> Option<u64> {
 
 fn load_rgb8_ppm(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
     let bytes = std::fs::read(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    if let Ok(image_io::DecodedInput::Rgb8 { width, height, rgb }) =
+        image_io::decode_input_fast(&bytes, None)
+    {
+        return Ok((width, height, rgb));
+    }
     let image = decode_netpbm(&bytes)?;
     if image.num_channels() != 3 || image.bits_per_sample() != 8 {
         return Err("bench --input requires 8-bit RGB (P6 maxval 255)".to_owned());

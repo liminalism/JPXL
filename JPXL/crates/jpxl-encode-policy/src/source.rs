@@ -281,6 +281,23 @@ impl PreparedFrame {
         rgb: &[u8],
         executor: Option<&jpxl_encode::EncodeExecutor>,
     ) -> Result<Self> {
+        Self::from_srgb8_with_preanalysis(width, height, rgb, executor, true)
+    }
+
+    /// [`Self::from_srgb8_with`], allowing callers that never read
+    /// [`Self::preanalysis`] (such as target-rate and fixed-quantizer paths)
+    /// to skip the 32×32 preanalysis pass cleanly.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_srgb8_with`].
+    pub fn from_srgb8_with_preanalysis(
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+        compute_preanalysis: bool,
+    ) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(PolicyError::Unsupported {
                 what: "a zero frame dimension",
@@ -363,9 +380,13 @@ impl PreparedFrame {
             }
             _ => convert_band(rgb, &mut r, &mut g, &mut b),
         };
-        let preanalysis = match executor {
-            Some(exec) => crate::preanalysis_srgb8_with(width, height, rgb, exec),
-            None => crate::preanalysis_srgb8(width, height, rgb),
+        let preanalysis = if compute_preanalysis {
+            match executor {
+                Some(exec) => crate::preanalysis_srgb8_with(width, height, rgb, exec),
+                None => crate::preanalysis_srgb8(width, height, rgb),
+            }
+        } else {
+            None
         };
         Ok(Self::from_xyb_planes(width, height, r, g, b, grayscale)?.with_preanalysis(preanalysis))
     }
@@ -414,6 +435,23 @@ impl PreparedFrame {
         rgb: &[u16],
         bits_per_sample: u32,
         executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Result<Self> {
+        Self::from_srgb16_with_preanalysis(width, height, rgb, bits_per_sample, executor, true)
+    }
+
+    /// [`Self::from_srgb16_with`], allowing callers that never read
+    /// [`Self::preanalysis`] to skip the 32×32 preanalysis pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_srgb16_with`].
+    pub fn from_srgb16_with_preanalysis(
+        width: u32,
+        height: u32,
+        rgb: &[u16],
+        bits_per_sample: u32,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+        compute_preanalysis: bool,
     ) -> Result<Self> {
         if width == 0 || height == 0 {
             return Err(PolicyError::Unsupported {
@@ -514,9 +552,15 @@ impl PreparedFrame {
             }
             _ => convert_band(rgb, &mut r, &mut g, &mut b),
         };
-        let preanalysis = match executor {
-            Some(exec) => crate::preanalysis_srgb16_with(width, height, rgb, bits_per_sample, exec),
-            None => crate::preanalysis_srgb16(width, height, rgb, bits_per_sample),
+        let preanalysis = if compute_preanalysis {
+            match executor {
+                Some(exec) => {
+                    crate::preanalysis_srgb16_with(width, height, rgb, bits_per_sample, exec)
+                }
+                None => crate::preanalysis_srgb16(width, height, rgb, bits_per_sample),
+            }
+        } else {
+            None
         };
         Ok(Self::from_xyb_planes(width, height, r, g, b, grayscale)?.with_preanalysis(preanalysis))
     }

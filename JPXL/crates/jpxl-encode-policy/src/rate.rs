@@ -2014,12 +2014,51 @@ fn search_frame_two_anchor(
         let mut selected = None;
         for attempt in 0..MAX_ANCHOR_CORRECTIONS {
             let correction_rung = match last {
-                None => two_anchor_correction_rung(
-                    (first_quantizer.rung, first_size.total),
-                    (second_quantizer.rung, second_size.total),
-                    previous,
-                    correction_target,
-                ),
+                None => {
+                    // Prefer the local secant slope between `previous` (the
+                    // first exact finalist) and the nearer of the two anchors
+                    // whenever it yields a sane positive slope; this avoids
+                    // overshooting when the first anchor sits far away on a
+                    // curved log-log R-D knee (e.g. `nat_cafe` at 1 bpp).
+                    let first = (first_quantizer.rung, first_size.total);
+                    let second = (second_quantizer.rung, second_size.total);
+                    let prev_x = ln_scale(previous.0);
+                    let nearest = if (ln_scale(second.0) - prev_x).abs()
+                        <= (ln_scale(first.0) - prev_x).abs()
+                    {
+                        second
+                    } else {
+                        first
+                    };
+                    let use_local_secant = request.rate_preset == RateSearchPreset::Fast
+                        || first_size.total <= target_bytes.saturating_mul(18) / 10;
+                    let local_secant = if use_local_secant && nearest.0 != previous.0 {
+                        let ((lo_r, lo_b), (hi_r, hi_b)) = if nearest.0 < previous.0 {
+                            (nearest, previous)
+                        } else {
+                            (previous, nearest)
+                        };
+                        if lo_b > 0 && hi_b > lo_b {
+                            let s = LocalModel::through(
+                                (ln_scale(lo_r), ln_bytes(lo_b)),
+                                (ln_scale(hi_r), ln_bytes(hi_b)),
+                            )
+                            .slope;
+                            if (0.2..=3.0).contains(&s) {
+                                target_rung_from_slope(previous, correction_target, s)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    local_secant.or_else(|| {
+                        two_anchor_correction_rung(first, second, previous, correction_target)
+                    })
+                }
                 Some(exact) => {
                     two_anchor_correction_rung(exact, previous, exact, correction_target)
                 }
