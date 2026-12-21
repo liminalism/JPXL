@@ -485,10 +485,94 @@ impl LfQuantPlanes {
     }
 }
 
+/// Sentinel inside a compact `i16` HF coefficient arena indicating the true
+/// `i32` value sits in the sparse `overflow` table (empty on 99.9%+ of blocks).
+pub const COMPACT_OVERFLOW_SENTINEL: i16 = i16::MIN;
+
+/// Read-only view of one channel's quantized HF coefficients, supporting both
+/// wide `i32` storage and compact `i16 + sparse overflow` arenas (half RAM).
+#[derive(Debug, Clone, Copy)]
+pub enum CoeffSlice<'a> {
+    /// Wide `i32` slice (`Owned` or `Shared`).
+    Wide(&'a [i32]),
+    /// Compact `i16` slice (`6 B/px` across 3 channels instead of `12 B/px`)
+    /// with a sorted `(arena_index, value)` overflow table for values outside
+    /// `i16::MIN + 1..=i16::MAX`.
+    Compact {
+        /// This channel's `i16` coefficients.
+        values: &'a [i16],
+        /// Sorted by arena index for entries where `values[i] == i16::MIN`.
+        overflow: &'a [(u32, i32)],
+        /// Starting offset of `values` inside the backing arena.
+        start: usize,
+    },
+}
+
+impl CoeffSlice<'_> {
+    /// Number of coefficients in this channel.
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Wide(s) => s.len(),
+            Self::Compact { values, .. } => values.len(),
+        }
+    }
+
+    /// Whether this channel is empty.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the coefficient at `index`, resolving any sparse overflow.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<i32> {
+        match self {
+            Self::Wide(s) => s.get(index).copied(),
+            Self::Compact {
+                values,
+                overflow,
+                start,
+            } => {
+                let raw = *values.get(index)?;
+                if raw != COMPACT_OVERFLOW_SENTINEL {
+                    Some(i32::from(raw))
+                } else {
+                    let key = u32::try_from(start.saturating_add(index)).unwrap_or(u32::MAX);
+                    overflow
+                        .binary_search_by_key(&key, |&(idx, _)| idx)
+                        .ok()
+                        .and_then(|pos| overflow.get(pos).map(|&(_, v)| v))
+                        .or(Some(i32::from(COMPACT_OVERFLOW_SENTINEL)))
+                }
+            }
+        }
+    }
+
+    /// Copies the channel into a wide `Vec<i32>`.
+    #[must_use]
+    pub fn to_vec(self) -> Vec<i32> {
+        match self {
+            Self::Wide(s) => s.to_vec(),
+            Self::Compact { values, .. } => {
+                let mut out = Vec::with_capacity(values.len());
+                for i in 0..values.len() {
+                    out.push(self.get(i).unwrap_or(0));
+                }
+                out
+            }
+        }
+    }
+}
+
 /// Storage for one channel of a varblock's coefficients.
 ///
 /// Opt-V arenas: many varblocks share one [`Arc`] group buffer via
-/// [`Shared`](ChannelStorage::Shared); simple constructors still own a box.
+/// [`Shared`](ChannelStorage::Shared) or [`Compact`](ChannelStorage::Compact);
+/// simple constructors still own a box.
 #[derive(Debug, Clone)]
 enum ChannelStorage {
     Owned(Box<[i32]>),
@@ -497,20 +581,53 @@ enum ChannelStorage {
         start: usize,
         len: usize,
     },
+    Compact {
+        arena: std::sync::Arc<[i16]>,
+        overflow: std::sync::Arc<[(u32, i32)]>,
+        start: usize,
+        len: usize,
+    },
 }
 
 impl ChannelStorage {
-    fn as_slice(&self) -> &[i32] {
+    fn as_wide_slice(&self) -> Option<&[i32]> {
         match self {
-            Self::Owned(b) => b,
-            Self::Shared { arena, start, len } => arena.get(*start..*start + *len).unwrap_or(&[]),
+            Self::Owned(b) => Some(b),
+            Self::Shared { arena, start, len } => {
+                Some(arena.get(*start..*start + *len).unwrap_or(&[]))
+            }
+            Self::Compact { .. } => None,
+        }
+    }
+
+    fn as_coeffs(&self) -> CoeffSlice<'_> {
+        match self {
+            Self::Owned(b) => CoeffSlice::Wide(b),
+            Self::Shared { arena, start, len } => {
+                CoeffSlice::Wide(arena.get(*start..*start + *len).unwrap_or(&[]))
+            }
+            Self::Compact {
+                arena,
+                overflow,
+                start,
+                len,
+            } => CoeffSlice::Compact {
+                values: arena.get(*start..*start + *len).unwrap_or(&[]),
+                overflow,
+                start: *start,
+            },
         }
     }
 }
 
 impl PartialEq for ChannelStorage {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        let a = self.as_coeffs();
+        let b = other.as_coeffs();
+        if a.len() != b.len() {
+            return false;
+        }
+        (0..a.len()).all(|i| a.get(i) == b.get(i))
     }
 }
 
@@ -605,10 +722,66 @@ impl VarblockCoefficients {
         Ok(Self { channels })
     }
 
-    /// One channel's coefficients, `c` in `0..3`.
+    /// Three channels sliced from a compact `i16` group-scoped coefficient
+    /// arena with a sorted `(arena_index, value)` overflow table for any
+    /// coefficient outside `i16::MIN + 1..=i16::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError::ShapeMismatch`] if any range is out of bounds for `arena`.
+    pub fn from_compact_arena(
+        transform: TransformType,
+        arena: std::sync::Arc<[i16]>,
+        overflow: std::sync::Arc<[(u32, i32)]>,
+        starts: [usize; NUM_CHANNELS],
+    ) -> PlanResult<Self> {
+        let expected = transform.num_blocks() * 64;
+        let mut channels = [
+            ChannelStorage::Owned(Box::new([])),
+            ChannelStorage::Owned(Box::new([])),
+            ChannelStorage::Owned(Box::new([])),
+        ];
+        for (i, start) in starts.into_iter().enumerate() {
+            let end = start.checked_add(expected).ok_or_else(|| {
+                PlanError::shape(
+                    "varblock coefficient arena range",
+                    "I.3.2",
+                    expected as u64,
+                    0,
+                )
+            })?;
+            if end > arena.len() {
+                return Err(PlanError::shape(
+                    "varblock coefficient arena range",
+                    "I.3.2",
+                    expected as u64,
+                    arena.len() as u64,
+                ));
+            }
+            if let Some(slot) = channels.get_mut(i) {
+                *slot = ChannelStorage::Compact {
+                    arena: std::sync::Arc::clone(&arena),
+                    overflow: std::sync::Arc::clone(&overflow),
+                    start,
+                    len: expected,
+                };
+            }
+        }
+        Ok(Self { channels })
+    }
+
+    /// One channel's wide `i32` slice, `c` in `0..3` (`None` for compact `i16`
+    /// arena storage; prefer [`Self::channel_coeffs`]).
     #[must_use]
     pub fn channel(&self, c: usize) -> Option<&[i32]> {
-        self.channels.get(c).map(ChannelStorage::as_slice)
+        self.channels.get(c).and_then(ChannelStorage::as_wide_slice)
+    }
+
+    /// One channel's coefficients (wide or compact `i16 + overflow`), `c` in `0..3`.
+    #[must_use]
+    #[inline]
+    pub fn channel_coeffs(&self, c: usize) -> Option<CoeffSlice<'_>> {
+        self.channels.get(c).map(ChannelStorage::as_coeffs)
     }
 }
 
@@ -1202,5 +1375,75 @@ mod tests {
         ));
         // The bound `OrderSet::with_order` checks an Order ID against.
         assert_eq!(jpxl_core::varblock::NUM_ORDER_IDS, 13);
+    }
+
+    #[test]
+    fn compact_arena_roundtrips_normal_and_overflow_coefficients() {
+        let mut expected = [vec![0i32; 64], vec![0i32; 64], vec![0i32; 64]];
+        if let Some(ch0) = expected.get_mut(0) {
+            if let Some(slot) = ch0.get_mut(1) {
+                *slot = i32::from(i16::MAX);
+            }
+            if let Some(slot) = ch0.get_mut(2) {
+                *slot = i32::from(i16::MIN) + 1;
+            }
+            if let Some(slot) = ch0.get_mut(3) {
+                *slot = i32::from(i16::MIN);
+            }
+        }
+        if let Some(ch1) = expected.get_mut(1) {
+            if let Some(slot) = ch1.get_mut(0) {
+                *slot = 100_000;
+            }
+            if let Some(slot) = ch1.get_mut(17) {
+                *slot = -250_000;
+            }
+            if let Some(slot) = ch1.get_mut(63) {
+                *slot = i32::MAX;
+            }
+        }
+        if let Some(ch2) = expected.get_mut(2) {
+            if let Some(slot) = ch2.get_mut(5) {
+                *slot = i32::MIN;
+            }
+            if let Some(slot) = ch2.get_mut(10) {
+                *slot = -42;
+            }
+        }
+
+        let mut arena_vec = vec![0i16; 192];
+        let mut overflow_vec = Vec::new();
+        for (c, ch) in expected.iter().enumerate() {
+            let base = c * 64;
+            for (i, &val) in ch.iter().enumerate() {
+                let idx = base + i;
+                if let Some(dst) = arena_vec.get_mut(idx) {
+                    if val > i32::from(COMPACT_OVERFLOW_SENTINEL) && val <= i32::from(i16::MAX) {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            *dst = val as i16;
+                        }
+                    } else {
+                        *dst = COMPACT_OVERFLOW_SENTINEL;
+                        overflow_vec.push((u32::try_from(idx).unwrap_or(u32::MAX), val));
+                    }
+                }
+            }
+        }
+
+        let compact = VarblockCoefficients::from_compact_arena(
+            TransformType::Dct8x8,
+            arena_vec.into(),
+            overflow_vec.into(),
+            [0, 64, 128],
+        )
+        .expect("compact arena construction");
+        let wide = VarblockCoefficients::new(TransformType::Dct8x8, expected.clone())
+            .expect("wide construction");
+        assert_eq!(compact, wide);
+        for (c, ch) in expected.iter().enumerate() {
+            let slice = compact.channel_coeffs(c).expect("channel slice");
+            assert_eq!(slice.to_vec(), *ch);
+        }
     }
 }

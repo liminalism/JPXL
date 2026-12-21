@@ -1555,6 +1555,10 @@ fn search_frame_fresh_rescue(
     prior_feasible: Option<(QuantizerChoice, ValidatedEmissionPlan, Emission)>,
 ) -> Result<RateOutcome> {
     prepared.stats.fresh_structure_rescues = 1;
+    // Drop the stale anchor's forward cache before building a fresh cover so
+    // `fwd_cache` stays bounded at one cover (`12 B/px`) instead of retaining
+    // both covers simultaneously during rescue.
+    prepared.fwd_cache.clear();
     let mut fresh_anchor = None;
     let rescue_quantizer = QuantizerChoice::at(seed, request.quant_lf)?;
     let rescue_plan = prepared.plan_anchor(

@@ -391,7 +391,7 @@ pub fn walk_pass_group_sliced(
         for &channel in &CHANNEL_WALK_ORDER {
             let block_ctx =
                 block_context(walk.block_context, channel, order_id, vb.hf_mul, vb.qdc)?;
-            let coefficients = vb.coefficients.channel(channel).ok_or_else(|| {
+            let coefficients = vb.coefficients.channel_coeffs(channel).ok_or_else(|| {
                 PlanError::out_of_range("coefficient channel", "I.4", channel as i64)
             })?;
             if coefficients.len() != size {
@@ -416,7 +416,7 @@ pub fn walk_pass_group_sliced(
             let mut last_nonzero: Option<usize> = None;
             for k in num_blocks..size {
                 let cell = order.get(k).copied().unwrap_or(0) as usize;
-                let value = slice.slice_coeff(coefficients.get(cell).copied().unwrap_or(0));
+                let value = slice.slice_coeff(coefficients.get(cell).unwrap_or(0));
                 if value != 0 {
                     non_zeros += 1;
                     last_nonzero = Some(k);
@@ -448,7 +448,7 @@ pub fn walk_pass_group_sliced(
                     coefficient_context(block_ctx, nb_block_ctx, k, remaining, num_blocks, prev)?
                         + walk.offset;
                 let cell = order.get(k).copied().unwrap_or(0) as usize;
-                let value = slice.slice_coeff(coefficients.get(cell).copied().unwrap_or(0));
+                let value = slice.slice_coeff(coefficients.get(cell).unwrap_or(0));
                 sink.coefficient(pre_context(ctx)?, pack_signed(value));
                 if value != 0 {
                     remaining -= 1;

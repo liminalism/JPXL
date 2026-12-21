@@ -739,11 +739,12 @@ fn group_mass_score(
             continue;
         };
         for channel in 0..3usize {
-            if let Some(values) = coeff.channel(channel) {
+            if let Some(values) = coeff.channel_coeffs(channel) {
                 let skip = values.len() / 64;
                 active_cells =
                     active_cells.saturating_add(u64::try_from(values.len() - skip).unwrap_or(0));
-                for &v in values.iter().skip(skip) {
+                for idx in skip..values.len() {
+                    let v = values.get(idx).unwrap_or(0);
                     mass = mass.saturating_add(u64::from(v.unsigned_abs()));
                 }
             }
@@ -1407,7 +1408,7 @@ pub(crate) fn candidate_orders(
                 *total += u64::try_from(natural.len() - skip).unwrap_or(0);
             }
             for channel in 0..3usize {
-                let Some(values) = coeff.channel(channel) else {
+                let Some(values) = coeff.channel_coeffs(channel) else {
                     continue;
                 };
                 let Some(slots) = counts.get_mut(order_id).and_then(|c| c.get_mut(channel)) else {
@@ -1416,7 +1417,6 @@ pub(crate) fn candidate_orders(
                 for (position, &cell) in natural.iter().enumerate().skip(skip) {
                     let nonzero = values
                         .get(usize::try_from(cell).unwrap_or(usize::MAX))
-                        .copied()
                         .unwrap_or(0)
                         != 0;
                     if nonzero && let Some(slot) = slots.get_mut(position) {

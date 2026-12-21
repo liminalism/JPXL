@@ -262,6 +262,95 @@ fn horizontal_band_avx2(
     horizontal_band_impl(input, out_band, width, padded_t, padded);
 }
 
+/// Fused horizontal pass for a plane `x` and its per-sample square `x * x`.
+///
+/// Reads `in_band` once into the L2-resident lane-interleaved padded buffer,
+/// runs the horizontal recursion for `x`, squares the padded buffer in place
+/// (producing the exact same `f32` `v * v` samples as
+/// `BlurInput::Product(in_band, in_band)`), and runs the recursion for `x * x`.
+/// Bit-identical to calling [`horizontal_band`] twice.
+pub(crate) fn horizontal_band_plane_and_square(
+    in_band: &[f32],
+    out_plane: &mut [f32],
+    out_sq: &mut [f32],
+    width: usize,
+) {
+    HORIZ_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (padded_t, padded) = &mut *guard;
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_avx2() {
+            // SAFETY: `horizontal_band_plane_and_square_avx2` only requires
+            // AVX2+FMA, which `has_avx2` has just confirmed.
+            #[allow(unsafe_code)]
+            unsafe {
+                horizontal_band_plane_and_square_avx2(
+                    in_band, out_plane, out_sq, width, padded_t, padded,
+                );
+            }
+            return;
+        }
+        horizontal_band_plane_and_square_impl(in_band, out_plane, out_sq, width, padded_t, padded);
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn horizontal_band_plane_and_square_avx2(
+    in_band: &[f32],
+    out_plane: &mut [f32],
+    out_sq: &mut [f32],
+    width: usize,
+    padded_t: &mut Vec<f32>,
+    padded: &mut Vec<f32>,
+) {
+    horizontal_band_plane_and_square_impl(in_band, out_plane, out_sq, width, padded_t, padded);
+}
+
+#[inline(always)]
+fn horizontal_band_plane_and_square_impl(
+    in_band: &[f32],
+    out_plane: &mut [f32],
+    out_sq: &mut [f32],
+    width: usize,
+    padded_t: &mut Vec<f32>,
+    padded: &mut Vec<f32>,
+) {
+    if width == 0 {
+        return;
+    }
+    let group = width * ROW_LANES;
+    let mut ins = in_band.chunks_exact(group);
+    let mut outs_p = out_plane.chunks_exact_mut(group);
+    let mut outs_s = out_sq.chunks_exact_mut(group);
+    for ((rows_in, rows_out_p), rows_out_s) in
+        ins.by_ref().zip(outs_p.by_ref()).zip(outs_s.by_ref())
+    {
+        build_padded_lanes(BlurInput::Plane(rows_in), width, padded_t);
+        horizontal_padded_lanes(rows_out_p, width, padded_t);
+        if let Some(body) = padded_t.get_mut(LEFT_PAD * ROW_LANES..(LEFT_PAD + width) * ROW_LANES) {
+            for v in body {
+                *v *= *v;
+            }
+        }
+        horizontal_padded_lanes(rows_out_s, width, padded_t);
+    }
+    for ((row_in, row_out_p), row_out_s) in ins
+        .remainder()
+        .chunks_exact(width)
+        .zip(outs_p.into_remainder().chunks_exact_mut(width))
+        .zip(outs_s.into_remainder().chunks_exact_mut(width))
+    {
+        horizontal_row(row_in, row_out_p, padded);
+        if let Some(body) = padded.get_mut(LEFT_PAD..LEFT_PAD + width) {
+            for v in body {
+                *v *= *v;
+            }
+        }
+        horizontal_padded(row_out_s, padded);
+    }
+}
+
 #[inline(always)]
 fn horizontal_band_impl(
     input: BlurInput<'_>,
@@ -525,40 +614,37 @@ impl DisjointColumns {
 }
 
 /// The two-pole recursion state of one strip, held per pole across the columns
-/// (structure-of-arrays). Each pole's per-column update is then an independent
-/// lane, so the compiler vectorises the column loop. `prev[k]`/`prev2[k]` are
-/// the two previous outputs of pole `k` for every column.
+/// (structure-of-arrays) in inline fixed arrays (`STRIP = 64`, 3 KiB total).
+/// Each pole's per-column update is an independent lane so the compiler
+/// vectorises the column loop with zero heap indirections.
 #[derive(Debug)]
 pub(crate) struct StripState {
-    prev: [Vec<f64>; 3],
-    prev2: [Vec<f64>; 3],
-    /// `f64::from(top + bottom)` for the current row, one per column.
-    sum: Vec<f64>,
-    /// The summed three-pole output for the current row, one per column.
-    acc: Vec<f64>,
+    prev: [[f64; STRIP]; 3],
+    prev2: [[f64; STRIP]; 3],
+    cols: usize,
 }
 
 impl StripState {
     pub(crate) fn new(cols: usize) -> Self {
+        debug_assert!(cols <= STRIP);
         Self {
-            prev: [vec![0.0; cols], vec![0.0; cols], vec![0.0; cols]],
-            prev2: [vec![0.0; cols], vec![0.0; cols], vec![0.0; cols]],
-            sum: vec![0.0; cols],
-            acc: vec![0.0; cols],
+            prev: [[0.0; STRIP]; 3],
+            prev2: [[0.0; STRIP]; 3],
+            cols: cols.min(STRIP),
         }
     }
 
     /// Returns the state to the all-zero start over `cols` columns, exactly
     /// as [`Self::new`] builds it.
     pub(crate) fn reset(&mut self, cols: usize) {
+        debug_assert!(cols <= STRIP);
+        let cols = cols.min(STRIP);
+        self.cols = cols;
         for lane in self.prev.iter_mut().chain(self.prev2.iter_mut()) {
-            lane.clear();
-            lane.resize(cols, 0.0);
+            if let Some(active) = lane.get_mut(..cols) {
+                active.fill(0.0);
+            }
         }
-        self.sum.clear();
-        self.sum.resize(cols, 0.0);
-        self.acc.clear();
-        self.acc.resize(cols, 0.0);
     }
 }
 
@@ -603,20 +689,32 @@ pub(crate) fn vertical_row(
     state: &mut StripState,
     out: Option<&mut [f32]>,
 ) {
-    let StripState {
-        prev,
-        prev2,
-        sum,
-        acc,
-    } = state;
+    let cols = state.cols.min(top.len()).min(bottom.len());
+    let mut sum_buf = [0.0f64; STRIP];
+    let mut acc_buf = [0.0f64; STRIP];
+    let Some(sum) = sum_buf.get_mut(..cols) else {
+        return;
+    };
+    let Some(acc) = acc_buf.get_mut(..cols) else {
+        return;
+    };
     for ((&t, &b), s) in top.iter().zip(bottom).zip(sum.iter_mut()) {
         *s = f64::from(t + b);
     }
-    let [p1, p3, p5] = prev;
-    let [q1, q3, q5] = prev2;
-    pole_step(sum, p1, q1, acc, MUL_IN[0], MUL_PREV[0], true);
-    pole_step(sum, p3, q3, acc, MUL_IN[1], MUL_PREV[1], false);
-    pole_step(sum, p5, q5, acc, MUL_IN[2], MUL_PREV[2], false);
+    let [p1, p3, p5] = &mut state.prev;
+    let [q1, q3, q5] = &mut state.prev2;
+    if let (Some(p1), Some(q1), Some(p3), Some(q3), Some(p5), Some(q5)) = (
+        p1.get_mut(..cols),
+        q1.get_mut(..cols),
+        p3.get_mut(..cols),
+        q3.get_mut(..cols),
+        p5.get_mut(..cols),
+        q5.get_mut(..cols),
+    ) {
+        pole_step(sum, p1, q1, acc, MUL_IN[0], MUL_PREV[0], true);
+        pole_step(sum, p3, q3, acc, MUL_IN[1], MUL_PREV[1], false);
+        pole_step(sum, p5, q5, acc, MUL_IN[2], MUL_PREV[2], false);
+    }
     if let Some(out) = out {
         for (&a, o) in acc.iter().zip(out.iter_mut()) {
             *o = a as f32;
@@ -818,6 +916,26 @@ mod tests {
         let mut fused = vec![0.0f32; w * h];
         Blur::new().blur_product_plane(&a, &b, &mut fused, w, h, &SerialExecutor);
         assert_eq!(fused, materialised);
+    }
+
+    #[test]
+    fn fused_plane_and_square_matches_separate_horizontal_bands() {
+        let w = 53usize;
+        for h in 1..=(2 * ROW_LANES + 1) {
+            let a: Vec<f32> = (0..w * h)
+                .map(|i| ((i * 131 + 17) % 89) as f32 / 89.0)
+                .collect();
+            let mut ref_p = vec![0.0f32; w * h];
+            let mut ref_s = vec![0.0f32; w * h];
+            horizontal_band(BlurInput::Plane(&a), &mut ref_p, w);
+            horizontal_band(BlurInput::Product(&a, &a), &mut ref_s, w);
+
+            let mut fused_p = vec![0.0f32; w * h];
+            let mut fused_s = vec![0.0f32; w * h];
+            horizontal_band_plane_and_square(&a, &mut fused_p, &mut fused_s, w);
+            assert_eq!(fused_p, ref_p, "plane height {h}");
+            assert_eq!(fused_s, ref_s, "square height {h}");
+        }
     }
 }
 

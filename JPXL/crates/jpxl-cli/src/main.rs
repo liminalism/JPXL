@@ -1600,6 +1600,16 @@ fn cmd_encode(args: &[String]) -> u8 {
             return EXIT_ERROR;
         }
     };
+    // Release the raw encoded input file (`46–102 MiB` for 15–34 MP PPMs)
+    // before constructing the encoder's planar working frames.
+    drop(bytes);
+
+    let (img_width, img_height, img_channels, img_bps) = (
+        image.width(),
+        image.height(),
+        image.num_channels(),
+        image.bits_per_sample(),
+    );
 
     // Exactly one lossy target: --quality (the normal contract), --bpp /
     // --target-bytes (a size), or --global-scale (a pinned quantizer).
@@ -1619,7 +1629,7 @@ fn cmd_encode(args: &[String]) -> u8 {
     let encoded = if let Some(explicit) = quality {
         let score = explicit.unwrap_or_else(|| lossy_effort.default_score());
         match encode_quality(
-            &image,
+            image,
             score,
             perceptual_metric,
             &options,
@@ -1638,7 +1648,7 @@ fn cmd_encode(args: &[String]) -> u8 {
             }
         }
     } else if let Some(gs) = global_scale {
-        match encode_global_scale(&image, gs, fixed_quant_lf, &options) {
+        match encode_global_scale(image, gs, fixed_quant_lf, &options) {
             Ok((bytes, mode)) => {
                 mode_label = Some(mode);
                 bytes
@@ -1650,7 +1660,7 @@ fn cmd_encode(args: &[String]) -> u8 {
         }
     } else if let Some(target) = rate_target {
         match encode_lossy_to_target(
-            &image,
+            image,
             target,
             &options,
             text_routing,
@@ -1675,9 +1685,9 @@ fn cmd_encode(args: &[String]) -> u8 {
                 rate_preset,
             },
         ) {
-            Ok(report) => {
-                let bytes =
-                    wrap_for_output(report.codestream.clone(), image.bits_per_sample(), &options);
+            Ok(mut report) => {
+                let codestream = std::mem::take(&mut report.codestream);
+                let bytes = wrap_for_output(codestream, img_bps, &options);
                 lossy = Some(report);
                 bytes
             }
@@ -1688,7 +1698,10 @@ fn cmd_encode(args: &[String]) -> u8 {
         }
     } else {
         match jpxl_encode::encode(&image, &options) {
-            Ok(encoded) => encoded,
+            Ok(encoded) => {
+                drop(image);
+                encoded
+            }
             Err(err) => {
                 fail(&format!("{input}: {err}"));
                 return EXIT_ERROR;
@@ -1711,10 +1724,10 @@ fn cmd_encode(args: &[String]) -> u8 {
                 output,
                 &format!(
                     "{output}: {}x{}, {} channel(s), {} bits per sample, {mode}, {} bytes",
-                    image.width(),
-                    image.height(),
-                    image.num_channels(),
-                    image.bits_per_sample(),
+                    img_width,
+                    img_height,
+                    img_channels,
+                    img_bps,
                     encoded.len()
                 ),
             );
@@ -3383,7 +3396,7 @@ struct LossyOverrides {
 }
 
 fn encode_lossy_to_target(
-    image: &jpxl_encode::Image,
+    image: jpxl_encode::Image,
     target: jpxl_encode_policy::RateTarget,
     options: &jpxl_encode::EncodeOptions,
     text_routing: bool,
@@ -3513,7 +3526,10 @@ fn encode_lossy_to_target(
         };
 
     if image.bits_per_sample() == 8 {
-        let (width, height, interleaved) = image_to_interleaved8(image)?;
+        let (width, height, interleaved) = image_to_interleaved8(&image)?;
+        // Free the `3 × Vec<i32>` input planes (`12 B/px`) immediately once
+        // packed into `interleaved`, before building `PreparedFrame`.
+        drop(image);
         request.bits_per_sample = 8;
         let target_bytes = target.bytes_for(width, height);
         let precheck = if channels == 3 && text_routing && !has_research_override {
@@ -3534,6 +3550,69 @@ fn encode_lossy_to_target(
                 target_bytes,
                 jpxl_encode_policy::RateProbeStats::default(),
             ));
+        }
+
+        if matches!(precheck, jpxl::RateTextPrecheck::Skip) {
+            // Without a deferred palette comparison, `interleaved` is no
+            // longer needed once XYB planes are prepared; drop it before the
+            // rate search allocates forward caches and quantized arenas.
+            let mut resolved = request;
+            resolved.bits_per_sample = 8;
+            resolved.b_qm_scale = request.effective_b_qm_scale();
+            resolved.x_qm_scale = request.effective_x_qm_scale();
+            let executor = resolved.resources.executor();
+            let raw_frame = match channels {
+                1 => jpxl_encode_policy::PreparedFrame::from_gray8_with(
+                    width,
+                    height,
+                    &interleaved,
+                    Some(&executor),
+                ),
+                3 => jpxl_encode_policy::PreparedFrame::from_srgb8_with(
+                    width,
+                    height,
+                    &interleaved,
+                    Some(&executor),
+                ),
+                4 => jpxl_encode_policy::PreparedFrame::from_rgba8_with(
+                    width,
+                    height,
+                    &interleaved,
+                    false,
+                    Some(&executor),
+                ),
+                _ => unreachable!(),
+            };
+            drop(interleaved);
+            let outcome = raw_frame
+                .and_then(|raw| jpxl_encode_policy::preprocess_frame_owned(raw, &resolved))
+                .and_then(|frame| {
+                    let atlas = jpxl_encode_policy::AnalysisAtlas::analyze_for_request_with(
+                        &frame,
+                        &resolved,
+                        Some(&executor),
+                    );
+                    jpxl_encode_policy::rate::search_frame_with_executor_owned(
+                        frame, &atlas, &resolved, target, &executor,
+                    )
+                })
+                .map_err(|e| e.to_string())?;
+            return Ok(LossyReport {
+                target_bytes: outcome.target,
+                achieved: outcome.achieved(),
+                allowed_undershoot: request
+                    .rate_preset
+                    .tolerance(request.tolerance)
+                    .bytes_for(outcome.target),
+                status: outcome.status,
+                fast_prices: outcome.stats.fast_prices,
+                full_prices: outcome.stats.full_prices,
+                stats: outcome.stats,
+                sizing: outcome.sizing,
+                trace: outcome.trace,
+                plan: Some(outcome.plan),
+                codestream: outcome.codestream,
+            });
         }
 
         let outcome = match channels {
@@ -3627,35 +3706,51 @@ fn encode_lossy_to_target(
         };
     }
 
-    let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(image)?;
-    let outcome = match channels {
-        1 => jpxl_encode_policy::encode_gray16_to_target(
+    let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(&image)?;
+    drop(image);
+    let mut resolved = request;
+    resolved.bits_per_sample = bits_per_sample;
+    resolved.b_qm_scale = request.effective_b_qm_scale();
+    resolved.x_qm_scale = request.effective_x_qm_scale();
+    let executor = resolved.resources.executor();
+    let raw_frame = match channels {
+        1 => jpxl_encode_policy::PreparedFrame::from_gray16_with(
             width,
             height,
             &interleaved,
             bits_per_sample,
-            &request,
-            target,
+            Some(&executor),
         ),
-        3 => jpxl_encode_policy::encode_srgb16_to_target(
+        3 => jpxl_encode_policy::PreparedFrame::from_srgb16_with(
             width,
             height,
             &interleaved,
             bits_per_sample,
-            &request,
-            target,
+            Some(&executor),
         ),
-        4 => jpxl_encode_policy::encode_rgba16_to_target(
+        4 => jpxl_encode_policy::PreparedFrame::from_rgba16_with(
             width,
             height,
             &interleaved,
             bits_per_sample,
             false,
-            &request,
-            target,
+            Some(&executor),
         ),
         _ => unreachable!(),
     };
+    drop(interleaved);
+    let outcome = raw_frame
+        .and_then(|raw| jpxl_encode_policy::preprocess_frame_owned(raw, &resolved))
+        .and_then(|frame| {
+            let atlas = jpxl_encode_policy::AnalysisAtlas::analyze_for_request_with(
+                &frame,
+                &resolved,
+                Some(&executor),
+            );
+            jpxl_encode_policy::rate::search_frame_with_executor_owned(
+                frame, &atlas, &resolved, target, &executor,
+            )
+        });
     outcome
         .map(|outcome| LossyReport {
             target_bytes: outcome.target,
@@ -3843,7 +3938,7 @@ fn image_to_interleaved16(image: &jpxl_encode::Image) -> Result<(u32, u32, u32, 
 /// `fallback` is [`jpxl::QualityFallback::Refuse`], this returns `Err` and
 /// the caller writes nothing.
 fn encode_quality(
-    image: &jpxl_encode::Image,
+    image: jpxl_encode::Image,
     score: f64,
     metric: jpxl_encode_policy::request::PerceptualMetric,
     options: &jpxl_encode::EncodeOptions,
@@ -3873,7 +3968,8 @@ fn encode_quality(
         jpxl_encode_policy::request::PerceptualMetric::Hybrid => "hybrid",
     };
     let result = if image.bits_per_sample() == 8 {
-        let (width, height, samples) = image_to_interleaved8(image)?;
+        let (width, height, samples) = image_to_interleaved8(&image)?;
+        drop(image);
         match channels {
             1 => encoder.encode_gray8_reported(width, height, &samples),
             3 => encoder.encode_rgb8_reported(width, height, &samples),
@@ -3881,7 +3977,8 @@ fn encode_quality(
             _ => unreachable!(),
         }
     } else {
-        let (width, height, bits_per_sample, samples) = image_to_interleaved16(image)?;
+        let (width, height, bits_per_sample, samples) = image_to_interleaved16(&image)?;
+        drop(image);
         match channels {
             1 => encoder.encode_gray16_reported(width, height, bits_per_sample, &samples),
             3 => encoder.encode_rgb16_reported(width, height, bits_per_sample, &samples),
@@ -3958,13 +4055,14 @@ fn wrap_for_output(
 ///
 /// Honours `--quant-lf`; the HF multiplier stays at the request default.
 fn encode_global_scale(
-    image: &jpxl_encode::Image,
+    image: jpxl_encode::Image,
     global_scale: u32,
     quant_lf: Option<u32>,
     options: &jpxl_encode::EncodeOptions,
 ) -> Result<(Vec<u8>, String), String> {
     let channels = image.num_channels();
-    let (width, height, bits_per_sample, samples) = image_to_interleaved16(image)?;
+    let (width, height, bits_per_sample, samples) = image_to_interleaved16(&image)?;
+    drop(image);
     let defaults = jpxl_encode_policy::EncodeRequest::defaults();
     let quant_lf = quant_lf.unwrap_or_else(|| defaults.quant_lf.get());
     let target = jpxl_encode_policy::request::FixedQuantizerTarget::new(

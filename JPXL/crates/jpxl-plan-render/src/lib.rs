@@ -1093,20 +1093,19 @@ impl PlanRenderer {
                     // kernel's own low-pass predicate then holds on exactly
                     // the matrix the unhoisted path would have built.
                     let (hr, hc) = (rows / 2, cols / 2);
-                    let lowpass =
-                        decimate
-                            && transform.dct_shape().is_some()
-                            && (0..NUM_CHANNELS).all(|c| {
-                                coeffs.channel(c).is_some_and(|quant| {
-                                    quant.chunks_exact(cols).enumerate().take(rows).all(
-                                        |(y, row)| {
-                                            row.iter()
-                                                .enumerate()
-                                                .all(|(x, &q)| (x < hc && y < hr) || q == 0)
-                                        },
-                                    )
+                    let lowpass = decimate
+                        && transform.dct_shape().is_some()
+                        && (0..NUM_CHANNELS).all(|c| {
+                            coeffs.channel_coeffs(c).is_some_and(|quant| {
+                                (0..rows).all(|y| {
+                                    let row_base = y * cols;
+                                    (0..cols).all(|x| {
+                                        (x < hc && y < hr)
+                                            || quant.get(row_base + x).unwrap_or(0) == 0
+                                    })
                                 })
-                            });
+                            })
+                        });
                     let (dq_rows, dq_cols) = if lowpass { (hr, hc) } else { (rows, cols) };
                     let WorkerScratch {
                         coeff,
@@ -1118,7 +1117,7 @@ impl PlanRenderer {
                     }
                     let mut has_nonzero_ac = [false; NUM_CHANNELS];
                     for c in 0..NUM_CHANNELS {
-                        let quant = coeffs.channel(c).ok_or(RenderError::Unsupported(
+                        let quant = coeffs.channel_coeffs(c).ok_or(RenderError::Unsupported(
                             "a varblock with a missing channel",
                         ))?;
                         let matrix = matrices
@@ -1131,9 +1130,10 @@ impl PlanRenderer {
                         };
                         let mut any_nz = false;
                         let target_slice = target.as_mut_slice();
-                        for (y, row) in quant.chunks_exact(cols).enumerate().take(dq_rows) {
+                        for y in 0..dq_rows {
                             let row_base = y * cols;
-                            for (x, &q) in row.iter().enumerate().take(dq_cols) {
+                            for x in 0..dq_cols {
+                                let q = quant.get(row_base + x).unwrap_or(0);
                                 if q == 0 {
                                     continue;
                                 }

@@ -42,11 +42,11 @@ pub use dump::dump;
 pub use error::{PlanError, PlanResult};
 pub use geometry::{BlockGrid, Rect, SectionKind, VardctGeometry};
 pub use plan::{
-    CflGrid, EmissionPlan, EntropyModelPlan, EntropyPlan, ExtraChannelDecision, FrameDecision,
-    FrameExtensions, HfBlockContextPlan, HfPassEntropyPlan, HistogramPlan, HybridUintPlan,
-    LfDecision, LfGroupPlan, LfQuantPlanes, OrderSet, PixelPlan, QuantizedFrameIr,
-    QuantizedLfGroup, QuantizerDecision, RestorationDecision, SectionLayout, SharpnessGrid,
-    SpatialPlan, VarblockCoefficients, VarblockDecision,
+    COMPACT_OVERFLOW_SENTINEL, CflGrid, CoeffSlice, EmissionPlan, EntropyModelPlan, EntropyPlan,
+    ExtraChannelDecision, FrameDecision, FrameExtensions, HfBlockContextPlan, HfPassEntropyPlan,
+    HistogramPlan, HybridUintPlan, LfDecision, LfGroupPlan, LfQuantPlanes, OrderSet, PixelPlan,
+    QuantizedFrameIr, QuantizedLfGroup, QuantizerDecision, RestorationDecision, SectionLayout,
+    SharpnessGrid, SpatialPlan, VarblockCoefficients, VarblockDecision,
 };
 pub use sink::{CensusSink, HfEventSink};
 pub use size::{CodestreamSizing, Emission, SectionSize};

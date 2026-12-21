@@ -4973,10 +4973,38 @@ fn refine_hf_factor_rdo(
 struct QuantizedGroup {
     lf: LfQuantPlanes,
     coefficients: Vec<VarblockCoefficients>,
-    /// The reusable backing arena retained by the request-scoped workspace.
-    /// The coefficient handles in `coefficients` keep their own `Arc` clones
-    /// while this value is lowered into an emission plan.
-    arena: Option<Arc<[i32]>>,
+    /// The reusable backing compact `i16` arena retained by the request-scoped
+    /// workspace. The coefficient handles in `coefficients` keep their own
+    /// `Arc` clones while this value is lowered into an emission plan.
+    arena: Option<Arc<[i16]>>,
+}
+
+/// Packs one varblock's wide `i32` quantized coefficients into its compact
+/// `i16` arena slice, recording any out-of-range value into `overflow` in
+/// strictly ascending arena-index order so [`CoeffSlice::Compact`] can binary
+/// search it.
+fn pack_compact_coeffs(
+    src: &[i32],
+    dst: &mut [i16],
+    base_offset: usize,
+    overflow: &mut Vec<(u32, i32)>,
+) {
+    use jpxl_encode::vardct::COMPACT_OVERFLOW_SENTINEL;
+    for (i, (&val, out)) in src.iter().zip(dst.iter_mut()).enumerate() {
+        if val > i32::from(COMPACT_OVERFLOW_SENTINEL) && val <= i32::from(i16::MAX) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "val is range-checked to i16::MIN + 1..=i16::MAX"
+            )]
+            {
+                *out = val as i16;
+            }
+        } else {
+            *out = COMPACT_OVERFLOW_SENTINEL;
+            let idx = u32::try_from(base_offset.saturating_add(i)).unwrap_or(u32::MAX);
+            overflow.push((idx, val));
+        }
+    }
 }
 
 fn coefficient_arena_capacity(varblocks: &[VarblockDecision]) -> usize {
@@ -4999,7 +5027,7 @@ fn coefficient_arena_capacity(varblocks: &[VarblockDecision]) -> usize {
 /// mutating coefficients that an earlier plan can still observe.
 struct QuantizationWorkspace {
     tables: Option<Arc<HfTables>>,
-    arenas: Vec<Arc<[i32]>>,
+    arenas: Vec<Arc<[i16]>>,
     /// Per-chunk LF planes in group-grid layout, returned after each probe's
     /// reduction so the next sequential quantizer does not re-reserve them.
     chunk_lf: Vec<[Vec<i32>; NUM_CHANNELS]>,
@@ -5034,21 +5062,21 @@ impl QuantizationWorkspace {
         }
     }
 
-    fn take_arena(&mut self, slot: usize, capacity: usize) -> Arc<[i32]> {
+    fn take_arena(&mut self, slot: usize, capacity: usize) -> Arc<[i16]> {
         let previous = self
             .arenas
             .get_mut(slot)
-            .map(|arena| std::mem::replace(arena, Arc::<[i32]>::from(Vec::new())));
+            .map(|arena| std::mem::replace(arena, Arc::<[i16]>::from(Vec::new())));
         match previous {
             Some(arena) if arena.len() >= capacity && Arc::strong_count(&arena) == 1 => arena,
-            _ => vec![0i32; capacity].into(),
+            _ => vec![0i16; capacity].into(),
         }
     }
 
-    fn put_arena(&mut self, slot: usize, arena: Arc<[i32]>) {
+    fn put_arena(&mut self, slot: usize, arena: Arc<[i16]>) {
         if self.arenas.len() <= slot {
             self.arenas
-                .resize_with(slot.saturating_add(1), || Arc::<[i32]>::from(Vec::new()));
+                .resize_with(slot.saturating_add(1), || Arc::<[i16]>::from(Vec::new()));
         }
         if let Some(destination) = self.arenas.get_mut(slot) {
             *destination = arena;
@@ -5086,7 +5114,7 @@ impl QuantizationWorkspace {
 /// Large quantization buffers reserved by the request thread before fanout.
 struct QuantWorkspace {
     lf_planes: [Vec<i32>; NUM_CHANNELS],
-    arena: std::sync::Arc<[i32]>,
+    arena: std::sync::Arc<[i16]>,
     starts: Vec<[usize; NUM_CHANNELS]>,
     coefficients: Vec<VarblockCoefficients>,
 }
@@ -5095,7 +5123,7 @@ impl QuantWorkspace {
     fn new(
         varblocks: &[VarblockDecision],
         blocks: jpxl_encode::vardct::BlockGrid,
-        arena: Arc<[i32]>,
+        arena: Arc<[i16]>,
     ) -> Self {
         let cells = usize::try_from(blocks.area()).unwrap_or(0);
         Self {
@@ -5178,7 +5206,7 @@ fn quantization_chunks(groups: &[PlannedGroup], workers: usize) -> Vec<QuantChun
 struct QuantChunkWorkspace {
     lf_values: [Vec<i32>; NUM_CHANNELS],
     lf_width: u32,
-    arena: std::sync::Arc<[i32]>,
+    arena: std::sync::Arc<[i16]>,
     starts: Vec<[usize; NUM_CHANNELS]>,
     coefficients: Vec<VarblockCoefficients>,
 }
@@ -5186,7 +5214,7 @@ struct QuantChunkWorkspace {
 impl QuantChunkWorkspace {
     fn new(
         varblocks: &[VarblockDecision],
-        arena: Arc<[i32]>,
+        arena: Arc<[i16]>,
         lf_values: [Vec<i32>; NUM_CHANNELS],
         lf_width: u32,
     ) -> Self {
@@ -5203,7 +5231,7 @@ impl QuantChunkWorkspace {
 struct QuantizedChunk {
     lf_values: [Vec<i32>; NUM_CHANNELS],
     coefficients: Vec<VarblockCoefficients>,
-    arena: Arc<[i32]>,
+    arena: Arc<[i16]>,
 }
 
 struct QuantizedGroupBuilder {
@@ -5377,6 +5405,8 @@ fn quantize_chunk(
     }
     let mut tscratch = TransformScratch::for_transform(TransformType::Dct64x64);
     let mut qscratch = QuantScratch::new();
+    let mut vb_quant = Vec::<i32>::new();
+    let mut overflow = Vec::<(u32, i32)>::new();
     let mut cursor = 0usize;
 
     for (vb_index, (vb, fwd)) in varblocks.decisions.iter().zip(forwards.iter()).enumerate() {
@@ -5394,6 +5424,8 @@ fn quantize_chunk(
             .ok_or(PolicyError::Unsupported {
                 what: "a chunk coefficient arena that ran short of capacity",
             })?;
+        vb_quant.clear();
+        vb_quant.resize(span, 0);
         let (bx, by) = (vb.origin.bx(), vb.origin.by());
         let factors = varblock_cfl(correlation, cfl, bx, by);
         let lf_planes = &mut workspace.lf_values;
@@ -5417,21 +5449,24 @@ fn quantize_chunk(
                     value,
                 );
             },
-            slot,
+            &mut vb_quant,
             hf_quants.truncate_trailing,
         )?;
+        pack_compact_coeffs(&vb_quant, slot, cursor, &mut overflow);
         workspace
             .starts
             .push([cursor, cursor + ch_cells, cursor + ch_cells * 2]);
         cursor = end;
     }
 
+    let overflow: Arc<[(u32, i32)]> = overflow.into();
     for (vb, channel_starts) in varblocks.decisions.iter().zip(workspace.starts) {
         workspace
             .coefficients
-            .push(VarblockCoefficients::from_arena(
+            .push(VarblockCoefficients::from_compact_arena(
                 vb.transform,
                 std::sync::Arc::clone(&workspace.arena),
+                std::sync::Arc::clone(&overflow),
                 channel_starts,
             )?);
     }
@@ -5462,6 +5497,8 @@ fn quantize_group(
     }
     let mut tscratch = TransformScratch::for_transform(TransformType::Dct64x64);
     let mut qscratch = QuantScratch::new();
+    let mut vb_quant = Vec::<i32>::new();
+    let mut overflow = Vec::<(u32, i32)>::new();
     let mut cursor = 0usize;
 
     for (vb_index, (vb, fwd)) in varblocks.decisions.iter().zip(forwards.iter()).enumerate() {
@@ -5479,6 +5516,8 @@ fn quantize_group(
             .ok_or(PolicyError::Unsupported {
                 what: "a coefficient arena that ran short of capacity",
             })?;
+        vb_quant.clear();
+        vb_quant.resize(span, 0);
         let (bx, by) = (vb.origin.bx(), vb.origin.by());
         let factors = varblock_cfl(correlation, cfl, bx, by);
         let lf_planes = &mut workspace.lf_planes;
@@ -5501,21 +5540,24 @@ fn quantize_group(
                     value,
                 );
             },
-            slot,
+            &mut vb_quant,
             hf_quants.truncate_trailing,
         )?;
+        pack_compact_coeffs(&vb_quant, slot, cursor, &mut overflow);
         workspace
             .starts
             .push([cursor, cursor + ch_cells, cursor + ch_cells * 2]);
         cursor = end;
     }
 
+    let overflow: Arc<[(u32, i32)]> = overflow.into();
     for (vb, channel_starts) in varblocks.decisions.iter().zip(workspace.starts) {
         workspace
             .coefficients
-            .push(VarblockCoefficients::from_arena(
+            .push(VarblockCoefficients::from_compact_arena(
                 vb.transform,
                 std::sync::Arc::clone(&workspace.arena),
+                std::sync::Arc::clone(&overflow),
                 channel_starts,
             )?);
     }

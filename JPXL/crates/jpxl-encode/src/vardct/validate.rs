@@ -445,7 +445,7 @@ fn validate_quantized_group(
     for (block, coeffs) in spatial.blocks.iter().zip(&quantized.coefficients) {
         let expected = (block.transform.num_blocks() * 64) as u64;
         for c in 0..NUM_CHANNELS {
-            let found = coeffs.channel(c).map_or(0, <[i32]>::len) as u64;
+            let found = coeffs.channel_coeffs(c).map_or(0, |ch| ch.len()) as u64;
             if found != expected {
                 return Err(PlanError::shape(
                     "varblock coefficient count",

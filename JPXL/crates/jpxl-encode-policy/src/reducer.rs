@@ -458,10 +458,10 @@ fn terminal_edit_for_channel(
         return Ok(None);
     };
     let cell = usize::try_from(cell_u32).unwrap_or(usize::MAX);
-    let Some(coefficients) = vb.coefficients.channel(channel) else {
+    let Some(coefficients) = vb.coefficients.channel_coeffs(channel) else {
         return Ok(None);
     };
-    let Some(&value) = coefficients.get(cell) else {
+    let Some(value) = coefficients.get(cell) else {
         return Ok(None);
     };
     if value == 0 || packed == 0 {
@@ -581,8 +581,11 @@ pub(crate) fn apply_edits(
                 .ok_or(PolicyError::Unsupported {
                     what: "a terminal edit outside the plan's coefficients",
                 })?;
-        let mut channels: [Vec<i32>; NUM_CHANNELS] =
-            core::array::from_fn(|c| slot.channel(c).map(<[i32]>::to_vec).unwrap_or_default());
+        let mut channels: [Vec<i32>; NUM_CHANNELS] = core::array::from_fn(|c| {
+            slot.channel_coeffs(c)
+                .map(jpxl_encode::vardct::plan::CoeffSlice::to_vec)
+                .unwrap_or_default()
+        });
         let target = channels
             .get_mut(edit.channel)
             .and_then(|ch| ch.get_mut(edit.cell))

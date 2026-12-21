@@ -30,7 +30,8 @@
 
 use crate::bands::{BAND_ROWS, Handoff, band_count, band_of};
 use crate::blur::{
-    BlurInput, DisjointColumns, RADIUS, STRIP, StripState, horizontal_band, vertical_row,
+    BlurInput, DisjointColumns, RADIUS, STRIP, StripState, horizontal_band,
+    horizontal_band_plane_and_square, vertical_row,
 };
 use crate::executor::BandExecutor;
 use crate::pool::{ChannelTerms, MapSums, MomentBands, accumulate_band};
@@ -101,11 +102,18 @@ impl RowSource<'_> {
     }
 }
 
-/// One strip's vertical-recursion advance over one output batch.
-struct VertJob<'a> {
-    rows: RowSource<'a>,
+/// One map's vertical-recursion state and ring handles for a single strip.
+struct VertMap<'a> {
+    rows: &'a RowSource<'a>,
     state: &'a mut StripState,
     out: &'a DisjointColumns,
+}
+
+/// One channel's vertical-recursion advance for one column strip across all
+/// active moment maps (3 for `Moments`, 5 for `PlanesOnly`), fused into one
+/// executor job to amortise Handoff dispatch and AVX2 entry.
+struct VertChannelJob<'a> {
+    maps: [Option<VertMap<'a>>; ALL_MAPS],
     x0: usize,
     cols: usize,
     batch: usize,
@@ -122,14 +130,14 @@ struct PoolJob<'a> {
 /// One executor item of one superstep.
 enum Item<'a> {
     Horiz(BlurInput<'a>, &'a mut [f32], usize),
-    Vert(VertJob<'a>),
+    HorizPair(&'a [f32], &'a mut [f32], &'a mut [f32], usize),
+    VertChannel(VertChannelJob<'a>),
     Pool(PoolJob<'a>),
 }
 
 /// Per-map borrows carried from the splitting pass to item construction.
 struct MapCtx<'a> {
-    horiz: Option<(BlurInput<'a>, &'a mut [f32])>,
-    rows: Option<RowSource<'a>>,
+    horiz_out: Option<&'a mut [f32]>,
     states: &'a mut Vec<StripState>,
 }
 
@@ -193,6 +201,7 @@ pub(crate) fn channel_terms(
         // stage (exclusive, behind `DisjointColumns`) and one to pooling
         // (shared). The batch indices guarantee the parities never collide.
         let mut ctxs: Vec<MapCtx<'_>> = Vec::with_capacity(scratch.maps.len());
+        let mut row_sources: Vec<Option<RowSource<'_>>> = Vec::with_capacity(scratch.maps.len());
         let mut disjoints: Vec<Option<DisjointColumns>> = Vec::with_capacity(scratch.maps.len());
         let mut pool_inputs = [PoolInputs::default(); 3];
         for (mi, pipeline) in scratch.maps.iter_mut().enumerate() {
@@ -240,55 +249,85 @@ pub(crate) fn channel_terms(
                 }
             }
 
-            let horiz = match (hb, horiz_out) {
-                (Some(b), Some(out_band)) => {
-                    let cand = xyb.get(channel).map_or(&[][..], Vec::as_slice);
-                    let refp = reference.xyb.get(channel).map_or(&[][..], Vec::as_slice);
-                    let cband = band_of(cand, b, band_len);
-                    let rband = band_of(refp, b, band_len);
-                    let input = match kind {
-                        0 => BlurInput::Plane(cband),
-                        1 => BlurInput::Product(cband, cband),
-                        2 => BlurInput::Product(rband, cband),
-                        3 => BlurInput::Plane(rband),
-                        _ => BlurInput::Product(rband, rband),
-                    };
-                    Some((input, out_band))
-                }
-                _ => None,
-            };
-            let rows = vb.map(|_| RowSource {
+            row_sources.push(vb.map(|_| RowSource {
                 slots: slot_refs,
                 zeros: zeros.as_slice(),
                 width,
                 height: height_i,
-            });
-            ctxs.push(MapCtx {
-                horiz,
-                rows,
-                states,
-            });
+            }));
+            ctxs.push(MapCtx { horiz_out, states });
         }
 
         let mut items: Vec<Item<'_>> = Vec::new();
-        for (mi, ctx) in ctxs.into_iter().enumerate() {
-            if let Some((input, out_band)) = ctx.horiz {
-                items.push(Item::Horiz(input, out_band, width));
+        let mut ctx_iter = ctxs.into_iter();
+        for channel in 0..3 {
+            let mut ch_ctxs: [Option<MapCtx<'_>>; ALL_MAPS] = core::array::from_fn(|_| None);
+            for slot in ch_ctxs.iter_mut().take(per_channel) {
+                *slot = ctx_iter.next();
             }
-            if let (Some(rows), Some(b), Some(Some(out))) = (ctx.rows, vb, disjoints.get(mi)) {
+
+            if let Some(b) = hb {
+                let cand = xyb.get(channel).map_or(&[][..], Vec::as_slice);
+                let refp = reference.xyb.get(channel).map_or(&[][..], Vec::as_slice);
+                let cband = band_of(cand, b, band_len);
+                let rband = band_of(refp, b, band_len);
+                let [c0, c1, c2, c3, c4] = &mut ch_ctxs;
+                let out_mu2 = c0.as_mut().and_then(|c| c.horiz_out.take());
+                let out_s22 = c1.as_mut().and_then(|c| c.horiz_out.take());
+                if let (Some(o0), Some(o1)) = (out_mu2, out_s22) {
+                    items.push(Item::HorizPair(cband, o0, o1, width));
+                }
+                if let Some(o2) = c2.as_mut().and_then(|c| c.horiz_out.take()) {
+                    items.push(Item::Horiz(BlurInput::Product(rband, cband), o2, width));
+                }
+                if per_channel == ALL_MAPS {
+                    let out_rmu = c3.as_mut().and_then(|c| c.horiz_out.take());
+                    let out_rs11 = c4.as_mut().and_then(|c| c.horiz_out.take());
+                    if let (Some(o3), Some(o4)) = (out_rmu, out_rs11) {
+                        items.push(Item::HorizPair(rband, o3, o4, width));
+                    }
+                }
+            }
+
+            if let Some(b) = vb {
                 let batch_rows = rows_in(b);
-                for (t, state) in ctx.states.iter_mut().enumerate() {
+                let base_mi = channel * per_channel;
+                let mut state_iters: [Option<core::slice::IterMut<'_, StripState>>; ALL_MAPS] =
+                    core::array::from_fn(|_| None);
+                for (iter_slot, ctx) in state_iters.iter_mut().zip(ch_ctxs).take(per_channel) {
+                    if let Some(ctx) = ctx {
+                        *iter_slot = Some(ctx.states.iter_mut());
+                    }
+                }
+                for t in 0..strips {
                     let x0 = t * STRIP;
-                    items.push(Item::Vert(VertJob {
-                        rows,
-                        state,
-                        out,
-                        x0,
-                        cols: width.saturating_sub(x0).min(STRIP),
-                        batch: b,
-                        batch_rows,
-                        width,
-                    }));
+                    let cols = width.saturating_sub(x0).min(STRIP);
+                    let mut maps: [Option<VertMap<'_>>; ALL_MAPS] = core::array::from_fn(|_| None);
+                    let mut any = false;
+                    for (k, (iter_slot, map_slot)) in state_iters
+                        .iter_mut()
+                        .zip(maps.iter_mut())
+                        .enumerate()
+                        .take(per_channel)
+                    {
+                        let rows = row_sources.get(base_mi + k).and_then(Option::as_ref);
+                        let state = iter_slot.as_mut().and_then(Iterator::next);
+                        let out = disjoints.get(base_mi + k).and_then(Option::as_ref);
+                        if let (Some(rows), Some(state), Some(out)) = (rows, state, out) {
+                            *map_slot = Some(VertMap { rows, state, out });
+                            any = true;
+                        }
+                    }
+                    if any {
+                        items.push(Item::VertChannel(VertChannelJob {
+                            maps,
+                            x0,
+                            cols,
+                            batch: b,
+                            batch_rows,
+                            width,
+                        }));
+                    }
                 }
             }
         }
@@ -332,7 +371,10 @@ pub(crate) fn channel_terms(
         let handoff = Handoff::new(items);
         executor.run(handoff.len(), &|index| match handoff.take(index) {
             Some(Item::Horiz(input, out_band, w)) => horizontal_band(input, out_band, w),
-            Some(Item::Vert(job)) => vert_batch(job),
+            Some(Item::HorizPair(in_band, out_p, out_s, w)) => {
+                horizontal_band_plane_and_square(in_band, out_p, out_s, w);
+            }
+            Some(Item::VertChannel(job)) => vert_channel_batch(job),
             Some(Item::Pool(job)) => {
                 let mut partial = MapSums::default();
                 accumulate_band(&job.bands, &mut partial);
@@ -350,38 +392,36 @@ pub(crate) fn channel_terms(
     channels
 }
 
-/// One strip's vertical advance over one output batch. Dispatched to an AVX2
-/// build where the host supports it.
-fn vert_batch(job: VertJob<'_>) {
+/// One channel's vertical advance for one column strip across all active maps.
+/// Dispatched to an AVX2 build where the host supports it.
+fn vert_channel_batch(job: VertChannelJob<'_>) {
     #[cfg(target_arch = "x86_64")]
     if crate::cpu::has_avx2() {
-        // SAFETY: `vert_batch_avx2` only requires that the host support AVX2,
-        // which `has_avx2` has just confirmed.
+        // SAFETY: `vert_channel_batch_avx2` only requires that the host support
+        // AVX2+FMA, which `has_avx2` has just confirmed.
         #[allow(unsafe_code)]
         unsafe {
-            vert_batch_avx2(job);
+            vert_channel_batch_avx2(job);
         }
         return;
     }
-    vert_batch_impl(job);
+    vert_channel_batch_impl(job);
 }
 
-/// [`vert_batch`] compiled for AVX2.
+/// [`vert_channel_batch`] compiled for AVX2.
 ///
 /// Calling it is `unsafe` unless the host supports AVX2 (see
 /// [`crate::cpu::has_avx2`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn vert_batch_avx2(job: VertJob<'_>) {
-    vert_batch_impl(job);
+fn vert_channel_batch_avx2(job: VertChannelJob<'_>) {
+    vert_channel_batch_impl(job);
 }
 
 #[inline(always)]
-fn vert_batch_impl(job: VertJob<'_>) {
-    let VertJob {
-        rows,
-        state,
-        out,
+fn vert_channel_batch_impl(job: VertChannelJob<'_>) {
+    let VertChannelJob {
+        maps,
         x0,
         cols,
         batch,
@@ -393,23 +433,26 @@ fn vert_batch_impl(job: VertJob<'_>) {
     // carries that warm-up, every later batch resumes its persisted state.
     let start = if batch == 0 { 1 - RADIUS } else { base };
     let end = base.saturating_add(isize::try_from(batch_rows).unwrap_or(0));
-    let mut n = start;
-    while n < end {
-        let top = rows.row(n - RADIUS - 1);
-        let bottom = rows.row(n + RADIUS - 1);
-        let top = top.get(x0..x0 + cols).unwrap_or(&[]);
-        let bottom = bottom.get(x0..x0 + cols).unwrap_or(&[]);
-        // Warm-up rows (`n < base`, first batch only) advance the state
-        // without emitting; `try_from` filters them.
-        #[allow(unsafe_code)]
-        let out_row = usize::try_from(n - base).ok().and_then(|local| {
-            // SAFETY: this strip's `x0 .. x0 + cols` columns are its own —
-            // the strip partition is disjoint — and `local` is within the
-            // batch the out slot was sized for.
-            unsafe { out.window(local * width + x0, cols) }
-        });
-        vertical_row(top, bottom, state, out_row);
-        n += 1;
+    for map in maps.into_iter().flatten() {
+        let VertMap { rows, state, out } = map;
+        let mut n = start;
+        while n < end {
+            let top = rows.row(n - RADIUS - 1);
+            let bottom = rows.row(n + RADIUS - 1);
+            let top = top.get(x0..x0 + cols).unwrap_or(&[]);
+            let bottom = bottom.get(x0..x0 + cols).unwrap_or(&[]);
+            // Warm-up rows (`n < base`, first batch only) advance the state
+            // without emitting; `try_from` filters them.
+            #[allow(unsafe_code)]
+            let out_row = usize::try_from(n - base).ok().and_then(|local| {
+                // SAFETY: this strip's `x0 .. x0 + cols` columns are its own —
+                // the strip partition is disjoint — and `local` is within the
+                // batch the out slot was sized for.
+                unsafe { out.window(local * width + x0, cols) }
+            });
+            vertical_row(top, bottom, state, out_row);
+            n += 1;
+        }
     }
 }
 
