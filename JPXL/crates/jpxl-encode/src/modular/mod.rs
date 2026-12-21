@@ -1822,16 +1822,22 @@ pub fn encode_group_with_global_tree(
 }
 
 /// Single-scan multi-section builder: collects `SectionResiduals` across the
-/// frame **once**, then emits both the local-tree `SectionStore` and the
-/// global-tree `SectionStore` from those cached event streams without
-/// re-scanning pixel planes.
+/// frame **once**, then emits the local-tree `SectionStore` and (when
+/// competitive) the global-tree `SectionStore` from those cached event streams
+/// without re-scanning pixel planes.
+///
+/// Tracks whether any local section adopted LZ77 (`any_local_lz77`); when zero
+/// sections benefit from LZ77 locally (continuous-tone photography), the
+/// global residual model skips its redundant LZ77 trial, and when the global
+/// model's estimated payload cannot beat `local_store` within a conservative
+/// 6.25% + 512 B margin, global-section serialization is skipped altogether.
 pub(crate) fn build_multi_section_stores_cached(
     source: &ModularSource,
     geometry: &Geometry,
     resources: crate::EncodeResources,
 ) -> Result<(
     crate::section::SectionStore,
-    crate::section::SectionStore,
+    Option<crate::section::SectionStore>,
     u64,
 )> {
     source.validate()?;
@@ -1906,8 +1912,10 @@ pub(crate) fn build_multi_section_stores_cached(
         })?
     };
 
-    // 1. Build local-tree SectionStore from cached events (no event clones!).
+    // 1. Build local-tree SectionStore from cached events (no event clones!),
+    //    tracking whether any section adopted LZ77 locally.
     let fast_lz77 = source.fast_lz77;
+    let mut any_local_lz77 = false;
     let mut local_store = crate::section::SectionStore::new();
     {
         let mut w = BitWriter::new();
@@ -1917,15 +1925,15 @@ pub(crate) fn build_multi_section_stores_cached(
         write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
         if part.lf_global.is_empty() {
             write_empty_residual_stream(&mut w, num_contexts)?;
-        } else {
-            write_ans_stream_mode(
-                &mut w,
-                num_contexts,
-                &lf_global_sec.events,
-                lf_global_sec.dist_multiplier,
-                source.allow_lz77,
-                fast_lz77,
-            )?;
+        } else if write_ans_stream_mode(
+            &mut w,
+            num_contexts,
+            &lf_global_sec.events,
+            lf_global_sec.dist_multiplier,
+            source.allow_lz77,
+            fast_lz77,
+        )? {
+            any_local_lz77 = true;
         }
         w.zero_pad_to_byte();
         local_store.push(w.into_bytes());
@@ -1943,7 +1951,7 @@ pub(crate) fn build_multi_section_stores_cached(
             let mut w = BitWriter::new();
             write_modular_header(&mut w, &[], false, wp)?;
             write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
-            write_ans_stream_mode(
+            let used_lz = write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &sec.events,
@@ -1952,9 +1960,10 @@ pub(crate) fn build_multi_section_stores_cached(
                 fast_lz77,
             )?;
             w.zero_pad_to_byte();
-            Ok::<_, EncodeError>(w.into_bytes())
+            Ok::<_, EncodeError>((w.into_bytes(), used_lz))
         })?;
-        for b in bodies {
+        for (b, used_lz) in bodies {
+            any_local_lz77 |= used_lz;
             local_store.push(b);
         }
     }
@@ -1972,7 +1981,7 @@ pub(crate) fn build_multi_section_stores_cached(
             let mut w = BitWriter::new();
             write_modular_header(&mut w, &[], false, wp)?;
             write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
-            write_ans_stream_mode(
+            let used_lz = write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &sec.events,
@@ -1981,16 +1990,18 @@ pub(crate) fn build_multi_section_stores_cached(
                 fast_lz77,
             )?;
             w.zero_pad_to_byte();
-            Ok::<_, EncodeError>(w.into_bytes())
+            Ok::<_, EncodeError>((w.into_bytes(), used_lz))
         })?;
-        for b in bodies {
+        for (b, used_lz) in bodies {
+            any_local_lz77 |= used_lz;
             local_store.push(b);
         }
     }
 
     // 2. Build global model from borrowed references to cached events (zero deep-clone).
+    //    Only run the global LZ77 pass when at least one section adopted LZ77 locally.
     let model_started = crate::lossless::plan_diagnostics_enabled().then(std::time::Instant::now);
-    let tables = {
+    let (tables, global_bits) = {
         let empty_sec = SectionResiduals {
             events: Vec::new(),
             dist_multiplier: 0,
@@ -2013,15 +2024,27 @@ pub(crate) fn build_multi_section_stores_cached(
         select_global_residual_tables(
             num_contexts.max(1),
             &all_secs,
-            source.allow_lz77,
+            source.allow_lz77 && any_local_lz77,
             fast_lz77,
             model_workers,
         )?
-        .0
     };
     let model_ns = model_started
         .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0);
+
+    // Early gate: if the global residual model's estimated byte count exceeds
+    // the already-built `local_store` by more than 6.25% + 512 B, `global_store`
+    // cannot win — skip serializing every global section.
+    let local_bytes = u64::try_from(local_store.total_len()).unwrap_or(u64::MAX);
+    let global_est_bytes = global_bits / 8;
+    if global_est_bytes
+        > local_bytes
+            .saturating_add(local_bytes / 16)
+            .saturating_add(512)
+    {
+        return Ok((local_store, None, model_ns));
+    }
 
     // 3. Build global-tree SectionStore, dropping each residual buffer as soon as encoded.
     let mut global_store = crate::section::SectionStore::new();
@@ -2101,12 +2124,59 @@ pub(crate) fn build_multi_section_stores_cached(
     }
     drop(pg_secs);
 
-    Ok((local_store, global_store, model_ns))
+    Ok((local_store, Some(global_store), model_ns))
+}
+
+/// Encodes every section of `source` into the smaller of the local-tree and
+/// G.1.3 global-tree [`crate::section::SectionStore`] representations (or the
+/// single `lf_global` section on single-section frames).
+pub(crate) fn build_best_sections(
+    source: &ModularSource,
+    geometry: &Geometry,
+    resources: crate::EncodeResources,
+) -> Result<crate::section::SectionStore> {
+    if geometry.is_single_section() {
+        let mut store = crate::section::SectionStore::new();
+        store.push(encode_lf_global(source, geometry)?);
+        return Ok(store);
+    }
+
+    let diagnostics = crate::lossless::plan_diagnostics_enabled();
+    let started = diagnostics.then(std::time::Instant::now);
+    let (local, global_opt, model_ns) =
+        build_multi_section_stores_cached(source, geometry, resources)?;
+    let total_ns = started
+        .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    if diagnostics {
+        crate::lossless::note_global_model_time(model_ns);
+        let global_bytes = global_opt.as_ref().map_or(0, |g| g.total_len());
+        let half_ns = if global_opt.is_some() {
+            total_ns.saturating_sub(model_ns) / 2
+        } else {
+            total_ns.saturating_sub(model_ns)
+        };
+        let global_sec_ns = if global_opt.is_some() {
+            model_ns.saturating_add(half_ns)
+        } else {
+            model_ns
+        };
+        crate::lossless::note_section_candidates(
+            half_ns,
+            global_sec_ns,
+            local.total_len(),
+            global_bytes,
+        );
+    }
+    match global_opt {
+        Some(global) if global.total_len() <= local.total_len() => Ok(global),
+        _ => Ok(local),
+    }
 }
 
 /// Exact multi-section residual bit price (`min(local, global_residual_model)`),
 /// collecting section residuals **once** so Stage-C finalist ranking matches
-/// `build_sections`'s global-vs-local adoption gate.
+/// `build_best_sections`'s global-vs-local adoption gate.
 pub(crate) fn exact_multi_section_residual_bits(
     source: &ModularSource,
     geometry: &Geometry,
@@ -2122,22 +2192,15 @@ pub(crate) fn exact_multi_section_residual_bits(
     let num_contexts = source.tree.num_contexts().max(1);
     let sec_workers = resources.workers_for(section_refs.len());
 
-    // 1. Shared global residual D bundle + per-section streams.
-    let (_, global_bits) = select_global_residual_tables(
-        num_contexts,
-        &section_refs,
-        source.allow_lz77,
-        source.fast_lz77,
-        sec_workers,
-    )?;
-
-    // 2. Local per-section residual streams (plus extra per-section tree bits).
+    // 1. Local per-section residual streams first so we know whether any
+    //    section benefited from LZ77 before pricing the shared global model.
     let tree_bits = ma_tree_bit_cost_mode(&source.tree, source.fast_lz77).unwrap_or(0);
     let local_parts = map_section_chunks(&section_refs, sec_workers, |chunk| {
         let mut sum = 0u64;
+        let mut chunk_lz = false;
         for sec in chunk {
             let mut w = BitWriter::counting();
-            write_ans_stream_mode(
+            let used_lz = write_ans_stream_mode(
                 &mut w,
                 num_contexts,
                 &sec.events,
@@ -2145,16 +2208,30 @@ pub(crate) fn exact_multi_section_residual_bits(
                 source.allow_lz77,
                 source.fast_lz77,
             )?;
+            chunk_lz |= used_lz;
             sum = sum.saturating_add(w.bit_len());
         }
-        Ok(sum)
+        Ok((sum, chunk_lz))
     })?;
     let extra_trees = u64::try_from(section_refs.len().saturating_sub(1))
         .unwrap_or(0)
         .saturating_mul(tree_bits);
-    let local_bits = local_parts
-        .into_iter()
-        .fold(extra_trees, u64::saturating_add);
+    let mut any_local_lz77 = false;
+    let mut local_bits = extra_trees;
+    for (part_bits, part_lz) in local_parts {
+        any_local_lz77 |= part_lz;
+        local_bits = local_bits.saturating_add(part_bits);
+    }
+
+    // 2. Shared global residual D bundle + per-section streams (LZ77 gated by
+    //    `any_local_lz77`).
+    let (_, global_bits) = select_global_residual_tables(
+        num_contexts,
+        &section_refs,
+        source.allow_lz77 && any_local_lz77,
+        source.fast_lz77,
+        sec_workers,
+    )?;
 
     Ok(global_bits.min(local_bits))
 }
@@ -3329,14 +3406,15 @@ fn write_residual_payload_indices_stream(
 ) -> Result<()> {
     let events = collect_residuals_indices_stream(source, indices, rect, stream_index)?;
     let dist_mul = section_dist_multiplier(source, indices, rect);
-    write_ans_stream_mode(
+    let _ = write_ans_stream_mode(
         w,
         source.tree.num_contexts(),
         &events,
         dist_mul,
         source.allow_lz77,
         source.fast_lz77,
-    )
+    )?;
+    Ok(())
 }
 
 /// Residual-codes every channel at full geometry.
@@ -3446,7 +3524,104 @@ fn write_ans_stream(
     dist_multiplier: u32,
     allow_lz77: bool,
 ) -> Result<()> {
-    write_ans_stream_mode(w, num_contexts, events, dist_multiplier, allow_lz77, false)
+    let _ = write_ans_stream_mode(w, num_contexts, events, dist_multiplier, allow_lz77, false)?;
+    Ok(())
+}
+
+/// Fast deterministic pre-screen for full 64-step LZ77 on large streams
+/// (`events.len() > 8192`).
+///
+/// Always permits full LZ77 on low-entropy streams (`<= 2.5 bits/symbol` in
+/// plain ANS) or whenever at least 1.5% of stride-4 sampled positions exhibit
+/// an exact 4-symbol match at horizontal/vertical 2D offsets (`1, 2, 3, M,
+/// 2M, M-1, M+1`) or within a 4096-entry recent 4-tuple table. Continuous-tone
+/// photographic noise fails both checks in < 0.3 ms instead of spending
+/// ~150 ms per section on 64-step hash chains + 32 special-distance probes.
+fn lz77_worth_trying(events: &[(usize, u32)], dist_multiplier: u32, plain_bits: u64) -> bool {
+    let n = events.len();
+    if n <= 8192 {
+        return true;
+    }
+    if plain_bits.saturating_mul(2) <= (n as u64).saturating_mul(5) {
+        return true;
+    }
+    let m = usize::try_from(dist_multiplier).unwrap_or(0);
+    let mut fixed_dists = [0usize; 7];
+    let mut n_fixed = 0usize;
+    for d in [
+        1usize,
+        2,
+        3,
+        m,
+        m.saturating_mul(2),
+        m.saturating_sub(1),
+        m.saturating_add(1),
+    ] {
+        if d >= 1
+            && d < n
+            && !fixed_dists.get(..n_fixed).unwrap_or(&[]).contains(&d)
+            && let Some(slot) = fixed_dists.get_mut(n_fixed)
+        {
+            *slot = d;
+            n_fixed += 1;
+        }
+    }
+
+    const TABLE: usize = 4096;
+    const MASK: usize = TABLE - 1;
+    let mut last_seen = [u32::MAX; TABLE];
+    let mut hits = 0usize;
+    let mut probes = 0usize;
+    let lookback = residual_lz77_lookback(dist_multiplier);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let Some(&[(_, v0), (_, v1), (_, v2), (_, v3)]) = events.get(i..i + 4) else {
+            break;
+        };
+        let mut matched = false;
+        for &d in fixed_dists.get(..n_fixed).unwrap_or(&[]) {
+            if i >= d
+                && let Some(&[(_, s0), (_, s1), (_, s2), (_, s3)]) = events.get(i - d..i - d + 4)
+                && s0 == v0
+                && s1 == v1
+                && s2 == v2
+                && s3 == v3
+            {
+                matched = true;
+                break;
+            }
+        }
+        let h = ((v0.wrapping_mul(0x9e37_79b1)
+            ^ v1.wrapping_mul(0x85eb_ca77)
+            ^ v2.wrapping_mul(0xc2b2_ae3d)
+            ^ v3.wrapping_mul(0x27d4_eb2f)) as usize)
+            & MASK;
+        if !matched {
+            let prev = last_seen.get(h).copied().unwrap_or(u32::MAX);
+            if prev != u32::MAX {
+                let p = prev as usize;
+                if i.saturating_sub(p) <= lookback
+                    && let Some(&[(_, s0), (_, s1), (_, s2), (_, s3)]) = events.get(p..p + 4)
+                    && s0 == v0
+                    && s1 == v1
+                    && s2 == v2
+                    && s3 == v3
+                {
+                    matched = true;
+                }
+            }
+        }
+        if let Some(slot) = last_seen.get_mut(h) {
+            *slot = u32::try_from(i).unwrap_or(u32::MAX);
+        }
+        probes += 1;
+        if matched {
+            hits += 1;
+        }
+        i += 4;
+    }
+    hits.saturating_mul(200) >= probes.saturating_mul(3)
 }
 
 fn write_ans_stream_mode(
@@ -3456,20 +3631,22 @@ fn write_ans_stream_mode(
     dist_multiplier: u32,
     allow_lz77: bool,
     fast_lz77: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let plain = encode_ans_stream_plain(num_contexts, events)?;
-    let best = if allow_lz77 {
-        let bit_cap = fast_lz77.then(|| plain.bit_len());
+    let (best, used_lz77) = if allow_lz77
+        && lz77_worth_trying(events, dist_multiplier, plain.bit_len())
+    {
+        let bit_cap = Some(plain.bit_len());
         match encode_ans_stream_lz77_mode(num_contexts, events, dist_multiplier, fast_lz77, bit_cap)
         {
-            Ok(lz) if lz.bit_len() < plain.bit_len() => lz,
-            _ => plain,
+            Ok(lz) if lz.bit_len() < plain.bit_len() => (lz, true),
+            _ => (plain, false),
         }
     } else {
-        plain
+        (plain, false)
     };
     append_bits(w, &best);
-    Ok(())
+    Ok(used_lz77)
 }
 
 /// Literal-only ANS/Prefix residual stream (LZ77 flag false), trying both
@@ -3663,7 +3840,7 @@ fn encode_ans_stream_lz77_inner(
     let dist_ctx = num_contexts;
     let num_dist = num_contexts + 1;
     let mut census = TokenCensus::new(num_dist)?;
-    let track_len_counts = fast_lz77 && plain_bit_cap.is_some() && events.len() > 4096;
+    let track_len_counts = plain_bit_cap.is_some() && events.len() > 4096;
     let mut len_tok_counts: Vec<Vec<u64>> = if track_len_counts {
         vec![Vec::new(); num_contexts]
     } else {
@@ -3736,12 +3913,18 @@ fn encode_ans_stream_lz77_inner(
             1,
             0,
         )
-        && est >= cap.saturating_add(64)
     {
-        return Err(EncodeError::unsupported(
-            "fast LZ77 estimated larger than plain stream",
-            "C.3.3",
-        ));
+        let limit = if fast_lz77 {
+            cap.saturating_add(64)
+        } else {
+            cap.saturating_add(cap / 16).saturating_add(512)
+        };
+        if est >= limit {
+            return Err(EncodeError::unsupported(
+                "LZ77 estimated larger than plain stream",
+                "C.3.3",
+            ));
+        }
     }
     let mut best_w = encode_with_tables(&shared_tables)?;
     if fast_lz77 {

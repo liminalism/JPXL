@@ -410,13 +410,19 @@ fn encode_codestream(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> 
     // (palette and RCT are mutually exclusive in wave 1).
     let source_planes = image.planes().to_vec();
     let want_rct = source_planes.len() >= 3;
-    let plan = lossless::plan_for(
+    let want_store = options.modular_max_error == 0;
+    let (plan, cached_store) = lossless::plan_for_with_store(
         image.width(),
         image.height(),
         &source_planes,
         want_rct,
         options,
+        want_store,
     )?;
+
+    if let Some(store) = cached_store {
+        return encode_codestream_from_store(image, &plan, store, options);
+    }
 
     let planes = if let Some(rct_type) = plan.rct_type() {
         let mut p = source_planes;
@@ -522,6 +528,26 @@ pub fn encode_codestream_with_plan_options(
 
     let store = build_sections(&source, &geometry, options.resources)?;
     drop(source);
+    encode_codestream_from_store_geometry(image, &geometry, store, options)
+}
+
+fn encode_codestream_from_store(
+    image: &Image,
+    plan: &ValidatedLosslessPlan,
+    store: SectionStore,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>> {
+    let geometry = Geometry::new(image.width(), image.height(), plan.plan().group_size_shift)?;
+    encode_codestream_from_store_geometry(image, &geometry, store, options)
+}
+
+fn encode_codestream_from_store_geometry(
+    image: &Image,
+    geometry: &Geometry,
+    store: SectionStore,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>> {
+    let (width, height) = (image.width(), image.height());
     let extra_meta: Vec<headers::ExtraChannelMeta> = if image.num_channels() == 4 {
         vec![headers::ExtraChannelMeta {
             bits_per_sample: image.bits_per_sample(),
@@ -553,42 +579,15 @@ pub fn encode_codestream_with_plan_options(
 /// Encodes every section of the frame into a [`SectionStore`], in TOC order.
 ///
 /// Multi-section frames collect section residuals **once** and build both the
-/// local-tree candidate and the G.1.3 global-tree candidate from those cached
-/// residual streams, keeping the smaller payload while preserving Contract A
-/// thread-count bit-identity.
+/// local-tree candidate and (when competitive) the G.1.3 global-tree candidate
+/// from those cached residual streams, keeping the smaller payload while
+/// preserving Contract A thread-count bit-identity.
 fn build_sections(
     source: &ModularSource,
     geometry: &Geometry,
     resources: EncodeResources,
 ) -> Result<SectionStore> {
-    if geometry.is_single_section() {
-        let mut store = SectionStore::new();
-        store.push(modular::encode_lf_global(source, geometry)?);
-        return Ok(store);
-    }
-
-    let diagnostics = lossless::plan_diagnostics_enabled();
-    let started = diagnostics.then(std::time::Instant::now);
-    let (local, global, model_ns) =
-        modular::build_multi_section_stores_cached(source, geometry, resources)?;
-    let total_ns = started
-        .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    if diagnostics {
-        lossless::note_global_model_time(model_ns);
-        let half_ns = total_ns.saturating_sub(model_ns) / 2;
-        lossless::note_section_candidates(
-            half_ns,
-            model_ns.saturating_add(half_ns),
-            local.total_len(),
-            global.total_len(),
-        );
-    }
-    if global.total_len() <= local.total_len() {
-        Ok(global)
-    } else {
-        Ok(local)
-    }
+    modular::build_best_sections(source, geometry, resources)
 }
 
 #[cfg(test)]

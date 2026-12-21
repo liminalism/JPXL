@@ -15,7 +15,6 @@ use crate::entropy::pack_signed;
 use crate::error::{EncodeError, Result};
 use crate::frame::Geometry;
 use crate::modular::{MaTree, ModularSource, Plane, Predictor};
-use crate::section::SectionStore;
 use crate::vardct::plan::ExtraChannelDecision;
 
 /// §K.3.1 pre-clustered context count.
@@ -213,21 +212,8 @@ pub fn write_patch_reference_frame(
         MaTree::single_leaf(Predictor::Gradient),
         true,
     );
-    let mut store = SectionStore::new();
-    if geom.is_single_section() {
-        store.push(crate::modular::encode_lf_global(&source, &geom)?);
-    } else {
-        let (local, global, _) = crate::modular::build_multi_section_stores_cached(
-            &source,
-            &geom,
-            crate::EncodeResources::serial(),
-        )?;
-        store = if global.total_len() <= local.total_len() {
-            global
-        } else {
-            local
-        };
-    }
+    let store =
+        crate::modular::build_best_sections(&source, &geom, crate::EncodeResources::serial())?;
     store.write(w)?;
     Ok(())
 }

@@ -542,6 +542,20 @@ pub fn plan_for(
     rct: bool,
     options: &EncodeOptions,
 ) -> Result<ValidatedLosslessPlan> {
+    plan_for_with_store(width, height, planes, rct, options, false).map(|(plan, _)| plan)
+}
+
+/// Like [`plan_for`], optionally returning the winning candidate's already
+/// serialized [`crate::section::SectionStore`] when Stage-C exact pricing ran
+/// so [`crate::encode`] does not re-encode the winning plan from scratch.
+pub(crate) fn plan_for_with_store(
+    width: u32,
+    height: u32,
+    planes: &[Plane],
+    rct: bool,
+    options: &EncodeOptions,
+    want_store: bool,
+) -> Result<(ValidatedLosslessPlan, Option<crate::section::SectionStore>)> {
     reset_multiplicity();
     let budget = ModularSearchBudget::for_effort(options.effort)
         .with_overrides(&options.modular_search_overrides)
@@ -676,7 +690,8 @@ pub fn plan_for(
                 tree,
             },
             nl_rct.unwrap_or(modular::RCT_TYPE_YCOCG),
-        );
+        )
+        .map(|plan| (plan, None));
     }
 
     if budget.search_is_a_foregone_conclusion() {
@@ -691,7 +706,8 @@ pub fn plan_for(
             palette: None,
             squeeze: false,
             tree: MaTree::single_leaf(predictor),
-        });
+        })
+        .map(|plan| (plan, None));
     }
 
     if options.palette_fast && budget.try_palette && matches!(planes.len(), 1 | 3 | 4) {
@@ -770,7 +786,8 @@ pub fn plan_for(
                     tree,
                 },
                 modular::RCT_TYPE_YCOCG,
-            );
+            )
+            .map(|plan| (plan, None));
         }
     }
 
@@ -781,7 +798,8 @@ pub fn plan_for(
         rct,
         budget,
         group_size_shift,
-        options.resources.workers_for(usize::MAX),
+        options.resources,
+        want_store,
         #[cfg(test)]
         FullSearchProbe::Normal,
     )
@@ -808,9 +826,11 @@ fn plan_by_full_search(
     rct: bool,
     budget: ModularSearchBudget,
     group_size_shift: u32,
-    workers: usize,
+    resources: crate::EncodeResources,
+    want_store: bool,
     #[cfg(test)] probe: FullSearchProbe,
-) -> Result<ValidatedLosslessPlan> {
+) -> Result<(ValidatedLosslessPlan, Option<crate::section::SectionStore>)> {
+    let workers = resources.workers_for(usize::MAX);
     #[cfg(test)]
     debug_assert!(
         probe == FullSearchProbe::ForegoneBudget || !budget.search_is_a_foregone_conclusion(),
@@ -981,6 +1001,27 @@ fn plan_by_full_search(
     }
 
     let mut best_cost = u64::MAX;
+    let mut best_store: Option<crate::section::SectionStore> = None;
+    let mut best_cheap_est: Option<u64> = None;
+    let price_candidate =
+        |source: &modular::ModularSource| -> Result<(u64, Option<crate::section::SectionStore>)> {
+            if want_store {
+                bump_exact();
+                let geometry =
+                    crate::frame::Geometry::new(source.width, source.height, group_size_shift)?;
+                let store = modular::build_best_sections(source, &geometry, resources)?;
+                let bits = u64::try_from(store.total_len())
+                    .unwrap_or(u64::MAX / 8)
+                    .saturating_mul(8);
+                Ok((bits, Some(store)))
+            } else {
+                let bits =
+                    total_cost_source(source, group_size_shift, PriceTier::Exact { workers })?;
+                Ok((bits, None))
+            }
+        };
+    let stage_c_fast_lz77 = if want_store { budget.fast_lz77 } else { true };
+
     if budget.try_palette || budget.try_squeeze || budget.weighted_challenger {
         let ma_source = modular::ModularSource::direct_shared_with_rct(
             width,
@@ -990,8 +1031,10 @@ fn plan_by_full_search(
             best_tree.clone(),
             true,
         )
-        .with_fast_lz77(true);
-        best_cost = total_cost_source(&ma_source, group_size_shift, PriceTier::Exact { workers })?;
+        .with_fast_lz77(stage_c_fast_lz77);
+        let (cost, store) = price_candidate(&ma_source)?;
+        best_cost = cost;
+        best_store = store;
         let high_depth = score_planes
             .iter()
             .flat_map(|p| p.iter().step_by(32))
@@ -1006,30 +1049,57 @@ fn plan_by_full_search(
                 grad_tree.clone(),
                 true,
             )
-            .with_fast_lz77(true);
-            let grad_cost =
-                total_cost_source(&grad_src, group_size_shift, PriceTier::Exact { workers })?;
+            .with_fast_lz77(stage_c_fast_lz77);
+            let (grad_cost, grad_store) = price_candidate(&grad_src)?;
             if grad_cost < best_cost {
                 best_cost = grad_cost;
                 best_tree = grad_tree;
+                best_store = grad_store;
             }
         }
     }
-    if budget.weighted_challenger
-        && let Some((cost, tree)) = weighted_challenger(
+    if budget.weighted_challenger && !best_tree.contains_predictor(Predictor::Weighted) {
+        // Stage-B cheap pre-screen (conservative +4% margin) before paying for
+        // a full Stage-C Exact price on the Weighted challenger.
+        let weighted_tree = MaTree::single_leaf(Predictor::Weighted);
+        let weighted_src = modular::ModularSource::direct_shared_with_rct(
             width,
             height,
             &shared_score,
             chosen_rct_type,
-            &best_tree,
-            best_cost,
-            group_size_shift,
-            workers,
+            weighted_tree.clone(),
             true,
-        )?
-    {
-        best_cost = cost;
-        best_tree = tree;
+        )
+        .with_fast_lz77(stage_c_fast_lz77);
+        let ma_est = match best_cheap_est {
+            Some(v) => v,
+            None => {
+                let cur_src = modular::ModularSource::direct_shared_with_rct(
+                    width,
+                    height,
+                    &shared_score,
+                    chosen_rct_type,
+                    best_tree.clone(),
+                    false,
+                );
+                bump_cheap();
+                modular::estimate_residual_bits_sampled_with(&cur_src, cheap_row_stride, workers)?
+                    .saturating_add(modular::ma_tree_bit_cost(&best_tree)?)
+            }
+        };
+        bump_cheap();
+        let w_est =
+            modular::estimate_residual_bits_sampled_with(&weighted_src, cheap_row_stride, workers)?
+                .saturating_add(modular::ma_tree_bit_cost(&weighted_tree)?);
+        if w_est <= ma_est.saturating_add(ma_est / 25).saturating_add(64) {
+            let (cost, store) = price_candidate(&weighted_src)?;
+            if cost < best_cost {
+                best_cost = cost;
+                best_tree = weighted_tree;
+                best_store = store;
+                best_cheap_est = Some(w_est);
+            }
+        }
     }
 
     // Exact-colour palette trial on *source* samples (sorted tuples + universal
@@ -1113,17 +1183,15 @@ fn plan_by_full_search(
         };
 
         if let Some((fwd, tree)) = winning_pal {
-            let cost = total_cost_source(
-                &modular::ModularSource::from_palette(fwd.clone(), tree.clone(), true)
-                    .with_fast_lz77(budget.fast_lz77),
-                group_size_shift,
-                PriceTier::Exact { workers },
-            )?;
+            let pal_src = modular::ModularSource::from_palette(fwd.clone(), tree.clone(), true)
+                .with_fast_lz77(budget.fast_lz77);
+            let (cost, store) = price_candidate(&pal_src)?;
             if cost < best_cost {
                 best_cost = cost;
                 best_tree = tree;
                 palette = Some(fwd);
                 chosen_rct_type = None;
+                best_store = store;
             }
         }
     }
@@ -1142,17 +1210,42 @@ fn plan_by_full_search(
             tree.clone(),
             true,
         )?
-        .with_fast_lz77(true);
-        let cost = total_cost_source(&source, group_size_shift, PriceTier::Exact { workers })?;
-        if cost < best_cost {
-            best_tree = tree;
-            use_squeeze = true;
+        .with_fast_lz77(stage_c_fast_lz77);
+        // Stage-B cheap pre-screen (+4% margin) before paying for a full
+        // Stage-C Exact squeeze encode.
+        let ma_est = match best_cheap_est {
+            Some(v) => v,
+            None => {
+                let cur_src = modular::ModularSource::direct_shared_with_rct(
+                    width,
+                    height,
+                    &shared_score,
+                    chosen_rct_type,
+                    best_tree.clone(),
+                    false,
+                );
+                bump_cheap();
+                modular::estimate_residual_bits_sampled_with(&cur_src, cheap_row_stride, workers)?
+                    .saturating_add(modular::ma_tree_bit_cost(&best_tree)?)
+            }
+        };
+        bump_cheap();
+        let sq_est =
+            modular::estimate_residual_bits_sampled_with(&source, cheap_row_stride, workers)?
+                .saturating_add(modular::ma_tree_bit_cost(&tree)?);
+        if sq_est <= ma_est.saturating_add(ma_est / 25).saturating_add(64) {
+            let (cost, store) = price_candidate(&source)?;
+            if cost < best_cost {
+                best_tree = tree;
+                use_squeeze = true;
+                best_store = store;
+            }
         }
     }
 
     let no_palette = palette.is_none();
     let active_rct = if no_palette { chosen_rct_type } else { None };
-    validate_with_rct_type(
+    let validated = validate_with_rct_type(
         LosslessPlan {
             group_size_shift,
             rct: active_rct.is_some(),
@@ -1161,7 +1254,8 @@ fn plan_by_full_search(
             tree: best_tree,
         },
         active_rct.unwrap_or(modular::RCT_TYPE_YCOCG),
-    )
+    )?;
+    Ok((validated, best_store))
 }
 
 /// Fast strided `Gradient` order-0 token-entropy estimate for screening RCTs.
@@ -1975,36 +2069,6 @@ fn build_palette_ma_tree(fwd: &PaletteForward) -> MaTree {
     })
 }
 
-/// The exact-priced Weighted challenger of efforts 2-6.
-#[allow(clippy::too_many_arguments, reason = "internal finalist challenger")]
-fn weighted_challenger(
-    width: u32,
-    height: u32,
-    shared_score: &[modular::SharedPlane],
-    rct_type: Option<u32>,
-    finalist: &MaTree,
-    finalist_cost: u64,
-    group_size_shift: u32,
-    workers: usize,
-    fast_lz77: bool,
-) -> Result<Option<(u64, MaTree)>> {
-    if finalist.contains_predictor(Predictor::Weighted) {
-        return Ok(None);
-    }
-    let tree = MaTree::single_leaf(Predictor::Weighted);
-    let source = modular::ModularSource::direct_shared_with_rct(
-        width,
-        height,
-        shared_score,
-        rct_type,
-        tree.clone(),
-        true,
-    )
-    .with_fast_lz77(fast_lz77);
-    let cost = total_cost_source(&source, group_size_shift, PriceTier::Exact { workers })?;
-    Ok((cost < finalist_cost).then_some((cost, tree)))
-}
-
 /// How residual candidates are priced (Stage-C exact finalist pricing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PriceTier {
@@ -2476,14 +2540,15 @@ mod tests {
 
                     let short = plan_for(width, height, subset, rct, &options)
                         .expect("short-circuited plan");
-                    let full = plan_by_full_search(
+                    let (full, _) = plan_by_full_search(
                         width,
                         height,
                         subset,
                         rct,
                         budget,
                         group_size_shift,
-                        1,
+                        crate::EncodeResources::serial(),
+                        false,
                         FullSearchProbe::ForegoneBudget,
                     )
                     .expect("full-search plan");
@@ -3216,14 +3281,15 @@ mod tests {
             for (name, plane) in [("textured", &textured), ("ramp", &ramp)] {
                 let with =
                     plan_for(w, h, std::slice::from_ref(plane), false, &options).expect("plan");
-                let base = plan_by_full_search(
+                let (base, _) = plan_by_full_search(
                     w,
                     h,
                     std::slice::from_ref(plane),
                     false,
                     without,
                     DEFAULT_GROUP_SIZE_SHIFT,
-                    1,
+                    crate::EncodeResources::serial(),
+                    false,
                     FullSearchProbe::Normal,
                 )
                 .expect("plan");
