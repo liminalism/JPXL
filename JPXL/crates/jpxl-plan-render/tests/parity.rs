@@ -512,6 +512,65 @@ fn adaptive_lf_smoothing_and_custom_dequant_match_the_decoder_across_lf_group_se
     );
 }
 
+#[test]
+fn streamed_render_matches_full_frame_bitwise() {
+    for &(w, h) in &[(512u32, 512u32), (533u32, 527u32)] {
+        let rgb = synthetic_rgb8(w, h, 41);
+        for (gaborish, epf_iters) in [(false, 0u8), (true, 0), (false, 1), (true, 2), (true, 3)] {
+            let target = RateTarget::BitsPerPixel(1.0);
+            let mut request = EncodeRequest::for_target(target);
+            request.restoration.gaborish = gaborish;
+            request.restoration.epf_iters = epf_iters;
+            let outcome = encode_srgb8_to_target(w, h, &rgb, &request, target).unwrap();
+            let pixels = outcome.plan.pixels();
+            let exec1 = jpxl_encode::EncodeResources::groups(1).executor();
+            let exec4 = jpxl_encode::EncodeResources::groups(4).executor();
+            let mut renderer = PlanRenderer::new().expect("renderer");
+            let (fw, fh, full) = renderer
+                .render_linear_at_depth_with(&pixels, 8, &exec1)
+                .expect("full render");
+            for (label, exec) in [("1t", &exec1), ("4t", &exec4)] {
+                let mut streamed = [
+                    vec![0.0f32; (w as usize) * (h as usize)],
+                    vec![0.0f32; (w as usize) * (h as usize)],
+                    vec![0.0f32; (w as usize) * (h as usize)],
+                ];
+                let mut seen_rows = 0usize;
+                let (sw, sh) = renderer
+                    .render_linear_at_depth_streamed_with(
+                        &pixels,
+                        8,
+                        exec,
+                        |row0, batch| -> Result<(), ()> {
+                            assert_eq!(row0, seen_rows);
+                            let rows = batch[0].len() / (w as usize);
+                            let lo = row0 * (w as usize);
+                            let hi = (row0 + rows) * (w as usize);
+                            for c in 0..3 {
+                                streamed[c][lo..hi].copy_from_slice(batch[c]);
+                            }
+                            seen_rows += rows;
+                            Ok(())
+                        },
+                    )
+                    .expect("streamed render")
+                    .expect("callback ok");
+                assert_eq!((sw, sh), (fw, fh));
+                assert_eq!(seen_rows, h as usize);
+                for c in 0..3 {
+                    for (i, (&got, &want)) in streamed[c].iter().zip(&full[c]).enumerate() {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{w}x{h} gab={gaborish} epf={epf_iters} {label} c={c} i={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Wall time of one 4 MP render under the production Balanced policy.
 /// Run with `cargo test --release -p jpxl-plan-render --test parity -- --ignored --nocapture timing`.
 #[test]

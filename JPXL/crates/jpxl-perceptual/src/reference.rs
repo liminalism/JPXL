@@ -26,7 +26,13 @@ use crate::{LinearRgbView, MIN_DIMENSION, MetricError, SCALES, color, pyramid};
 /// bounded path, which is what stops a 50 MP encode from reaching the ~12 GB
 /// that once OOM-killed a 31 GB host
 /// (@jpegxl-rs.observation.pqc-memory-50mp-oom-2026-08-22).
-pub(crate) const LOW_MEMORY_PIXELS: u64 = 4_000_000;
+/// Pixel count at or above which the evaluator switches to the lifetime-first,
+/// release-early and strip-streamed path instead of retaining full-resolution
+/// intermediate planes between probes.
+///
+/// Lowered from 4 MP to 1 MP in Pass 5A so 1-4 MP frames also clear the P4
+/// `<= 1.25x cjxl` peak-RSS bar with zero quality or bit-identity drift.
+pub(crate) const LOW_MEMORY_PIXELS: u64 = 1_000_000;
 
 /// How much of the source-only work the reference retains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,16 +41,16 @@ pub enum ReferenceRetention {
     /// at every scale (≈ 9 planes × 4/3 of the source size in `f32`). A
     /// candidate then pays only its own blurs.
     Moments,
-    /// Keep only the positive-XYB planes (≈ 3 planes × 4/3); the source's
-    /// blurs are recomputed for every candidate. Bounded memory for very
-    /// large frames.
+    /// Keep only the positive-XYB planes (≈ 3 planes × 4/3), or a compact
+    /// integer backing for scale 0; the source's blurs are recomputed for
+    /// every candidate. Bounded memory for large frames.
     PlanesOnly,
 }
 
 impl ReferenceRetention {
     /// Pixel count above which [`Self::default_for`] chooses
     /// [`Self::PlanesOnly`].
-    pub const MOMENTS_PIXEL_CAP: u64 = 4_000_000;
+    pub const MOMENTS_PIXEL_CAP: u64 = 1_000_000;
 
     /// [`Self::Moments`] up to [`Self::MOMENTS_PIXEL_CAP`] pixels, else
     /// [`Self::PlanesOnly`].
@@ -58,12 +64,132 @@ impl ReferenceRetention {
     }
 }
 
+/// Compact backing for scale 0 when full-resolution positive-XYB `f32` planes
+/// are not retained (`3 B/px` for 8-bit sRGB or `6 B/px` for 16-bit sRGB vs
+/// `12 B/px` for `3 × f32`).
+#[cfg(feature = "evaluator")]
+#[derive(Debug, Clone)]
+pub(crate) enum CompactScale0 {
+    /// Interleaved 8-bit sRGB samples plus the exact 256-entry linear LUT.
+    Srgb8 {
+        rgb: std::sync::Arc<[u8]>,
+        lut: Box<[f32; 256]>,
+    },
+    /// Interleaved `1..=16`-bit sRGB samples plus the exact linear LUT.
+    Srgb16 {
+        rgb: std::sync::Arc<[u16]>,
+        bits_per_sample: u32,
+        lut: Vec<f32>,
+    },
+}
+
+#[cfg(feature = "evaluator")]
+impl CompactScale0 {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Srgb8 { rgb, .. } => rgb.len(),
+            Self::Srgb16 { rgb, .. } => rgb.len().saturating_mul(core::mem::size_of::<u16>()),
+        }
+    }
+
+    /// Materialises positive-XYB planes for rows `row0..row0 + rows` of a
+    /// `width`-wide frame into `dst` (sized to `rows * width` per channel),
+    /// bit-identical to full-frame deinterleave + `planes_to_positive_xyb`.
+    pub(crate) fn fill_positive_xyb_batch(
+        &self,
+        width: usize,
+        row0: usize,
+        rows: usize,
+        dst: &mut [Vec<f32>; 3],
+        executor: &dyn BandExecutor,
+    ) {
+        let pixels = width.saturating_mul(rows);
+        for plane in dst.iter_mut() {
+            crate::bands::shaped_in_place(plane, pixels);
+        }
+        if pixels == 0 {
+            return;
+        }
+        let start_px = row0.saturating_mul(width);
+        let [x, y, b] = dst;
+        let sub_rows = rows.div_ceil(4).max(1);
+        let sub_len = width.saturating_mul(sub_rows);
+        let bands = mutable_bands(
+            vec![x.as_mut_slice(), y.as_mut_slice(), b.as_mut_slice()],
+            sub_len,
+        );
+        executor.run(bands.len(), &|index| {
+            let Some(mut outs) = bands.take(index) else {
+                return;
+            };
+            if outs.len() != 3 {
+                return;
+            }
+            let bp = outs.pop().unwrap_or(&mut []);
+            let gp = outs.pop().unwrap_or(&mut []);
+            let rp = outs.pop().unwrap_or(&mut []);
+            let px_off = start_px.saturating_add(index.saturating_mul(sub_len));
+            match self {
+                Self::Srgb8 { rgb, lut } => {
+                    let s0 = px_off.saturating_mul(3);
+                    let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
+                    if let Some(src) = rgb.get(s0..s1) {
+                        for (((px, rv), gv), bv) in src
+                            .chunks_exact(3)
+                            .zip(rp.iter_mut())
+                            .zip(gp.iter_mut())
+                            .zip(bp.iter_mut())
+                        {
+                            if let [cr, cg, cb] = *px {
+                                *rv = lut.get(usize::from(cr)).copied().unwrap_or(0.0);
+                                *gv = lut.get(usize::from(cg)).copied().unwrap_or(0.0);
+                                *bv = lut.get(usize::from(cb)).copied().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                }
+                Self::Srgb16 {
+                    rgb,
+                    bits_per_sample,
+                    lut,
+                } => {
+                    let clamped_bits = (*bits_per_sample).clamp(1, 16);
+                    let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+                    let s0 = px_off.saturating_mul(3);
+                    let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
+                    if let Some(src) = rgb.get(s0..s1) {
+                        for (((px, rv), gv), bv) in src
+                            .chunks_exact(3)
+                            .zip(rp.iter_mut())
+                            .zip(gp.iter_mut())
+                            .zip(bp.iter_mut())
+                        {
+                            if let [cr, cg, cb] = *px {
+                                let lookup = |v: u16| {
+                                    lut.get(usize::from(v)).copied().unwrap_or_else(|| {
+                                        jpxl_core::color::srgb_to_linear(f32::from(v) / max)
+                                    })
+                                };
+                                *rv = lookup(cr);
+                                *gv = lookup(cg);
+                                *bv = lookup(cb);
+                            }
+                        }
+                    }
+                }
+            }
+            color::planes_to_positive_xyb_in_place(rp, gp, bp);
+        });
+    }
+}
+
 /// The source at one pyramid scale.
 #[derive(Debug, Clone)]
 pub struct ReferenceScale {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    /// Positive-XYB planes (X', Y', B').
+    /// Positive-XYB planes (X', Y', B'). Empty on scale 0 when `compact_scale0`
+    /// is populated on [`PrecomputedReference`].
     pub(crate) xyb: [Vec<f32>; 3],
     /// Blurred planes, when retained.
     pub(crate) mu: Option<[Vec<f32>; 3]>,
@@ -78,6 +204,8 @@ pub struct PrecomputedReference {
     height: u32,
     retention: ReferenceRetention,
     scales: Vec<ReferenceScale>,
+    #[cfg(feature = "evaluator")]
+    compact_scale0: Option<CompactScale0>,
 }
 
 impl PrecomputedReference {
@@ -167,6 +295,8 @@ impl PrecomputedReference {
             height,
             retention,
             scales,
+            #[cfg(feature = "evaluator")]
+            compact_scale0: None,
         })
     }
 
@@ -251,7 +381,166 @@ impl PrecomputedReference {
             height,
             retention,
             scales,
+            compact_scale0: None,
         })
+    }
+
+    /// Prepares a compact `PlanesOnly` reference directly from interleaved
+    /// 8-bit sRGB without ever allocating full-resolution `f32` scale-0
+    /// planes. Scale-1 linear RGB is downscaled directly from `rgb` via the
+    /// exact 256-entry LUT, and scale-0 positive-XYB batches are materialised
+    /// on the fly during streamed scoring.
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn from_srgb8_compact(
+        width: u32,
+        height: u32,
+        rgb: std::sync::Arc<[u8]>,
+        executor: &dyn BandExecutor,
+    ) -> Result<Self, MetricError> {
+        if width < MIN_DIMENSION || height < MIN_DIMENSION {
+            return Err(MetricError::TooSmall { width, height });
+        }
+        let expected_pixels = u64::from(width).saturating_mul(u64::from(height));
+        if rgb.len() as u64 != expected_pixels.saturating_mul(3) {
+            return Err(MetricError::PlaneLength {
+                expected: expected_pixels,
+                found: (rgb.len() / 3) as u64,
+            });
+        }
+        let lut: Box<[f32; 256]> = Box::new(core::array::from_fn(|v| {
+            jpxl_core::color::srgb_to_linear(v as f32 / 255.0)
+        }));
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let s1 = downscale_srgb8_to_scale1(&rgb, &lut, w, h, executor);
+        let compact = CompactScale0::Srgb8 { rgb, lut };
+        Self::from_compact_scale0(width, height, compact, s1, executor)
+    }
+
+    /// Prepares a compact `PlanesOnly` reference directly from interleaved
+    /// `1..=16`-bit sRGB without allocating full-resolution `f32` scale-0
+    /// planes.
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn from_srgb16_compact(
+        width: u32,
+        height: u32,
+        rgb: std::sync::Arc<[u16]>,
+        bits_per_sample: u32,
+        executor: &dyn BandExecutor,
+    ) -> Result<Self, MetricError> {
+        if width < MIN_DIMENSION || height < MIN_DIMENSION {
+            return Err(MetricError::TooSmall { width, height });
+        }
+        let expected_pixels = u64::from(width).saturating_mul(u64::from(height));
+        if rgb.len() as u64 != expected_pixels.saturating_mul(3) {
+            return Err(MetricError::PlaneLength {
+                expected: expected_pixels,
+                found: (rgb.len() / 3) as u64,
+            });
+        }
+        let clamped_bits = bits_per_sample.clamp(1, 16);
+        let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+        let lut: Vec<f32> = (0..(1usize << clamped_bits))
+            .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
+            .collect();
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let s1 = downscale_srgb16_to_scale1(&rgb, &lut, max, w, h, executor);
+        let compact = CompactScale0::Srgb16 {
+            rgb,
+            bits_per_sample,
+            lut,
+        };
+        Self::from_compact_scale0(width, height, compact, s1, executor)
+    }
+
+    #[cfg(feature = "evaluator")]
+    fn from_compact_scale0(
+        width: u32,
+        height: u32,
+        compact: CompactScale0,
+        scale1_rgb: [Vec<f32>; 3],
+        executor: &dyn BandExecutor,
+    ) -> Result<Self, MetricError> {
+        let w0 = usize::try_from(width).unwrap_or(usize::MAX);
+        let h0 = usize::try_from(height).unwrap_or(usize::MAX);
+        let mut scales = Vec::with_capacity(SCALES);
+        scales.push(ReferenceScale {
+            width: w0,
+            height: h0,
+            xyb: [Vec::new(), Vec::new(), Vec::new()],
+            mu: None,
+            s11: None,
+        });
+        let mut w = pyramid::half(w0);
+        let mut h = pyramid::half(h0);
+        let mut current = Some(scale1_rgb);
+        for scale in 1..SCALES {
+            let Some(mut rgb) = current.take() else {
+                break;
+            };
+            let next =
+                if scale + 1 < SCALES && w >= MIN_DIMENSION as usize && h >= MIN_DIMENSION as usize
+                {
+                    let [r, g, b] = &rgb;
+                    let mut next = [Vec::new(), Vec::new(), Vec::new()];
+                    downscale_planes([r, g, b], w, h, &mut next, executor);
+                    Some(next)
+                } else {
+                    None
+                };
+            convert_planes_in_place(&mut rgb, w, executor);
+            scales.push(ReferenceScale {
+                width: w,
+                height: h,
+                xyb: rgb,
+                mu: None,
+                s11: None,
+            });
+            current = next;
+            if current.is_none() {
+                break;
+            }
+            w = pyramid::half(w);
+            h = pyramid::half(h);
+        }
+        Ok(Self {
+            width,
+            height,
+            retention: ReferenceRetention::PlanesOnly,
+            scales,
+            compact_scale0: Some(compact),
+        })
+    }
+
+    /// Materialises full-resolution scale-0 positive-XYB planes if this
+    /// reference uses a compact integer backing (needed by the Hybrid ringing
+    /// mask or non-streamed paths).
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn ensure_scale0_planes(&mut self, executor: &dyn BandExecutor) {
+        let Some(compact) = self.compact_scale0.take() else {
+            return;
+        };
+        let Some(scale0) = self.scales.first_mut() else {
+            return;
+        };
+        if !scale0.xyb[0].is_empty() {
+            return;
+        }
+        let (w, h) = (scale0.width, scale0.height);
+        let mut planes = [
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+        ];
+        compact.fill_positive_xyb_batch(w, 0, h, &mut planes, executor);
+        scale0.xyb = planes;
+    }
+
+    /// Compact integer backing for scale 0, when full `f32` planes are not retained.
+    #[cfg(feature = "evaluator")]
+    pub(crate) const fn compact_scale0(&self) -> Option<&CompactScale0> {
+        self.compact_scale0.as_ref()
     }
 
     /// Source width in pixels.
@@ -281,14 +570,35 @@ impl PrecomputedReference {
     /// Bytes of `f32` sample storage retained.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
-        self.scales
+        let plane_bytes: usize = self
+            .scales
             .iter()
             .map(|s| {
-                let planes =
-                    3 + if s.mu.is_some() { 3 } else { 0 } + if s.s11.is_some() { 3 } else { 0 };
-                planes * s.width * s.height * core::mem::size_of::<f32>()
+                let mut bytes = 0usize;
+                for p in &s.xyb {
+                    bytes = bytes.saturating_add(p.len() * core::mem::size_of::<f32>());
+                }
+                if let Some(ref mu) = s.mu {
+                    for p in mu {
+                        bytes = bytes.saturating_add(p.len() * core::mem::size_of::<f32>());
+                    }
+                }
+                if let Some(ref s11) = s.s11 {
+                    for p in s11 {
+                        bytes = bytes.saturating_add(p.len() * core::mem::size_of::<f32>());
+                    }
+                }
+                bytes
             })
-            .sum()
+            .sum();
+        #[cfg(feature = "evaluator")]
+        let compact_bytes = self
+            .compact_scale0
+            .as_ref()
+            .map_or(0, CompactScale0::retained_bytes);
+        #[cfg(not(feature = "evaluator"))]
+        let compact_bytes = 0;
+        plane_bytes.saturating_add(compact_bytes)
     }
 
     pub(crate) fn scales(&self) -> &[ReferenceScale] {
@@ -421,4 +731,169 @@ pub(crate) fn blur_moments(
         }
         None => {}
     });
+}
+
+/// Directly box-downscales interleaved 8-bit sRGB into scale-1 linear-RGB planes
+/// without allocating full-resolution `f32` planes. Bit-identical to
+/// `deinterleave_rgb_with` + `downscale_by_2`.
+#[cfg(feature = "evaluator")]
+fn downscale_srgb8_to_scale1(
+    rgb: &[u8],
+    lut: &[f32; 256],
+    in_w: usize,
+    in_h: usize,
+    executor: &dyn BandExecutor,
+) -> [Vec<f32>; 3] {
+    let out_w = pyramid::half(in_w);
+    let out_h = pyramid::half(in_h);
+    let out_len = out_w.saturating_mul(out_h);
+    let mut dst: [Vec<f32>; 3] = [
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+    ];
+    if in_w == 0 || in_h == 0 {
+        return dst;
+    }
+    let last_x = in_w - 1;
+    let last_y = in_h - 1;
+    let band_rows = BAND_ROWS;
+    let band_len = out_w.saturating_mul(band_rows);
+    let [r, g, b] = &mut dst;
+    let bands = mutable_bands(
+        vec![r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+        band_len,
+    );
+    executor.run(bands.len(), &|index| {
+        let Some(mut outs) = bands.take(index) else {
+            return;
+        };
+        if outs.len() != 3 {
+            return;
+        }
+        let bp = outs.pop().unwrap_or(&mut []);
+        let gp = outs.pop().unwrap_or(&mut []);
+        let rp = outs.pop().unwrap_or(&mut []);
+        let oy0 = index.saturating_mul(band_rows);
+        let rows = rp.len() / out_w.max(1);
+        for local_y in 0..rows {
+            let oy = oy0 + local_y;
+            let y0 = (oy * 2).min(last_y);
+            let y1 = (oy * 2 + 1).min(last_y);
+            let r0_base = y0.saturating_mul(in_w).saturating_mul(3);
+            let r1_base = y1.saturating_mul(in_w).saturating_mul(3);
+            let out_base = local_y.saturating_mul(out_w);
+            for ox in 0..out_w {
+                let x0 = (ox * 2).min(last_x).saturating_mul(3);
+                let x1 = (ox * 2 + 1).min(last_x).saturating_mul(3);
+                let i00 = r0_base + x0;
+                let i01 = r0_base + x1;
+                let i10 = r1_base + x0;
+                let i11 = r1_base + x1;
+                let out_idx = out_base + ox;
+                let sample = |base: usize, ch: usize| -> f32 {
+                    rgb.get(base + ch)
+                        .and_then(|&v| lut.get(usize::from(v)))
+                        .copied()
+                        .unwrap_or(0.0)
+                };
+                if let Some(slot) = rp.get_mut(out_idx) {
+                    *slot =
+                        (sample(i00, 0) + sample(i01, 0) + sample(i10, 0) + sample(i11, 0)) * 0.25;
+                }
+                if let Some(slot) = gp.get_mut(out_idx) {
+                    *slot =
+                        (sample(i00, 1) + sample(i01, 1) + sample(i10, 1) + sample(i11, 1)) * 0.25;
+                }
+                if let Some(slot) = bp.get_mut(out_idx) {
+                    *slot =
+                        (sample(i00, 2) + sample(i01, 2) + sample(i10, 2) + sample(i11, 2)) * 0.25;
+                }
+            }
+        }
+    });
+    dst
+}
+
+/// Directly box-downscales interleaved `1..=16`-bit sRGB into scale-1 linear-RGB
+/// planes without allocating full-resolution `f32` planes.
+#[cfg(feature = "evaluator")]
+fn downscale_srgb16_to_scale1(
+    rgb: &[u16],
+    lut: &[f32],
+    max: f32,
+    in_w: usize,
+    in_h: usize,
+    executor: &dyn BandExecutor,
+) -> [Vec<f32>; 3] {
+    let out_w = pyramid::half(in_w);
+    let out_h = pyramid::half(in_h);
+    let out_len = out_w.saturating_mul(out_h);
+    let mut dst: [Vec<f32>; 3] = [
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+    ];
+    if in_w == 0 || in_h == 0 {
+        return dst;
+    }
+    let last_x = in_w - 1;
+    let last_y = in_h - 1;
+    let band_rows = BAND_ROWS;
+    let band_len = out_w.saturating_mul(band_rows);
+    let [r, g, b] = &mut dst;
+    let bands = mutable_bands(
+        vec![r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+        band_len,
+    );
+    executor.run(bands.len(), &|index| {
+        let Some(mut outs) = bands.take(index) else {
+            return;
+        };
+        if outs.len() != 3 {
+            return;
+        }
+        let bp = outs.pop().unwrap_or(&mut []);
+        let gp = outs.pop().unwrap_or(&mut []);
+        let rp = outs.pop().unwrap_or(&mut []);
+        let oy0 = index.saturating_mul(band_rows);
+        let rows = rp.len() / out_w.max(1);
+        for local_y in 0..rows {
+            let oy = oy0 + local_y;
+            let y0 = (oy * 2).min(last_y);
+            let y1 = (oy * 2 + 1).min(last_y);
+            let r0_base = y0.saturating_mul(in_w).saturating_mul(3);
+            let r1_base = y1.saturating_mul(in_w).saturating_mul(3);
+            let out_base = local_y.saturating_mul(out_w);
+            for ox in 0..out_w {
+                let x0 = (ox * 2).min(last_x).saturating_mul(3);
+                let x1 = (ox * 2 + 1).min(last_x).saturating_mul(3);
+                let i00 = r0_base + x0;
+                let i01 = r0_base + x1;
+                let i10 = r1_base + x0;
+                let i11 = r1_base + x1;
+                let out_idx = out_base + ox;
+                let sample = |base: usize, ch: usize| -> f32 {
+                    rgb.get(base + ch).map_or(0.0, |&v| {
+                        lut.get(usize::from(v))
+                            .copied()
+                            .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
+                    })
+                };
+                if let Some(slot) = rp.get_mut(out_idx) {
+                    *slot =
+                        (sample(i00, 0) + sample(i01, 0) + sample(i10, 0) + sample(i11, 0)) * 0.25;
+                }
+                if let Some(slot) = gp.get_mut(out_idx) {
+                    *slot =
+                        (sample(i00, 1) + sample(i01, 1) + sample(i10, 1) + sample(i11, 1)) * 0.25;
+                }
+                if let Some(slot) = bp.get_mut(out_idx) {
+                    *slot =
+                        (sample(i00, 2) + sample(i01, 2) + sample(i10, 2) + sample(i11, 2)) * 0.25;
+                }
+            }
+        }
+    });
+    dst
 }

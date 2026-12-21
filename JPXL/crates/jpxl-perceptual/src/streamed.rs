@@ -392,6 +392,432 @@ pub(crate) fn channel_terms(
     channels
 }
 
+/// Push-driven streamed scorer for scale 0: consumes `BAND_ROWS`-row (32-row)
+/// positive-XYB batches one at a time using a 4-slot batch ring (~10 MiB at
+/// 3384px width) instead of retaining full-resolution `f32` planes (~371 MiB).
+///
+/// Bit-identical to [`channel_terms`] by construction: every superstep executes
+/// the exact same horizontal blur, vertical recursion, and pooling order.
+#[cfg(feature = "evaluator")]
+pub(crate) struct StreamedScale0Scorer {
+    width: usize,
+    height: usize,
+    batches: usize,
+    retention: ReferenceRetention,
+    per_channel: usize,
+    totals: [MapSums; 3],
+    zeros: Vec<f32>,
+    ref_ring: [[Vec<f32>; 3]; TEMP_SLOTS],
+    cand_ring: [[Vec<f32>; 3]; TEMP_SLOTS],
+    next_batch: usize,
+}
+
+#[cfg(feature = "evaluator")]
+impl StreamedScale0Scorer {
+    pub(crate) fn new(
+        scratch: &mut Scratch,
+        width: usize,
+        height: usize,
+        retention: ReferenceRetention,
+    ) -> Self {
+        let per_channel = match retention {
+            ReferenceRetention::Moments => CANDIDATE_MAPS,
+            ReferenceRetention::PlanesOnly => ALL_MAPS,
+        };
+        let strips = width.div_ceil(STRIP);
+        scratch
+            .maps
+            .resize_with(3 * per_channel, MapPipeline::default);
+        for pipeline in &mut scratch.maps {
+            pipeline.states.resize_with(strips, || StripState::new(0));
+            pipeline.states.truncate(strips);
+            for (i, state) in pipeline.states.iter_mut().enumerate() {
+                let x0 = i * STRIP;
+                state.reset(width.saturating_sub(x0).min(STRIP));
+            }
+        }
+        Self {
+            width,
+            height,
+            batches: band_count(height),
+            retention,
+            per_channel,
+            totals: [MapSums::default(); 3],
+            zeros: vec![0.0f32; width],
+            ref_ring: core::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new()]),
+            cand_ring: core::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new()]),
+            next_batch: 0,
+        }
+    }
+
+    /// Consumes the next 32-row linear-RGB candidate batch (converting it to
+    /// positive XYB into the candidate ring slot) and the corresponding
+    /// reference batch (from `compact` when present, else `reference.xyb`),
+    /// then advances one superstep.
+    pub(crate) fn push_linear_batch(
+        &mut self,
+        scratch: &mut Scratch,
+        reference: &ReferenceScale,
+        compact: Option<&crate::reference::CompactScale0>,
+        cand_linear: [&[f32]; 3],
+        executor: &dyn BandExecutor,
+    ) {
+        let b = self.next_batch;
+        if b >= self.batches {
+            return;
+        }
+        let rows = self
+            .height
+            .saturating_sub(b.saturating_mul(BAND_ROWS))
+            .min(BAND_ROWS);
+        let pixels = self.width.saturating_mul(rows);
+        let slot = b % TEMP_SLOTS;
+
+        // Convert candidate linear-RGB batch to positive XYB into `cand_ring[slot]`.
+        if let Some(cand_slot) = self.cand_ring.get_mut(slot) {
+            for plane in cand_slot.iter_mut() {
+                crate::bands::shaped_in_place(plane, pixels);
+            }
+            if pixels > 0 {
+                let sub_rows = rows.div_ceil(4).max(1);
+                let sub_len = self.width.saturating_mul(sub_rows);
+                let [cx, cy, cb] = cand_slot;
+                let bands = crate::bands::mutable_bands(
+                    vec![cx.as_mut_slice(), cy.as_mut_slice(), cb.as_mut_slice()],
+                    sub_len,
+                );
+                executor.run(bands.len(), &|index| {
+                    let Some(mut outs) = bands.take(index) else {
+                        return;
+                    };
+                    if outs.len() != 3 {
+                        return;
+                    }
+                    let bp = outs.pop().unwrap_or(&mut []);
+                    let gp = outs.pop().unwrap_or(&mut []);
+                    let rp = outs.pop().unwrap_or(&mut []);
+                    let lo = index.saturating_mul(sub_len);
+                    let hi = lo.saturating_add(rp.len());
+                    crate::color::planes_to_positive_xyb(
+                        cand_linear[0].get(lo..hi).unwrap_or(&[]),
+                        cand_linear[1].get(lo..hi).unwrap_or(&[]),
+                        cand_linear[2].get(lo..hi).unwrap_or(&[]),
+                        rp,
+                        gp,
+                        bp,
+                    );
+                });
+            }
+        }
+
+        // Populate `ref_ring[slot]` when scale-0 reference is compact-backed.
+        if let Some(compact) = compact
+            && let Some(ref_slot) = self.ref_ring.get_mut(slot)
+        {
+            compact.fill_positive_xyb_batch(
+                self.width,
+                b.saturating_mul(BAND_ROWS),
+                rows,
+                ref_slot,
+                executor,
+            );
+        }
+
+        self.run_superstep(scratch, reference, compact.is_some(), b, executor);
+        self.next_batch = b.saturating_add(1);
+    }
+
+    /// Consumes the next 32-row already-converted positive-XYB candidate batch.
+    pub(crate) fn push_xyb_batch(
+        &mut self,
+        scratch: &mut Scratch,
+        reference: &ReferenceScale,
+        compact: Option<&crate::reference::CompactScale0>,
+        cand_xyb: [&[f32]; 3],
+        executor: &dyn BandExecutor,
+    ) {
+        let b = self.next_batch;
+        if b >= self.batches {
+            return;
+        }
+        let rows = self
+            .height
+            .saturating_sub(b.saturating_mul(BAND_ROWS))
+            .min(BAND_ROWS);
+        let pixels = self.width.saturating_mul(rows);
+        let slot = b % TEMP_SLOTS;
+        if let Some(cand_slot) = self.cand_ring.get_mut(slot) {
+            for (dst, src) in cand_slot.iter_mut().zip(cand_xyb) {
+                crate::bands::shaped_in_place(dst, pixels);
+                if let Some(s) = src.get(..pixels) {
+                    dst.copy_from_slice(s);
+                }
+            }
+        }
+        if let Some(compact) = compact
+            && let Some(ref_slot) = self.ref_ring.get_mut(slot)
+        {
+            compact.fill_positive_xyb_batch(
+                self.width,
+                b.saturating_mul(BAND_ROWS),
+                rows,
+                ref_slot,
+                executor,
+            );
+        }
+        self.run_superstep(scratch, reference, compact.is_some(), b, executor);
+        self.next_batch = b.saturating_add(1);
+    }
+
+    /// Flushes the remaining 3 supersteps and returns the normalized terms.
+    pub(crate) fn finish(
+        mut self,
+        scratch: &mut Scratch,
+        reference: &ReferenceScale,
+        has_compact_ref: bool,
+        executor: &dyn BandExecutor,
+    ) -> [ChannelTerms; 3] {
+        for s in self.batches..self.batches.saturating_add(3) {
+            self.run_superstep(scratch, reference, has_compact_ref, s, executor);
+        }
+        let pixels = self.width.saturating_mul(self.height);
+        let mut channels = [ChannelTerms::default(); 3];
+        for (out, total) in channels.iter_mut().zip(&self.totals) {
+            *out = ChannelTerms::from_sums(total, pixels);
+        }
+        channels
+    }
+
+    fn run_superstep(
+        &mut self,
+        scratch: &mut Scratch,
+        reference: &ReferenceScale,
+        has_compact_ref: bool,
+        s: usize,
+        executor: &dyn BandExecutor,
+    ) {
+        let width = self.width;
+        let height = self.height;
+        let batches = self.batches;
+        let per_channel = self.per_channel;
+        let retention = self.retention;
+        let strips = width.div_ceil(STRIP);
+        let band_len = width.saturating_mul(BAND_ROWS);
+        let rows_in = |b: usize| height.saturating_sub(b * BAND_ROWS).min(BAND_ROWS);
+        let height_i = isize::try_from(height).unwrap_or(isize::MAX);
+
+        let hb = (s < batches).then_some(s);
+        let vb = s.checked_sub(2).filter(|&b| b < batches);
+        let pb = s.checked_sub(3).filter(|&b| b < batches);
+
+        let mut ctxs: Vec<MapCtx<'_>> = Vec::with_capacity(scratch.maps.len());
+        let mut row_sources: Vec<Option<RowSource<'_>>> = Vec::with_capacity(scratch.maps.len());
+        let mut disjoints: Vec<Option<DisjointColumns>> = Vec::with_capacity(scratch.maps.len());
+        let mut pool_inputs = [PoolInputs::default(); 3];
+        for (mi, pipeline) in scratch.maps.iter_mut().enumerate() {
+            let channel = mi / per_channel;
+            let kind = mi % per_channel;
+            let MapPipeline { temp, out, states } = pipeline;
+
+            let mut slot_refs: [&[f32]; TEMP_SLOTS] = [&[]; TEMP_SLOTS];
+            let mut horiz_out: Option<&mut [f32]> = None;
+            let [t0, t1, t2, t3] = temp;
+            for (si, slot) in [t0, t1, t2, t3].into_iter().enumerate() {
+                match hb {
+                    Some(b) if b % TEMP_SLOTS == si => {
+                        slot.resize(rows_in(b) * width, 0.0);
+                        horiz_out = Some(slot.as_mut_slice());
+                    }
+                    _ => {
+                        if let Some(shared) = slot_refs.get_mut(si) {
+                            *shared = slot.as_slice();
+                        }
+                    }
+                }
+            }
+
+            let [o0, o1] = out;
+            let mut pool_slot: Option<&[f32]> = None;
+            let mut vert_out: Option<DisjointColumns> = None;
+            for (oi, slot) in [o0, o1].into_iter().enumerate() {
+                if let Some(b) = vb.filter(|&b| b % OUT_SLOTS == oi) {
+                    slot.resize(rows_in(b) * width, 0.0);
+                    vert_out = Some(DisjointColumns::new(slot.as_mut_slice()));
+                } else if pb.is_some_and(|b| b % OUT_SLOTS == oi) {
+                    pool_slot = Some(slot.as_slice());
+                }
+            }
+            disjoints.push(vert_out);
+
+            if let (Some(slice), Some(inputs)) = (pool_slot, pool_inputs.get_mut(channel)) {
+                match kind {
+                    0 => inputs.mu2 = slice,
+                    1 => inputs.s22 = slice,
+                    2 => inputs.s12 = slice,
+                    3 => inputs.ref_mu = Some(slice),
+                    _ => inputs.ref_s11 = Some(slice),
+                }
+            }
+
+            row_sources.push(vb.map(|_| RowSource {
+                slots: slot_refs,
+                zeros: self.zeros.as_slice(),
+                width,
+                height: height_i,
+            }));
+            ctxs.push(MapCtx { horiz_out, states });
+        }
+
+        let mut items: Vec<Item<'_>> = Vec::new();
+        let mut ctx_iter = ctxs.into_iter();
+        for channel in 0..3 {
+            let mut ch_ctxs: [Option<MapCtx<'_>>; ALL_MAPS] = core::array::from_fn(|_| None);
+            for slot in ch_ctxs.iter_mut().take(per_channel) {
+                *slot = ctx_iter.next();
+            }
+
+            if let Some(b) = hb {
+                let cband = self
+                    .cand_ring
+                    .get(b % TEMP_SLOTS)
+                    .and_then(|arr| arr.get(channel))
+                    .map_or(&[][..], Vec::as_slice);
+                let rband = if has_compact_ref {
+                    self.ref_ring
+                        .get(b % TEMP_SLOTS)
+                        .and_then(|arr| arr.get(channel))
+                        .map_or(&[][..], Vec::as_slice)
+                } else {
+                    let refp = reference.xyb.get(channel).map_or(&[][..], Vec::as_slice);
+                    band_of(refp, b, band_len)
+                };
+                let [c0, c1, c2, c3, c4] = &mut ch_ctxs;
+                let out_mu2 = c0.as_mut().and_then(|c| c.horiz_out.take());
+                let out_s22 = c1.as_mut().and_then(|c| c.horiz_out.take());
+                if let (Some(o0), Some(o1)) = (out_mu2, out_s22) {
+                    items.push(Item::HorizPair(cband, o0, o1, width));
+                }
+                if let Some(o2) = c2.as_mut().and_then(|c| c.horiz_out.take()) {
+                    items.push(Item::Horiz(BlurInput::Product(rband, cband), o2, width));
+                }
+                if per_channel == ALL_MAPS {
+                    let out_rmu = c3.as_mut().and_then(|c| c.horiz_out.take());
+                    let out_rs11 = c4.as_mut().and_then(|c| c.horiz_out.take());
+                    if let (Some(o3), Some(o4)) = (out_rmu, out_rs11) {
+                        items.push(Item::HorizPair(rband, o3, o4, width));
+                    }
+                }
+            }
+
+            if let Some(b) = vb {
+                let batch_rows = rows_in(b);
+                let base_mi = channel * per_channel;
+                let mut state_iters: [Option<core::slice::IterMut<'_, StripState>>; ALL_MAPS] =
+                    core::array::from_fn(|_| None);
+                for (iter_slot, ctx) in state_iters.iter_mut().zip(ch_ctxs).take(per_channel) {
+                    if let Some(ctx) = ctx {
+                        *iter_slot = Some(ctx.states.iter_mut());
+                    }
+                }
+                for t in 0..strips {
+                    let x0 = t * STRIP;
+                    let cols = width.saturating_sub(x0).min(STRIP);
+                    let mut maps: [Option<VertMap<'_>>; ALL_MAPS] = core::array::from_fn(|_| None);
+                    let mut any = false;
+                    for (k, (iter_slot, map_slot)) in state_iters
+                        .iter_mut()
+                        .zip(maps.iter_mut())
+                        .enumerate()
+                        .take(per_channel)
+                    {
+                        let rows = row_sources.get(base_mi + k).and_then(Option::as_ref);
+                        let state = iter_slot.as_mut().and_then(Iterator::next);
+                        let out = disjoints.get(base_mi + k).and_then(Option::as_ref);
+                        if let (Some(rows), Some(state), Some(out)) = (rows, state, out) {
+                            *map_slot = Some(VertMap { rows, state, out });
+                            any = true;
+                        }
+                    }
+                    if any {
+                        items.push(Item::VertChannel(VertChannelJob {
+                            maps,
+                            x0,
+                            cols,
+                            batch: b,
+                            batch_rows,
+                            width,
+                        }));
+                    }
+                }
+            }
+        }
+        if let Some(b) = pb {
+            for ((channel, inputs), total) in
+                pool_inputs.iter().enumerate().zip(self.totals.iter_mut())
+            {
+                let img1 = if has_compact_ref {
+                    self.ref_ring
+                        .get(b % TEMP_SLOTS)
+                        .and_then(|arr| arr.get(channel))
+                        .map_or(&[][..], Vec::as_slice)
+                } else {
+                    let refp = reference.xyb.get(channel).map_or(&[][..], Vec::as_slice);
+                    band_of(refp, b, band_len)
+                };
+                let img2 = self
+                    .cand_ring
+                    .get(b % TEMP_SLOTS)
+                    .and_then(|arr| arr.get(channel))
+                    .map_or(&[][..], Vec::as_slice);
+                let (mu1, s11): (&[f32], &[f32]) = match retention {
+                    ReferenceRetention::Moments => (
+                        reference
+                            .mu
+                            .as_ref()
+                            .and_then(|m| m.get(channel))
+                            .map_or(&[][..], |p| band_of(p, b, band_len)),
+                        reference
+                            .s11
+                            .as_ref()
+                            .and_then(|m| m.get(channel))
+                            .map_or(&[][..], |p| band_of(p, b, band_len)),
+                    ),
+                    ReferenceRetention::PlanesOnly => {
+                        (inputs.ref_mu.unwrap_or(&[]), inputs.ref_s11.unwrap_or(&[]))
+                    }
+                };
+                items.push(Item::Pool(PoolJob {
+                    bands: MomentBands {
+                        img1,
+                        mu1,
+                        s11,
+                        img2,
+                        mu2: inputs.mu2,
+                        s22: inputs.s22,
+                        s12: inputs.s12,
+                    },
+                    total,
+                }));
+            }
+        }
+
+        let handoff = Handoff::new(items);
+        executor.run(handoff.len(), &|index| match handoff.take(index) {
+            Some(Item::Horiz(input, out_band, w)) => horizontal_band(input, out_band, w),
+            Some(Item::HorizPair(in_band, out_p, out_s, w)) => {
+                horizontal_band_plane_and_square(in_band, out_p, out_s, w);
+            }
+            Some(Item::VertChannel(job)) => vert_channel_batch(job),
+            Some(Item::Pool(job)) => {
+                let mut partial = MapSums::default();
+                accumulate_band(&job.bands, &mut partial);
+                job.total.add(&partial);
+            }
+            None => {}
+        });
+    }
+}
+
 /// One channel's vertical advance for one column strip across all active maps.
 /// Dispatched to an AVX2 build where the host supports it.
 fn vert_channel_batch(job: VertChannelJob<'_>) {

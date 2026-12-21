@@ -99,12 +99,35 @@ impl<'e> PlanRenderEvaluator<'e> {
         rgb: &[u8],
         executor: &'e EncodeExecutor,
     ) -> Result<Self, EvaluatorError> {
+        if u64::from(width).saturating_mul(u64::from(height)) >= LOW_MEMORY_PIXELS {
+            return Self::from_srgb8_arc(width, height, std::sync::Arc::from(rgb), executor);
+        }
         let lut: [f32; 256] =
             core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
         let planes = deinterleave_rgb_with(width, rgb, executor, |v| {
             lut.get(usize::from(v)).copied().unwrap_or(0.0)
         });
         Self::from_linear_planes(width, height, planes, 8, executor)
+    }
+
+    /// Builds the evaluator from a shared 8-bit sRGB buffer, avoiding an extra
+    /// copy on large frames where the reference retains only scales 1..5 in
+    /// `f32` and streams scale 0 directly from `rgb`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_srgb8`].
+    pub fn from_srgb8_arc(
+        width: u32,
+        height: u32,
+        rgb: std::sync::Arc<[u8]>,
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
+        if u64::from(width).saturating_mul(u64::from(height)) >= LOW_MEMORY_PIXELS {
+            let reference = PrecomputedReference::from_srgb8_compact(width, height, rgb, executor)?;
+            return Self::from_precomputed_reference(width, height, reference, 8, executor);
+        }
+        Self::from_srgb8(width, height, &rgb, executor)
     }
 
     /// Builds the evaluator from interleaved high-precision sRGB samples of
@@ -120,6 +143,15 @@ impl<'e> PlanRenderEvaluator<'e> {
         bits_per_sample: u32,
         executor: &'e EncodeExecutor,
     ) -> Result<Self, EvaluatorError> {
+        if u64::from(width).saturating_mul(u64::from(height)) >= LOW_MEMORY_PIXELS {
+            return Self::from_srgb16_arc(
+                width,
+                height,
+                std::sync::Arc::from(rgb),
+                bits_per_sample,
+                executor,
+            );
+        }
         let clamped_bits = bits_per_sample.clamp(1, 16);
         let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
         // Evaluate the transfer curve once per representable value in the
@@ -134,6 +166,37 @@ impl<'e> PlanRenderEvaluator<'e> {
                 .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
         });
         Self::from_linear_planes(width, height, planes, bits_per_sample, executor)
+    }
+
+    /// Builds the evaluator from a shared high-precision sRGB buffer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_srgb16`].
+    pub fn from_srgb16_arc(
+        width: u32,
+        height: u32,
+        rgb: std::sync::Arc<[u16]>,
+        bits_per_sample: u32,
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
+        if u64::from(width).saturating_mul(u64::from(height)) >= LOW_MEMORY_PIXELS {
+            let reference = PrecomputedReference::from_srgb16_compact(
+                width,
+                height,
+                rgb,
+                bits_per_sample,
+                executor,
+            )?;
+            return Self::from_precomputed_reference(
+                width,
+                height,
+                reference,
+                bits_per_sample,
+                executor,
+            );
+        }
+        Self::from_srgb16(width, height, &rgb, bits_per_sample, executor)
     }
 
     /// Builds the evaluator from planar 32-bit linear-light sRGB samples
@@ -233,6 +296,7 @@ impl<'e> PlanRenderEvaluator<'e> {
     pub fn with_metric(mut self, kind: PerceptualMetric) -> Self {
         self.metric_kind = kind;
         if kind == PerceptualMetric::Hybrid && self.hybrid.is_none() {
+            self.reference.ensure_scale0_planes(self.executor);
             let mask = ReferenceMask::new(&self.reference, self.executor);
             self.hybrid = Some((HybridPerceptual::new(), mask));
         }
@@ -253,6 +317,16 @@ impl<'e> PlanRenderEvaluator<'e> {
             ReferenceRetention::default_for(width, height),
             executor,
         )?;
+        Self::from_precomputed_reference(width, height, reference, bits_per_sample, executor)
+    }
+
+    fn from_precomputed_reference(
+        width: u32,
+        height: u32,
+        reference: PrecomputedReference,
+        bits_per_sample: u32,
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
         Ok(Self {
             renderer: PlanRenderer::new()?,
             metric_kind: PerceptualMetric::Ssimulacra2,
@@ -462,6 +536,68 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
 
         // The decimated surrogate render runs first (see `evaluate_with`).
         let (surrogate_score, surrogate_millis) = self.surrogate_of(want_surrogate, &candidate);
+
+        // Streamed large-frame SSIMULACRA2 path: streams 256-row VarDCT strips
+        // straight into scale-0's 32-row moment rings and scale-1 downscale,
+        // avoiding all four full-frame `f32` candidate/restoration buffers
+        // (`planes`, `aux`, `padded`, and scale-0 `linear`/`xyb`).
+        if self.hybrid.is_none()
+            && self.alpha_linear.is_none()
+            && candidate.plan().extensions.is_none()
+        {
+            let eval_start = std::time::Instant::now();
+            let renderer = &mut self.renderer;
+            let bits = self.bits_per_sample;
+            let executor = self.executor;
+            let s0_out = self.metric.score_streamed_scale0(
+                &self.reference,
+                executor,
+                |on_batch| -> jpxl_encode_policy::Result<()> {
+                    let rendered = renderer
+                        .render_linear_at_depth_streamed_with(
+                            &candidate,
+                            bits,
+                            executor,
+                            |y0, b| on_batch(y0, b),
+                        )
+                        .map_err(|_| PolicyError::Unsupported {
+                            what: "a candidate plan the renderer could not reconstruct",
+                        })?;
+                    rendered?;
+                    Ok(())
+                },
+            )?;
+            let (s0_terms, scale1_rgb) = s0_out.map_err(|_| PolicyError::Unsupported {
+                what: "a candidate whose dimensions differ from the source",
+            })?;
+            // Release coefficient payload and renderer scratch before scoring scales 1..N.
+            drop(candidate);
+            self.renderer.release_scratch();
+            let result = self
+                .metric
+                .finish_from_scale1(&self.reference, s0_terms, scale1_rgb, executor)
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a candidate whose dimensions differ from the source",
+                })?;
+            self.metric.release_scratch();
+            let partials = self
+                .rejection_shadow
+                .then(|| cumulative_partial_errors(&result.scales));
+            let total_ms = u64::try_from(eval_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.evaluations = self.evaluations.saturating_add(1);
+            return Ok((
+                PerceptualObservation {
+                    score: result.score,
+                    surrogate_score,
+                    surrogate_millis,
+                    render_millis: None,
+                    metric_millis: Some(total_ms),
+                    partial_errors: partials,
+                },
+                None,
+            ));
+        }
+
         let render_start = std::time::Instant::now();
         let (width, height, mut linear) = self
             .renderer

@@ -40,6 +40,11 @@ pub struct Ssimulacra2Result {
     pub scales: Vec<ScaleTerms>,
 }
 
+/// Output of [`Ssimulacra2::score_streamed_scale0`]: scale-0's pooled terms
+/// and the downscaled scale-1 linear-RGB planes when `scale_count > 1`.
+#[cfg(feature = "evaluator")]
+pub(crate) type StreamedScale0Output = (ScaleTerms, Option<[Vec<f32>; 3]>);
+
 /// Reusable candidate-side scratch for scoring against one or many references.
 #[derive(Debug, Default)]
 pub struct Ssimulacra2 {
@@ -118,7 +123,7 @@ impl Ssimulacra2 {
                 };
                 convert_planes(src, &mut self.xyb, w, executor);
             }
-            let channels = self.score_converted_scale(rs, reference.retention(), w, h, executor);
+            let channels = self.score_scale_xyb(scale, rs, reference, w, h, executor);
             scales.push(ScaleTerms {
                 width: u32::try_from(w).unwrap_or(u32::MAX),
                 height: u32::try_from(h).unwrap_or(u32::MAX),
@@ -194,7 +199,7 @@ impl Ssimulacra2 {
                 let [cr, cg, cb] = &self.cur_rgb;
                 convert_planes([cr, cg, cb], &mut self.xyb, w, executor);
             }
-            let channels = self.score_converted_scale(rs, reference.retention(), w, h, executor);
+            let channels = self.score_scale_xyb(scale, rs, reference, w, h, executor);
             scales.push(ScaleTerms {
                 width: u32::try_from(w).unwrap_or(u32::MAX),
                 height: u32::try_from(h).unwrap_or(u32::MAX),
@@ -280,7 +285,7 @@ impl Ssimulacra2 {
                 };
                 convert_planes(src, &mut self.xyb, w, executor);
             }
-            let channels = self.score_converted_scale(rs, reference.retention(), w, h, executor);
+            let channels = self.score_scale_xyb(scale, rs, reference, w, h, executor);
             scales.push(ScaleTerms {
                 width: u32::try_from(w).unwrap_or(u32::MAX),
                 height: u32::try_from(h).unwrap_or(u32::MAX),
@@ -341,8 +346,7 @@ impl Ssimulacra2 {
             };
             convert_planes_in_place(&mut rgb, w, executor);
             self.xyb = rgb;
-            let channels =
-                self.score_converted_scale(reference_scale, reference.retention(), w, h, executor);
+            let channels = self.score_scale_xyb(scale, reference_scale, reference, w, h, executor);
             scales.push(ScaleTerms {
                 width: u32::try_from(w).unwrap_or(u32::MAX),
                 height: u32::try_from(h).unwrap_or(u32::MAX),
@@ -358,6 +362,176 @@ impl Ssimulacra2 {
             raw_error,
             scales,
         })
+    }
+
+    /// Streams scale-0 candidate linear-RGB batches (`BAND_ROWS` = 32 rows each)
+    /// directly through [`streamed::StreamedScale0Scorer`] while simultaneously
+    /// box-downscaling into the scale-1 linear-RGB planes (`1/4` the pixels).
+    ///
+    /// Returns scale-0's [`ScaleTerms`] and the downscaled scale-1 linear-RGB
+    /// planes (when `reference.scale_count() > 1`), allowing the caller to drop
+    /// the candidate's coefficient payload before finishing scales 1..N via
+    /// [`Self::finish_from_scale1`]. Bit-identical to [`Self::score`].
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn score_streamed_scale0<E>(
+        &mut self,
+        reference: &PrecomputedReference,
+        executor: &dyn BandExecutor,
+        drive: impl FnOnce(
+            &mut dyn FnMut(usize, [&[f32]; 3]) -> core::result::Result<(), E>,
+        ) -> core::result::Result<(), E>,
+    ) -> core::result::Result<Result<StreamedScale0Output, MetricError>, E> {
+        let Some(scale0) = reference.scales().first() else {
+            return Ok(Err(MetricError::ZeroDimension));
+        };
+        let (w0, h0) = (scale0.width, scale0.height);
+        let need_scale1 = reference.scale_count() > 1;
+        let w1 = pyramid::half(w0);
+        let h1 = pyramid::half(h0);
+        let mut scale1_rgb: Option<[Vec<f32>; 3]> = need_scale1.then(|| {
+            let len1 = w1.saturating_mul(h1);
+            [vec![0.0f32; len1], vec![0.0f32; len1], vec![0.0f32; len1]]
+        });
+
+        let mut scorer =
+            streamed::StreamedScale0Scorer::new(&mut self.stream, w0, h0, reference.retention());
+        let compact = reference.compact_scale0();
+        let stream_ref = &mut self.stream;
+
+        let mut on_batch = |row0: usize, cand_linear: [&[f32]; 3]| -> core::result::Result<(), E> {
+            let batch_rows = cand_linear[0].len() / w0.max(1);
+            if let Some(ref mut s1) = scale1_rgb
+                && batch_rows > 0
+            {
+                let oy0 = row0 / 2;
+                let out_rows = pyramid::half(batch_rows);
+                let dst_lo = oy0.saturating_mul(w1);
+                let dst_hi = dst_lo.saturating_add(out_rows.saturating_mul(w1));
+                let [s1r, s1g, s1b] = s1;
+                let items = crate::bands::Handoff::new(vec![
+                    (
+                        cand_linear[0],
+                        s1r.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    ),
+                    (
+                        cand_linear[1],
+                        s1g.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    ),
+                    (
+                        cand_linear[2],
+                        s1b.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    ),
+                ]);
+                executor.run(items.len(), &|index| {
+                    if let Some((input, output)) = items.take(index) {
+                        pyramid::downscale_by_2(input, w0, batch_rows, output);
+                    }
+                });
+            }
+            scorer.push_linear_batch(stream_ref, scale0, compact, cand_linear, executor);
+            Ok(())
+        };
+
+        drive(&mut on_batch)?;
+
+        let channels = scorer.finish(&mut self.stream, scale0, compact.is_some(), executor);
+        let s0_terms = ScaleTerms {
+            width: u32::try_from(w0).unwrap_or(u32::MAX),
+            height: u32::try_from(h0).unwrap_or(u32::MAX),
+            channels,
+        };
+        Ok(Ok((s0_terms, scale1_rgb)))
+    }
+
+    /// Completes scales 1..N after [`Self::score_streamed_scale0`].
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn finish_from_scale1(
+        &mut self,
+        reference: &PrecomputedReference,
+        scale0_terms: ScaleTerms,
+        scale1_rgb: Option<[Vec<f32>; 3]>,
+        executor: &dyn BandExecutor,
+    ) -> Result<Ssimulacra2Result, MetricError> {
+        let mut scales = Vec::with_capacity(reference.scale_count());
+        scales.push(scale0_terms);
+        let mut current = scale1_rgb;
+        for (scale, reference_scale) in reference.scales().iter().enumerate().skip(1) {
+            let Some(mut rgb) = current.take() else {
+                break;
+            };
+            let (w, h) = (reference_scale.width, reference_scale.height);
+            let next = if scale + 1 < reference.scale_count() {
+                let [r, g, b] = &rgb;
+                let mut next = [Vec::new(), Vec::new(), Vec::new()];
+                downscale_planes([r, g, b], w, h, &mut next, executor);
+                Some(next)
+            } else {
+                None
+            };
+            convert_planes_in_place(&mut rgb, w, executor);
+            self.xyb = rgb;
+            let channels =
+                self.score_converted_scale(reference_scale, reference.retention(), w, h, executor);
+            scales.push(ScaleTerms {
+                width: u32::try_from(w).unwrap_or(u32::MAX),
+                height: u32::try_from(h).unwrap_or(u32::MAX),
+                channels,
+            });
+            current = next;
+        }
+        let raw_error = weighted_error(&scales);
+        Ok(Ssimulacra2Result {
+            score: remap(raw_error),
+            raw_error,
+            scales,
+        })
+    }
+
+    fn score_scale_xyb(
+        &mut self,
+        scale: usize,
+        reference_scale: &ReferenceScale,
+        reference: &PrecomputedReference,
+        width: usize,
+        height: usize,
+        executor: &dyn BandExecutor,
+    ) -> [ChannelTerms; 3] {
+        #[cfg(feature = "evaluator")]
+        if scale == 0
+            && let Some(compact) = reference.compact_scale0()
+        {
+            let mut scorer = streamed::StreamedScale0Scorer::new(
+                &mut self.stream,
+                width,
+                height,
+                reference.retention(),
+            );
+            let band_len = width.saturating_mul(crate::bands::BAND_ROWS);
+            let batches = crate::bands::band_count(height);
+            for b in 0..batches {
+                let batch = [
+                    crate::bands::band_of(&self.xyb[0], b, band_len),
+                    crate::bands::band_of(&self.xyb[1], b, band_len),
+                    crate::bands::band_of(&self.xyb[2], b, band_len),
+                ];
+                scorer.push_xyb_batch(
+                    &mut self.stream,
+                    reference_scale,
+                    Some(compact),
+                    batch,
+                    executor,
+                );
+            }
+            return scorer.finish(&mut self.stream, reference_scale, true, executor);
+        }
+        let _ = scale;
+        self.score_converted_scale(
+            reference_scale,
+            reference.retention(),
+            width,
+            height,
+            executor,
+        )
     }
 
     fn score_converted_scale(
@@ -831,5 +1005,99 @@ mod tests {
             .score_owned(&reference, width, height, candidate, &SerialExecutor)
             .expect("the owned test candidate should score");
         assert_eq!(owned, borrowed);
+    }
+
+    #[cfg(feature = "evaluator")]
+    #[test]
+    fn streamed_scale0_and_compact_srgb8_ref_match_full_score_bitwise() {
+        let (width, height) = (137u32, 105u32);
+        let w = width as usize;
+        let h = height as usize;
+        let pixels = w * h;
+        let mut src_rgb = Vec::with_capacity(pixels * 3);
+        let mut cand_planes: [Vec<f32>; 3] = [
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+        ];
+        let mut ref_planes: [Vec<f32>; 3] = [
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+            Vec::with_capacity(pixels),
+        ];
+        for i in 0..pixels {
+            let r = u8::try_from((i * 17 + 3) % 256).unwrap_or(0);
+            let g = u8::try_from((i * 31 + 11) % 256).unwrap_or(0);
+            let b = u8::try_from((i * 47 + 29) % 256).unwrap_or(0);
+            src_rgb.extend_from_slice(&[r, g, b]);
+            ref_planes[0].push(jpxl_core::color::srgb_to_linear(f32::from(r) / 255.0));
+            ref_planes[1].push(jpxl_core::color::srgb_to_linear(f32::from(g) / 255.0));
+            ref_planes[2].push(jpxl_core::color::srgb_to_linear(f32::from(b) / 255.0));
+            cand_planes[0].push(jpxl_core::color::srgb_to_linear(
+                f32::from(r.saturating_add(3)) / 255.0,
+            ));
+            cand_planes[1].push(jpxl_core::color::srgb_to_linear(
+                f32::from(g.saturating_sub(2)) / 255.0,
+            ));
+            cand_planes[2].push(jpxl_core::color::srgb_to_linear(
+                f32::from(b.saturating_add(1)) / 255.0,
+            ));
+        }
+
+        let exec_s = SerialExecutor;
+        let exec_t = crate::executor::ScopedThreadExecutor { workers: 4 };
+        let [rr, rg, rb] = &ref_planes;
+        let full_ref = PrecomputedReference::new(
+            LinearRgbView::new(width, height, rr, rg, rb).expect("ref view"),
+            ReferenceRetention::PlanesOnly,
+            &exec_s,
+        )
+        .expect("full ref");
+        let compact_ref = PrecomputedReference::from_srgb8_compact(
+            width,
+            height,
+            std::sync::Arc::from(src_rgb),
+            &exec_t,
+        )
+        .expect("compact ref");
+
+        let [cr, cg, cb] = &cand_planes;
+        let expected = Ssimulacra2::new()
+            .score(
+                &full_ref,
+                LinearRgbView::new(width, height, cr, cg, cb).expect("cand view"),
+                &exec_s,
+            )
+            .expect("full score");
+
+        let mut scorer = Ssimulacra2::new();
+        let (s0, s1) = scorer
+            .score_streamed_scale0(&compact_ref, &exec_t, |on_batch| -> Result<(), ()> {
+                let mut row0 = 0usize;
+                while row0 < h {
+                    let rows = (h - row0).min(crate::bands::BAND_ROWS);
+                    let lo = row0 * w;
+                    let hi = (row0 + rows) * w;
+                    on_batch(
+                        row0,
+                        [
+                            cr.get(lo..hi).unwrap_or(&[]),
+                            cg.get(lo..hi).unwrap_or(&[]),
+                            cb.get(lo..hi).unwrap_or(&[]),
+                        ],
+                    )?;
+                    row0 += rows;
+                }
+                Ok(())
+            })
+            .expect("callback ok")
+            .expect("streamed s0 ok");
+        let got = scorer
+            .finish_from_scale1(&compact_ref, s0, s1, &exec_t)
+            .expect("finish s1..N");
+
+        assert_eq!(got.score.to_bits(), expected.score.to_bits());
+        assert_eq!(got.raw_error.to_bits(), expected.raw_error.to_bits());
+        assert_eq!(got.scales, expected.scales);
     }
 }

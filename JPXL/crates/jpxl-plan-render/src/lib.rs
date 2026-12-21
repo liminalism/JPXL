@@ -43,7 +43,7 @@ use jpxl_core::reconstruct::{
 };
 use jpxl_core::restoration::{
     EPF_PAD, EpfParams, GaborKernel, PaddedPlane, PlaneDims, SigmaField, block_grid, epf_step_rows,
-    epf_steps, gaborish_into, vardct_sigma,
+    epf_steps, gaborish_padded_rows_into, gaborish_rows_into, vardct_sigma,
 };
 use jpxl_core::varblock::{CoeffMatrix, SampleBlock, TransformType, llf_from_lf};
 use jpxl_encode::EncodeExecutor;
@@ -787,6 +787,929 @@ impl PlanRenderer {
         Ok((frame.width, frame.height, frame.planes))
     }
 
+    /// [`Self::render_linear_at_depth_with`] streaming completed depth-quantized
+    /// linear-RGB rows in batches of [`STREAM_BATCH_ROWS`] (32) rows without
+    /// ever materialising full-frame `planes`, `aux`, or `padded` buffers.
+    ///
+    /// Every sample emitted is bit-identical to [`Self::render_linear_at_depth_with`]:
+    /// varblocks are reconstructed once per 256-row strip, and Gaborish + EPF
+    /// operate over a rolling strip window carrying the exact `±(3 * epf_iters + gaborish)`
+    /// row halo with §5.2 border mirroring against the full frame dimensions.
+    ///
+    /// Frames shorter than `2 * STREAM_STRIP_ROWS` (512 rows) or using Annex K
+    /// extensions fall back cleanly to [`Self::render_linear_at_depth_with`]
+    /// and slice the output into 32-row batches.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::render`].
+    pub fn render_linear_at_depth_streamed_with<E>(
+        &mut self,
+        pixels: &ValidatedPixelPlan,
+        bits: u32,
+        executor: &EncodeExecutor,
+        mut on_batch: impl FnMut(usize, [&[f32]; NUM_CHANNELS]) -> core::result::Result<(), E>,
+    ) -> Result<core::result::Result<(u32, u32), E>> {
+        let plan = pixels.plan();
+        let geometry: VardctGeometry = pixels.geometry()?;
+        let (width, height) = (geometry.width(), geometry.height());
+        let width_u = usize::try_from(width).unwrap_or(usize::MAX);
+        let height_u = usize::try_from(height).unwrap_or(usize::MAX);
+        if height_u < 2 * STREAM_STRIP_ROWS || plan.extensions.is_some() {
+            let (w, h, planes) = self.render_linear_at_depth_with(pixels, bits, executor)?;
+            let wu = usize::try_from(w).unwrap_or(usize::MAX);
+            let hu = usize::try_from(h).unwrap_or(usize::MAX);
+            let mut row0 = 0usize;
+            while row0 < hu {
+                let rows = hu.saturating_sub(row0).min(STREAM_BATCH_ROWS);
+                let lo = row0.saturating_mul(wu);
+                let hi = lo.saturating_add(rows.saturating_mul(wu));
+                let batch = [
+                    planes[0].get(lo..hi).unwrap_or(&[]),
+                    planes[1].get(lo..hi).unwrap_or(&[]),
+                    planes[2].get(lo..hi).unwrap_or(&[]),
+                ];
+                if let Err(err) = on_batch(row0, batch) {
+                    return Ok(Err(err));
+                }
+                row0 = row0.saturating_add(rows);
+            }
+            return Ok(Ok((w, h)));
+        }
+        if bits >= 32 {
+            return self.render_streamed_inner(
+                pixels,
+                executor,
+                RenderOutput::LinearFloat,
+                &mut on_batch,
+            );
+        }
+        let classifier = match self.depth.take() {
+            Some(classifier) if classifier.bits == bits => classifier,
+            _ => DepthClassifier::new(bits),
+        };
+        let rendered = self.render_streamed_inner(
+            pixels,
+            executor,
+            RenderOutput::LinearAtDepth(&classifier),
+            &mut on_batch,
+        );
+        self.depth = Some(classifier);
+        let _ = width_u;
+        rendered
+    }
+
+    /// Strip-streamed reconstruction core for frames with `height >= 512` and
+    /// no Annex K extensions. Holds only rolling 256-row strips (~50 MiB at
+    /// 15.5 MP vs ~556 MiB full-frame) while producing bit-identical samples.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "strip-streamed pipeline mirrors render_inner's stages in one cohesive flow"
+    )]
+    fn render_streamed_inner<E>(
+        &mut self,
+        pixels: &ValidatedPixelPlan,
+        executor: &EncodeExecutor,
+        output_mode: RenderOutput<'_>,
+        on_batch: &mut impl FnMut(usize, [&[f32]; NUM_CHANNELS]) -> core::result::Result<(), E>,
+    ) -> Result<core::result::Result<(u32, u32), E>> {
+        let plan = pixels.plan();
+        let spatial = &*plan.spatial;
+        let quantized = &*plan.quantized;
+        let geometry: VardctGeometry = pixels.geometry()?;
+        if spatial.restoration.epf_iters > 3 {
+            return Err(RenderError::Unsupported("epf_iters above 3"));
+        }
+
+        let (width, height) = (geometry.width(), geometry.height());
+        let dims = PlaneDims::new(
+            usize::try_from(width).unwrap_or(usize::MAX),
+            usize::try_from(height).unwrap_or(usize::MAX),
+        );
+        let (blocks_x, blocks_y) = block_grid(dims);
+        let mut sigma = self.scratch.take_sigma(blocks_x * blocks_y);
+
+        let global_scale = spatial.quantizer.global_scale.get();
+        let qm = [
+            qm_multiplier(spatial.quantizer.x_qm_scale.get()),
+            1.0,
+            qm_multiplier(spatial.quantizer.b_qm_scale.get()),
+        ];
+        let lf_mul = lf_multipliers(
+            global_scale,
+            spatial.quantizer.quant_lf.get(),
+            spatial.lf.channel_dequant.map(|w| w / LF_WEIGHT_SCALE),
+        );
+        let corr = spatial.lf.correlation;
+        let (k_x_lf, k_b_lf) = cfl_factors(
+            corr.base_correlation_x,
+            corr.base_correlation_b,
+            corr.colour_factor,
+            i32::from(corr.x_factor_lf) - 128,
+            i32::from(corr.b_factor_lf) - 128,
+        );
+
+        let mut group_lfs: Vec<[Vec<f32>; NUM_CHANNELS]> =
+            Vec::with_capacity(quantized.lf_groups.len());
+        for ir in quantized.lf_groups.iter() {
+            group_lfs.push(lf_planes(
+                ir,
+                &lf_mul,
+                spatial.lf.extra_precision,
+                (k_x_lf, k_b_lf),
+            )?);
+        }
+        if spatial.lf.adaptive_smoothing {
+            if group_lfs.len() == 1
+                && let (Some(lf0), Some(ir0)) = (group_lfs.first_mut(), quantized.lf_groups.first())
+            {
+                let bgrid = ir0.lf.blocks();
+                *lf0 = jpxl_core::lf_smoothing::adaptive_smooth_lf(
+                    &lf0[0],
+                    &lf0[1],
+                    &lf0[2],
+                    bgrid.width,
+                    bgrid.height,
+                    lf_mul,
+                )?;
+            } else if group_lfs.len() > 1 {
+                let lf_w = width.div_ceil(8);
+                let lf_h = height.div_ceil(8);
+                let lf_cells = (lf_w as usize).saturating_mul(lf_h as usize);
+                let mut full_lf: [Vec<f32>; NUM_CHANNELS] =
+                    core::array::from_fn(|_| vec![0.0f32; lf_cells]);
+                for ((group, ir), glf) in spatial
+                    .lf_groups
+                    .iter()
+                    .zip(quantized.lf_groups.iter())
+                    .zip(group_lfs.iter())
+                {
+                    let rect = geometry
+                        .lf_group_rect(group.id)
+                        .ok_or(RenderError::Unsupported("an LF group outside the frame"))?;
+                    let (ox, oy) = (rect.x0 / 8, rect.y0 / 8);
+                    let bgrid = ir.lf.blocks();
+                    for c in 0..NUM_CHANNELS {
+                        let (Some(dst), Some(src)) = (full_lf.get_mut(c), glf.get(c)) else {
+                            continue;
+                        };
+                        for ly in 0..bgrid.height {
+                            for lx in 0..bgrid.width {
+                                let (fx, fy) = (ox + lx, oy + ly);
+                                if fx < lf_w
+                                    && fy < lf_h
+                                    && let Some(slot) =
+                                        dst.get_mut(fy as usize * lf_w as usize + fx as usize)
+                                {
+                                    *slot = src
+                                        .get(ly as usize * bgrid.width as usize + lx as usize)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                let smoothed = jpxl_core::lf_smoothing::adaptive_smooth_lf(
+                    &full_lf[0],
+                    &full_lf[1],
+                    &full_lf[2],
+                    lf_w,
+                    lf_h,
+                    lf_mul,
+                )?;
+                for ((group, ir), glf) in spatial
+                    .lf_groups
+                    .iter()
+                    .zip(quantized.lf_groups.iter())
+                    .zip(group_lfs.iter_mut())
+                {
+                    let rect = geometry
+                        .lf_group_rect(group.id)
+                        .ok_or(RenderError::Unsupported("an LF group outside the frame"))?;
+                    let (ox, oy) = (rect.x0 / 8, rect.y0 / 8);
+                    let bgrid = ir.lf.blocks();
+                    for c in 0..NUM_CHANNELS {
+                        let (Some(src), Some(dst)) = (smoothed.get(c), glf.get_mut(c)) else {
+                            continue;
+                        };
+                        for ly in 0..bgrid.height {
+                            for lx in 0..bgrid.width {
+                                let (fx, fy) = (ox + lx, oy + ly);
+                                if fx < lf_w
+                                    && fy < lf_h
+                                    && let Some(slot) = dst
+                                        .get_mut(ly as usize * bgrid.width as usize + lx as usize)
+                                {
+                                    *slot = src
+                                        .get(fy as usize * lf_w as usize + fx as usize)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Warm dequantization matrices across all groups before parallel strip work.
+        let mut custom_cache: Vec<Option<[DequantMatrix; NUM_CHANNELS]>> =
+            if spatial.dequant_matrices.is_some() {
+                vec![None; jpxl_core::varblock::NUM_DEQUANT_MATRICES]
+            } else {
+                Vec::new()
+            };
+        let mut group_rects = Vec::with_capacity(spatial.lf_groups.len());
+        for group in spatial.lf_groups.iter() {
+            let rect = geometry
+                .lf_group_rect(group.id)
+                .ok_or(RenderError::Unsupported("an LF group outside the frame"))?;
+            group_rects.push(rect);
+            if let Some(ref custom_dm) = spatial.dequant_matrices {
+                for vb in group.blocks.iter() {
+                    let idx = vb.transform.dequant_matrix_index();
+                    let slot = custom_cache.get_mut(idx).ok_or(RenderError::Unsupported(
+                        "a dequantization matrix index past Table I.4",
+                    ))?;
+                    if slot.is_none() {
+                        *slot = Some([
+                            custom_dm.matrix(idx, 0)?,
+                            custom_dm.matrix(idx, 1)?,
+                            custom_dm.matrix(idx, 2)?,
+                        ]);
+                    }
+                }
+            } else {
+                for vb in group.blocks.iter() {
+                    self.matrices_for(vb.transform)?;
+                }
+            }
+        }
+        let matrices_cache: &[Option<[DequantMatrix; NUM_CHANNELS]>] =
+            if spatial.dequant_matrices.is_some() {
+                &custom_cache
+            } else {
+                &self.cache
+            };
+        let epf_params = &self.epf_params;
+        let gabor = &self.gabor;
+        let opsin = self.opsin;
+
+        // Bucket varblocks by the 256-row strip(s) their samples intersect.
+        let num_strips = dims.height.div_ceil(STREAM_STRIP_ROWS);
+        let mut strip_vbs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_strips];
+        for (gi, (group, ir)) in spatial
+            .lf_groups
+            .iter()
+            .zip(quantized.lf_groups.iter())
+            .enumerate()
+        {
+            let Some(&rect) = group_rects.get(gi) else {
+                continue;
+            };
+            let n = group.blocks.len().min(ir.coefficients.len());
+            for vi in 0..n {
+                let Some(vb) = group.blocks.get(vi) else {
+                    continue;
+                };
+                let y0 = usize::try_from(rect.y0 + vb.origin.by() * 8).unwrap_or(usize::MAX);
+                if y0 >= dims.height {
+                    continue;
+                }
+                let rows = vb.transform.sample_rows();
+                if rows == 0 {
+                    continue;
+                }
+                let y1 = y0.saturating_add(rows - 1).min(dims.height - 1);
+                for s in (y0 / STREAM_STRIP_ROWS)..=(y1 / STREAM_STRIP_ROWS) {
+                    if let Some(bucket) = strip_vbs.get_mut(s) {
+                        bucket.push((gi, vi));
+                    }
+                }
+            }
+        }
+
+        let mut arena = core::mem::take(&mut self.scratch.varblocks);
+        let worker_scratch: std::sync::Mutex<Vec<WorkerScratch>> =
+            std::sync::Mutex::new(Vec::new());
+
+        // Renders all varblocks intersecting strip `s` into `strip_planes`
+        // (sized to `(strip_y1 - strip_y0) * dims.width`) and writes their
+        // `sigma` values into `sigma`.
+        let mut render_strip = |s: usize,
+                                strip_planes: &mut [Vec<f32>; NUM_CHANNELS],
+                                sigma: &mut [f32]|
+         -> Result<()> {
+            let strip_y0 = s.saturating_mul(STREAM_STRIP_ROWS);
+            let strip_y1 = strip_y0.saturating_add(STREAM_STRIP_ROWS).min(dims.height);
+            let strip_rows = strip_y1.saturating_sub(strip_y0);
+            let strip_len = strip_rows.saturating_mul(dims.width);
+            for plane in strip_planes.iter_mut() {
+                zeroed_in_place(plane, strip_len);
+            }
+            let vbs = strip_vbs.get(s).map_or(&[][..], Vec::as_slice);
+            let n = vbs.len();
+            let num_bands = strip_rows.div_ceil(BAND_ROWS);
+            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); num_bands];
+            let mut start = 0usize;
+            while start < n {
+                let end = (start + VARBLOCK_CHUNK).min(n);
+                while arena.len() < end - start {
+                    arena.push(RenderedVarblock::empty());
+                }
+                {
+                    let slots = VarblockSlots::new(arena.get_mut(..end - start).unwrap_or(&mut []));
+                    let strides = (end - start).div_ceil(VARBLOCK_STRIDE);
+                    fill_items(Some(executor), strides, &|item| {
+                        let lo = item * VARBLOCK_STRIDE;
+                        let hi = (lo + VARBLOCK_STRIDE).min(end - start);
+                        let mut ws = worker_scratch
+                            .lock()
+                            .ok()
+                            .and_then(|mut pool| pool.pop())
+                            .unwrap_or_default();
+                        for k in lo..hi {
+                            let Some(slot) = slots.take(k) else {
+                                continue;
+                            };
+                            let Some(&(gi, vi)) = vbs.get(start + k) else {
+                                continue;
+                            };
+                            let (Some(group), Some(ir), Some(lf), Some(&rect)) = (
+                                spatial.lf_groups.get(gi),
+                                quantized.lf_groups.get(gi),
+                                group_lfs.get(gi),
+                                group_rects.get(gi),
+                            ) else {
+                                return Err(RenderError::Unsupported("missing LF group in strip"));
+                            };
+                            let blocks = ir.lf.blocks();
+                            let tiles = group.cfl.tiles();
+                            let vb = group.blocks.get(vi).ok_or(RenderError::Unsupported(
+                                "a varblock index past the group",
+                            ))?;
+                            let coeffs = ir.coefficients.get(vi).ok_or(
+                                RenderError::Unsupported("a varblock with no coefficients"),
+                            )?;
+                            let lf_at = |c: usize, bx: u32, by: u32| -> f32 {
+                                if bx >= blocks.width || by >= blocks.height {
+                                    return 0.0;
+                                }
+                                let idx = usize::try_from(
+                                    u64::from(by) * u64::from(blocks.width) + u64::from(bx),
+                                )
+                                .unwrap_or(usize::MAX);
+                                lf.get(c).and_then(|p| p.get(idx)).copied().unwrap_or(0.0)
+                            };
+                            let transform = vb.transform;
+                            let (bx, by) = (vb.origin.bx(), vb.origin.by());
+                            let mul = hf_multiplier(global_scale, vb.hf_mul.get());
+                            let matrices = matrices_cache
+                                .get(transform.dequant_matrix_index())
+                                .and_then(Option::as_ref)
+                                .ok_or(RenderError::Unsupported(
+                                    "a dequantization matrix that was not warmed",
+                                ))?;
+                            let (rows, cols) = (transform.coeff_rows(), transform.coeff_cols());
+                            let WorkerScratch {
+                                coeff,
+                                lf_rect,
+                                idct,
+                            } = &mut ws;
+                            for matrix in coeff.iter_mut() {
+                                matrix.reset(rows, cols);
+                            }
+                            let mut has_nonzero_ac = [false; NUM_CHANNELS];
+                            for c in 0..NUM_CHANNELS {
+                                let quant = coeffs.channel_coeffs(c).ok_or(
+                                    RenderError::Unsupported("a varblock with a missing channel"),
+                                )?;
+                                let matrix = matrices.get(c).ok_or(RenderError::Unsupported(
+                                    "a missing dequantization channel",
+                                ))?;
+                                let scale = mul * qm.get(c).copied().unwrap_or(1.0);
+                                let bias = DEFAULT_QUANT_BIAS.get(c).copied().unwrap_or(1.0);
+                                let Some(target) = coeff.get_mut(c) else {
+                                    continue;
+                                };
+                                let mut any_nz = false;
+                                let target_slice = target.as_mut_slice();
+                                for y in 0..rows {
+                                    let row_base = y * cols;
+                                    for x in 0..cols {
+                                        let q = quant.get(row_base + x).unwrap_or(0);
+                                        if q == 0 {
+                                            continue;
+                                        }
+                                        any_nz = true;
+                                        let adjusted =
+                                            bias_adjust(q, bias, DEFAULT_QUANT_BIAS_NUMERATOR);
+                                        if let Some(d) = target_slice.get_mut(row_base + x) {
+                                            *d = adjusted * scale * matrix.at(x, y);
+                                        }
+                                    }
+                                }
+                                if let Some(flag) = has_nonzero_ac.get_mut(c) {
+                                    *flag = any_nz;
+                                }
+                            }
+                            let tile_index = usize::try_from(
+                                u64::from(by / CFL_TILE_BLOCKS) * u64::from(tiles.width)
+                                    + u64::from(bx / CFL_TILE_BLOCKS),
+                            )
+                            .unwrap_or(usize::MAX);
+                            let x_factor =
+                                group.cfl.x_from_y().get(tile_index).map_or(0, |f| f.get());
+                            let b_factor =
+                                group.cfl.b_from_y().get(tile_index).map_or(0, |f| f.get());
+                            let (k_x, k_b) = cfl_factors(
+                                corr.base_correlation_x,
+                                corr.base_correlation_b,
+                                corr.colour_factor,
+                                x_factor,
+                                b_factor,
+                            );
+                            if has_nonzero_ac[1] {
+                                apply_hf_cfl(coeff, k_x, k_b, rows, cols);
+                                if k_x != 0.0 {
+                                    has_nonzero_ac[0] = true;
+                                }
+                                if k_b != 0.0 {
+                                    has_nonzero_ac[2] = true;
+                                }
+                            }
+                            let (block_rows, block_cols) = transform.block_dims();
+                            if !transform.llf_is_transformed()
+                                || (block_rows == 1 && block_cols == 1)
+                            {
+                                for (c, matrix) in coeff.iter_mut().enumerate() {
+                                    matrix.set(0, 0, lf_at(c, bx, by));
+                                }
+                            } else {
+                                let llf_n = block_rows.saturating_mul(block_cols);
+                                let llf_rows = block_rows.min(block_cols);
+                                let llf_cols = block_rows.max(block_cols);
+                                lf_rect.reset(block_rows, block_cols);
+                                let mut llf_out = [0.0f32; 64];
+                                let mut llf_scratch = [0.0f32; 64];
+                                for (c, matrix) in coeff.iter_mut().enumerate() {
+                                    for dy in 0..block_rows {
+                                        for dx in 0..block_cols {
+                                            let value = lf_at(
+                                                c,
+                                                bx.saturating_add(narrow(dx)),
+                                                by.saturating_add(narrow(dy)),
+                                            );
+                                            lf_rect.set(dx, dy, value);
+                                        }
+                                    }
+                                    if let (Some(out_slice), Some(scratch_slice)) =
+                                        (llf_out.get_mut(..llf_n), llf_scratch.get_mut(..llf_n))
+                                    {
+                                        jpxl_core::varblock::llf_from_lf_into(
+                                            lf_rect.as_slice(),
+                                            block_cols,
+                                            block_rows,
+                                            out_slice,
+                                            scratch_slice,
+                                        );
+                                        for y in 0..llf_rows {
+                                            for x in 0..llf_cols {
+                                                if let Some(&v) = llf_out.get(y * llf_cols + x) {
+                                                    matrix.set(x, y, v);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        matrix.write_llf(&llf_from_lf(transform, lf_rect));
+                                    }
+                                }
+                            }
+                            slot.x0 = rect.x0 + bx * 8;
+                            slot.y0 = rect.y0 + by * 8;
+                            let is_dct8x8 = transform == TransformType::Dct8x8;
+                            for (c, block) in slot.samples.iter_mut().enumerate() {
+                                match coeff.get(c) {
+                                    Some(matrix)
+                                        if is_dct8x8
+                                            && !has_nonzero_ac.get(c).copied().unwrap_or(true) =>
+                                    {
+                                        let dc = matrix.at(0, 0);
+                                        if dc.is_finite() && dc.to_bits() != (-0.0f32).to_bits() {
+                                            block.reset(8, 8);
+                                            block
+                                                .as_mut_slice()
+                                                .fill(jpxl_core::dct::idct_8x8_dc_only_sample(dc));
+                                        } else {
+                                            transform.samples_from_coefficients_into(
+                                                matrix, block, idct,
+                                            );
+                                        }
+                                    }
+                                    Some(matrix) => {
+                                        transform
+                                            .samples_from_coefficients_into(matrix, block, idct);
+                                    }
+                                    None => block
+                                        .reset(transform.sample_rows(), transform.sample_cols()),
+                                }
+                            }
+                            let sharpness = group.sharpness.values();
+                            slot.sigma.clear();
+                            for dy in 0..block_rows {
+                                for dx in 0..block_cols {
+                                    let (sbx, sby) = (
+                                        bx.saturating_add(narrow(dx)),
+                                        by.saturating_add(narrow(dy)),
+                                    );
+                                    if sbx >= blocks.width || sby >= blocks.height {
+                                        continue;
+                                    }
+                                    let s_idx = usize::try_from(
+                                        u64::from(sby) * u64::from(blocks.width) + u64::from(sbx),
+                                    )
+                                    .unwrap_or(usize::MAX);
+                                    let sh = sharpness.get(s_idx).copied().unwrap_or(0).min(7);
+                                    let fbx =
+                                        usize::try_from(rect.x0 / 8 + sbx).unwrap_or(usize::MAX);
+                                    let fby =
+                                        usize::try_from(rect.y0 / 8 + sby).unwrap_or(usize::MAX);
+                                    if fbx >= blocks_x || fby >= blocks_y {
+                                        continue;
+                                    }
+                                    slot.sigma.push((
+                                        fby * blocks_x + fbx,
+                                        vardct_sigma(mul, sh, epf_params),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Ok(mut pool) = worker_scratch.lock() {
+                            pool.push(ws);
+                        }
+                        Ok(())
+                    })?;
+                }
+                let rendered = arena.get(..end - start).unwrap_or(&[]);
+                for bucket in &mut buckets {
+                    bucket.clear();
+                }
+                let last_band = buckets.len().saturating_sub(1);
+                for (k, rv) in rendered.iter().enumerate() {
+                    let rows = rv.samples.iter().map(|b| b.rows()).max().unwrap_or(0);
+                    if rows == 0 {
+                        continue;
+                    }
+                    let y0 = usize::try_from(rv.y0).unwrap_or(usize::MAX);
+                    let y1 = y0.saturating_add(rows);
+                    let clip_lo = y0.max(strip_y0);
+                    let clip_hi = y1.min(strip_y1);
+                    if clip_lo >= clip_hi {
+                        continue;
+                    }
+                    let local_top = clip_lo - strip_y0;
+                    let local_bot = clip_hi - strip_y0 - 1;
+                    for band in (local_top / BAND_ROWS).min(last_band)
+                        ..=(local_bot / BAND_ROWS).min(last_band)
+                    {
+                        if let Some(bucket) = buckets.get_mut(band) {
+                            bucket.push(k);
+                        }
+                    }
+                }
+                let bands = row_bands(strip_planes, dims.width);
+                run_items(Some(executor), bands.len(), &|index| {
+                    let Some(bucket) = buckets.get(index) else {
+                        return;
+                    };
+                    if bucket.is_empty() {
+                        return;
+                    }
+                    let Some((local_row0, mut slices)) = bands.take(index) else {
+                        return;
+                    };
+                    let band_rows = slices.first().map_or(0, |sl| sl.len()) / dims.width.max(1);
+                    let band_y0 = strip_y0.saturating_add(local_row0);
+                    let band_y1 = band_y0.saturating_add(band_rows);
+                    for &k in bucket {
+                        let Some(rv) = rendered.get(k) else {
+                            continue;
+                        };
+                        let x0 = usize::try_from(rv.x0).unwrap_or(usize::MAX);
+                        let y0 = usize::try_from(rv.y0).unwrap_or(usize::MAX);
+                        if x0 >= dims.width {
+                            continue;
+                        }
+                        let avail_cols = dims.width - x0;
+                        for (c, block) in rv.samples.iter().enumerate() {
+                            let Some(plane) = slices.get_mut(c) else {
+                                continue;
+                            };
+                            let b_cols = block.cols();
+                            let copy_cols = b_cols.min(avail_cols);
+                            if copy_cols == 0 {
+                                continue;
+                            }
+                            let r_lo = band_y0.saturating_sub(y0);
+                            let r_hi = block.rows().min(band_y1.saturating_sub(y0));
+                            let src_all = block.as_slice();
+                            for row in r_lo..r_hi {
+                                let src_start = row.saturating_mul(b_cols);
+                                let dst_start = (y0 + row - band_y0)
+                                    .saturating_mul(dims.width)
+                                    .saturating_add(x0);
+                                if let (Some(src), Some(dst)) = (
+                                    src_all.get(src_start..src_start + copy_cols),
+                                    plane.get_mut(dst_start..dst_start + copy_cols),
+                                ) {
+                                    dst.copy_from_slice(src);
+                                }
+                            }
+                        }
+                    }
+                });
+                for rv in rendered {
+                    for &(idx, value) in &rv.sigma {
+                        if let Some(slot) = sigma.get_mut(idx) {
+                            *slot = value;
+                        }
+                    }
+                }
+                start = end;
+            }
+            Ok(())
+        };
+
+        let steps = epf_steps(spatial.restoration.epf_iters);
+        let k_epf = steps.len();
+        let do_gabor = spatial.restoration.gaborish;
+        let raw_pad = k_epf
+            .saturating_mul(EPF_PAD)
+            .saturating_add(usize::from(do_gabor));
+
+        let mut raw_cur: [Vec<f32>; NUM_CHANNELS] = Default::default();
+        let mut raw_next: [Vec<f32>; NUM_CHANNELS] = Default::default();
+        let mut prev_tail: [Vec<f32>; NUM_CHANNELS] = Default::default();
+        let mut work_a: [Vec<f32>; NUM_CHANNELS] = Default::default();
+        let mut work_b: [Vec<f32>; NUM_CHANNELS] = Default::default();
+        let mut padded_storage: [Vec<f32>; NUM_CHANNELS] = Default::default();
+
+        render_strip(0, &mut raw_cur, &mut sigma)?;
+
+        let mut callback_err: Option<E> = None;
+        for s in 0..num_strips {
+            let out_y0 = s.saturating_mul(STREAM_STRIP_ROWS);
+            let out_y1 = out_y0.saturating_add(STREAM_STRIP_ROWS).min(dims.height);
+            let out_rows = out_y1.saturating_sub(out_y0);
+
+            if s + 1 < num_strips {
+                render_strip(s + 1, &mut raw_next, &mut sigma)?;
+            }
+
+            let tail_y0 = out_y0.saturating_sub(raw_pad);
+            let fetch_raw = |c: usize, sy: usize| -> Option<&[f32]> {
+                if sy < out_y0 {
+                    let local = sy.checked_sub(tail_y0)?;
+                    prev_tail
+                        .get(c)?
+                        .get(local * dims.width..(local + 1) * dims.width)
+                } else if sy < out_y1 {
+                    let local = sy - out_y0;
+                    raw_cur
+                        .get(c)?
+                        .get(local * dims.width..(local + 1) * dims.width)
+                } else {
+                    let local = sy - out_y1;
+                    raw_next
+                        .get(c)?
+                        .get(local * dims.width..(local + 1) * dims.width)
+                }
+            };
+
+            let mut win_y0 = out_y0;
+            let mut in_work_a = false;
+
+            if do_gabor {
+                let gab_pad = k_epf.saturating_mul(EPF_PAD);
+                let gab_y0 = out_y0.saturating_sub(gab_pad);
+                let gab_y1 = out_y1.saturating_add(gab_pad).min(dims.height);
+                let gab_rows = gab_y1.saturating_sub(gab_y0);
+                let jobs: [std::sync::Mutex<Option<Vec<f32>>>; NUM_CHANNELS] =
+                    padded_storage.map(|st| std::sync::Mutex::new(Some(st)));
+                let built: [std::sync::Mutex<Option<PaddedPlane>>; NUM_CHANNELS] =
+                    core::array::from_fn(|_| std::sync::Mutex::new(None));
+                run_items(Some(executor), NUM_CHANNELS, &|c| {
+                    let Some(storage) = jobs
+                        .get(c)
+                        .and_then(|j| j.lock().ok())
+                        .and_then(|mut st| st.take())
+                    else {
+                        return;
+                    };
+                    let plane =
+                        PaddedPlane::from_row_window_in(dims, gab_y0, gab_rows, 1, storage, |sy| {
+                            fetch_raw(c, sy)
+                        });
+                    if let Some(Ok(mut slot)) = built.get(c).map(std::sync::Mutex::lock) {
+                        *slot = plane;
+                    }
+                });
+                let padded = built.map(|slot| slot.into_inner().ok().flatten());
+                let [Some(p0), Some(p1), Some(p2)] = padded else {
+                    self.scratch.varblocks = arena;
+                    self.scratch.sigma = sigma;
+                    return Err(RenderError::Unsupported(
+                        "streamed Gaborish window out of bounds",
+                    ));
+                };
+                let padded = [p0, p1, p2];
+                let gab_len = gab_rows.saturating_mul(dims.width);
+                for plane in &mut work_a {
+                    shaped_in_place(plane, gab_len);
+                }
+                let bands = row_bands(&mut work_a, dims.width);
+                run_items(Some(executor), bands.len(), &|index| {
+                    let Some((local_row0, mut slices)) = bands.take(index) else {
+                        return;
+                    };
+                    let band_rows = slices[0].len() / dims.width.max(1);
+                    let rows = gab_y0 + local_row0..gab_y0 + local_row0 + band_rows;
+                    for (c, out_slice) in slices.iter_mut().enumerate() {
+                        if let Some(p) = padded.get(c) {
+                            gaborish_padded_rows_into(p, out_slice, rows.clone(), gabor);
+                        }
+                    }
+                });
+                padded_storage = padded.map(PaddedPlane::into_storage);
+                win_y0 = gab_y0;
+                in_work_a = true;
+            }
+
+            if k_epf > 0 {
+                let field = SigmaField::new(&sigma, blocks_x, blocks_y).ok_or(
+                    RenderError::Unsupported("a sigma field that does not match the block grid"),
+                )?;
+                for (si, &step) in steps.iter().enumerate() {
+                    let rem_pad = (k_epf - 1 - si).saturating_mul(EPF_PAD);
+                    let next_y0 = out_y0.saturating_sub(rem_pad);
+                    let next_y1 = out_y1.saturating_add(rem_pad).min(dims.height);
+                    let next_rows = next_y1.saturating_sub(next_y0);
+
+                    let jobs: [std::sync::Mutex<Option<Vec<f32>>>; NUM_CHANNELS] =
+                        padded_storage.map(|st| std::sync::Mutex::new(Some(st)));
+                    let built: [std::sync::Mutex<Option<PaddedPlane>>; NUM_CHANNELS] =
+                        core::array::from_fn(|_| std::sync::Mutex::new(None));
+                    let work_a_ref = &work_a;
+                    run_items(Some(executor), NUM_CHANNELS, &|c| {
+                        let Some(storage) = jobs
+                            .get(c)
+                            .and_then(|j| j.lock().ok())
+                            .and_then(|mut st| st.take())
+                        else {
+                            return;
+                        };
+                        let plane = PaddedPlane::from_row_window_in(
+                            dims,
+                            next_y0,
+                            next_rows,
+                            EPF_PAD,
+                            storage,
+                            |sy| {
+                                if in_work_a {
+                                    let local = sy.checked_sub(win_y0)?;
+                                    work_a_ref
+                                        .get(c)?
+                                        .get(local * dims.width..(local + 1) * dims.width)
+                                } else {
+                                    fetch_raw(c, sy)
+                                }
+                            },
+                        );
+                        if let Some(Ok(mut slot)) = built.get(c).map(std::sync::Mutex::lock) {
+                            *slot = plane;
+                        }
+                    });
+                    let padded = built.map(|slot| slot.into_inner().ok().flatten());
+                    let [Some(p0), Some(p1), Some(p2)] = padded else {
+                        self.scratch.varblocks = arena;
+                        self.scratch.sigma = sigma;
+                        return Err(RenderError::Unsupported(
+                            "streamed EPF window out of bounds",
+                        ));
+                    };
+                    let padded = [p0, p1, p2];
+                    let next_len = next_rows.saturating_mul(dims.width);
+                    for plane in &mut work_b {
+                        shaped_in_place(plane, next_len);
+                    }
+                    let bands = row_bands(&mut work_b, dims.width);
+                    let failed = std::sync::atomic::AtomicBool::new(false);
+                    run_items(Some(executor), bands.len(), &|index| {
+                        let Some((local_row0, mut slices)) = bands.take(index) else {
+                            return;
+                        };
+                        let band_rows = slices[0].len() / dims.width.max(1);
+                        let rows = next_y0 + local_row0..next_y0 + local_row0 + band_rows;
+                        if epf_step_rows(step, &padded, epf_params, &field, rows, &mut slices)
+                            .is_none()
+                        {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.scratch.varblocks = arena;
+                        self.scratch.sigma = sigma;
+                        return Err(RenderError::Unsupported(
+                            "EPF strip planes that do not match the frame",
+                        ));
+                    }
+                    padded_storage = padded.map(PaddedPlane::into_storage);
+                    core::mem::swap(&mut work_a, &mut work_b);
+                    win_y0 = next_y0;
+                    in_work_a = true;
+                }
+            }
+
+            if !in_work_a {
+                let out_len = out_rows.saturating_mul(dims.width);
+                for (dst, src) in work_a.iter_mut().zip(raw_cur.iter()) {
+                    shaped_in_place(dst, out_len);
+                    if let Some(src_slice) = src.get(..out_len) {
+                        dst.copy_from_slice(src_slice);
+                    }
+                }
+            }
+
+            // Colour stage in place over `work_a` (exact rows `out_y0..out_y1`).
+            {
+                let bands = row_bands(&mut work_a, dims.width);
+                run_items(Some(executor), bands.len(), &|index| {
+                    let Some((_, mut slices)) = bands.take(index) else {
+                        return;
+                    };
+                    let [x, y, b] = &mut slices;
+                    opsin.convert_planes(x, y, b);
+                    match output_mode {
+                        RenderOutput::EncodedSrgb => {
+                            for plane in slices.iter_mut() {
+                                linear_to_srgb_slice(plane);
+                            }
+                        }
+                        RenderOutput::LinearAtDepth(classifier) => {
+                            for plane in slices.iter_mut() {
+                                for v in plane.iter_mut() {
+                                    *v = classifier.linear_at_depth(*v);
+                                }
+                            }
+                        }
+                        RenderOutput::LinearFloat => {}
+                    }
+                });
+            }
+
+            let mut local_row0 = 0usize;
+            while local_row0 < out_rows {
+                let batch_rows = out_rows.saturating_sub(local_row0).min(STREAM_BATCH_ROWS);
+                let lo = local_row0.saturating_mul(dims.width);
+                let hi = lo.saturating_add(batch_rows.saturating_mul(dims.width));
+                let batch = [
+                    work_a[0].get(lo..hi).unwrap_or(&[]),
+                    work_a[1].get(lo..hi).unwrap_or(&[]),
+                    work_a[2].get(lo..hi).unwrap_or(&[]),
+                ];
+                if let Err(err) = on_batch(out_y0 + local_row0, batch) {
+                    callback_err = Some(err);
+                    break;
+                }
+                local_row0 = local_row0.saturating_add(batch_rows);
+            }
+            if callback_err.is_some() {
+                break;
+            }
+
+            if raw_pad > 0 && s + 1 < num_strips {
+                let tail_rows = raw_pad.min(out_rows);
+                let src_start = (out_rows - tail_rows).saturating_mul(dims.width);
+                let tail_len = tail_rows.saturating_mul(dims.width);
+                for (dst, src) in prev_tail.iter_mut().zip(raw_cur.iter()) {
+                    shaped_in_place(dst, tail_len);
+                    if let Some(src_slice) = src.get(src_start..src_start + tail_len) {
+                        dst.copy_from_slice(src_slice);
+                    }
+                }
+            }
+            core::mem::swap(&mut raw_cur, &mut raw_next);
+        }
+
+        self.scratch.varblocks = arena;
+        self.scratch.sigma = sigma;
+        match callback_err {
+            Some(err) => Ok(Err(err)),
+            None => Ok(Ok((width, height))),
+        }
+    }
+
     /// [`Self::render_with`], also reporting where the time went.
     ///
     /// # Errors
@@ -1470,9 +2393,21 @@ impl PlanRenderer {
         };
         let stage_start = std::time::Instant::now();
         if spatial.restoration.gaborish {
-            for (dst, src) in aux.iter_mut().zip(planes.iter()) {
-                gaborish_into(src, dst, dims, &self.gabor);
-            }
+            let bands = row_bands(&mut aux, dims.width);
+            let planes_ref = &planes;
+            let gabor = &self.gabor;
+            run_items(executor, bands.len(), &|index| {
+                let Some((row0, mut slices)) = bands.take(index) else {
+                    return;
+                };
+                let band_rows = slices[0].len() / dims.width.max(1);
+                let rows = row0..row0 + band_rows;
+                for (c, out_slice) in slices.iter_mut().enumerate() {
+                    if let Some(src) = planes_ref.get(c) {
+                        gaborish_rows_into(src, out_slice, dims, rows.clone(), gabor);
+                    }
+                }
+            });
             core::mem::swap(&mut planes, &mut aux);
         }
         timings.gaborish_ms = millis(stage_start);
@@ -1732,6 +2667,15 @@ fn narrow(v: usize) -> u32 {
 /// partition — and with it nothing, since no stage reduces across bands — is
 /// independent of the worker count.
 const BAND_ROWS: usize = 64;
+
+/// Height of one rolling strip in [`PlanRenderer::render_linear_at_depth_streamed_with`].
+/// Aligned to JPEG XL's 256-row VarDCT groups, [`STREAM_BATCH_ROWS`] (32), and
+/// 8x8 EPF blocks.
+const STREAM_STRIP_ROWS: usize = 256;
+
+/// Rows emitted per callback batch by [`PlanRenderer::render_linear_at_depth_streamed_with`],
+/// matching `jpxl-perceptual`'s streamed moment ring batch height.
+pub const STREAM_BATCH_ROWS: usize = 32;
 
 /// One parked band: its first row and the three planes' slices for it.
 type Band<'a> = (usize, [&'a mut [f32]; NUM_CHANNELS]);

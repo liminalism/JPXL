@@ -146,48 +146,306 @@ impl GaborKernel {
 /// the unfiltered neighbourhood; both slices must hold `dims.len()` samples
 /// (anything else leaves `output` untouched).
 pub fn gaborish_into(input: &[f32], output: &mut [f32], dims: PlaneDims, kernel: &GaborKernel) {
-    #[cfg(target_arch = "x86_64")]
-    if crate::cpu::has_fma() {
-        // SAFETY: `gaborish_into_fma` only requires that the host support
-        // AVX2 and FMA, which `has_fma` has just confirmed.
-        #[allow(unsafe_code)]
-        unsafe {
-            gaborish_into_fma(input, output, dims, kernel);
-        }
-        return;
-    }
-    gaborish_into_impl(input, output, dims, kernel);
-}
-
-/// [`gaborish_into`] compiled with hardware fused multiply-add.
-///
-/// Calling it is `unsafe` unless the host supports AVX2 and FMA (see
-/// [`crate::cpu::has_fma`]); that is the whole contract.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn gaborish_into_fma(input: &[f32], output: &mut [f32], dims: PlaneDims, kernel: &GaborKernel) {
-    gaborish_into_impl(input, output, dims, kernel);
-}
-
-#[inline(always)]
-fn gaborish_into_impl(input: &[f32], output: &mut [f32], dims: PlaneDims, kernel: &GaborKernel) {
     if input.len() != dims.len() || output.len() != dims.len() {
         return;
     }
-    for y in 0..dims.height {
+    gaborish_rows_into(input, output, dims, 0..dims.height, kernel);
+}
+
+/// Applies J.3 to rows `rows` of `input` (`dims`), writing `rows.len() * dims.width`
+/// samples into `output`. Bit-identical to [`gaborish_into`] on those rows for
+/// every row partition.
+pub fn gaborish_rows_into(
+    input: &[f32],
+    output: &mut [f32],
+    dims: PlaneDims,
+    rows: core::ops::Range<usize>,
+    kernel: &GaborKernel,
+) {
+    if input.len() != dims.len()
+        || rows.end > dims.height
+        || output.len() != rows.len().saturating_mul(dims.width)
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_fma() {
+        // SAFETY: `gaborish_rows_into_fma` only requires that the host support
+        // AVX2 and FMA, which `has_fma` has just confirmed.
+        #[allow(unsafe_code)]
+        unsafe {
+            gaborish_rows_into_fma(input, output, dims, rows, kernel);
+        }
+        return;
+    }
+    gaborish_rows_into_impl(input, output, dims, rows, kernel);
+}
+
+/// Applies J.3 to rows `rows` of a padded plane (`pad >= 1`), writing
+/// `rows.len() * dims.width` samples into `output`. Bit-identical to
+/// [`gaborish_rows_into`] because `PaddedPlane` mirrors borders per §5.2.
+pub fn gaborish_padded_rows_into(
+    input: &PaddedPlane,
+    output: &mut [f32],
+    rows: core::ops::Range<usize>,
+    kernel: &GaborKernel,
+) {
+    let dims = input.dims();
+    if input.pad() < 1
+        || rows.end > dims.height
+        || output.len() != rows.len().saturating_mul(dims.width)
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_fma() {
+        // SAFETY: `gaborish_padded_rows_into_fma` only requires that the host
+        // support AVX2 and FMA, which `has_fma` has just confirmed.
+        #[allow(unsafe_code)]
+        unsafe {
+            gaborish_padded_rows_into_fma(input, output, rows, kernel);
+        }
+        return;
+    }
+    gaborish_padded_rows_into_impl(input, output, rows, kernel);
+}
+
+/// [`gaborish_rows_into`] compiled with hardware fused multiply-add.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn gaborish_rows_into_fma(
+    input: &[f32],
+    output: &mut [f32],
+    dims: PlaneDims,
+    rows: core::ops::Range<usize>,
+    kernel: &GaborKernel,
+) {
+    gaborish_rows_into_impl(input, output, dims, rows, kernel);
+}
+
+/// [`gaborish_padded_rows_into`] compiled with hardware fused multiply-add.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn gaborish_padded_rows_into_fma(
+    input: &PaddedPlane,
+    output: &mut [f32],
+    rows: core::ops::Range<usize>,
+    kernel: &GaborKernel,
+) {
+    gaborish_padded_rows_into_impl(input, output, rows, kernel);
+}
+
+/// Interior row kernel: computes the 9-tap J.3 sum in exact `dy=-1..=1`,
+/// `dx=-1..=1` FMA order over contiguous unmirrored slices.
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "contiguous tap-row slices for auto-vectorized 9-tap FMA kernel"
+)]
+fn gaborish_contiguous_row(
+    p_l: &[f32],
+    p_c: &[f32],
+    p_r: &[f32],
+    c_l: &[f32],
+    c_c: &[f32],
+    c_r: &[f32],
+    n_l: &[f32],
+    n_c: &[f32],
+    n_r: &[f32],
+    dst: &mut [f32],
+    kernel: &GaborKernel,
+) {
+    let w_corner = kernel.corner;
+    let w_edge = kernel.edge;
+    let w_centre = kernel.centre;
+    for (((((((((&pl, &pc), &pr), &cl), &cc), &cr), &nl), &nc), &nr), out) in p_l
+        .iter()
+        .zip(p_c)
+        .zip(p_r)
+        .zip(c_l)
+        .zip(c_c)
+        .zip(c_r)
+        .zip(n_l)
+        .zip(n_c)
+        .zip(n_r)
+        .zip(dst)
+    {
+        let mut acc = 0.0f32;
+        acc = w_corner.mul_add(pl, acc);
+        acc = w_edge.mul_add(pc, acc);
+        acc = w_corner.mul_add(pr, acc);
+        acc = w_edge.mul_add(cl, acc);
+        acc = w_centre.mul_add(cc, acc);
+        acc = w_edge.mul_add(cr, acc);
+        acc = w_corner.mul_add(nl, acc);
+        acc = w_edge.mul_add(nc, acc);
+        acc = w_corner.mul_add(nr, acc);
+        *out = acc;
+    }
+}
+
+#[inline(always)]
+fn gaborish_rows_into_impl(
+    input: &[f32],
+    output: &mut [f32],
+    dims: PlaneDims,
+    rows: core::ops::Range<usize>,
+    kernel: &GaborKernel,
+) {
+    let w = dims.width;
+    let h = dims.height;
+    if w == 0 || h == 0 {
+        return;
+    }
+    for (row_idx, y) in rows.enumerate() {
         let yi = as_i64(y);
-        for x in 0..dims.width {
-            let xi = as_i64(x);
-            let mut acc = 0.0f32;
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    let w = kernel.weight_at(dx, dy);
-                    acc = w.mul_add(sample_mirrored(input, dims, xi + dx, yi + dy), acc);
+        let y_prev = mirror1d(yi - 1, h);
+        let y_next = mirror1d(yi + 1, h);
+        let Some(out_row) = output.get_mut(row_idx * w..(row_idx + 1) * w) else {
+            continue;
+        };
+        if w < 3 {
+            for (x, slot) in out_row.iter_mut().enumerate() {
+                let xi = as_i64(x);
+                let mut acc = 0.0f32;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let wt = kernel.weight_at(dx, dy);
+                        acc = wt.mul_add(sample_mirrored(input, dims, xi + dx, yi + dy), acc);
+                    }
                 }
-            }
-            if let Some(slot) = output.get_mut(y.saturating_mul(dims.width).saturating_add(x)) {
                 *slot = acc;
             }
+            continue;
+        }
+        let (Some(r_prev), Some(r_cur), Some(r_next)) = (
+            input.get(y_prev * w..(y_prev + 1) * w),
+            input.get(y * w..(y + 1) * w),
+            input.get(y_next * w..(y_next + 1) * w),
+        ) else {
+            continue;
+        };
+        // Left border column (x = 0): mirror(-1, w) == 0.
+        if let (Some(slot), Some(&p0), Some(&p1), Some(&c0), Some(&c1), Some(&n0), Some(&n1)) = (
+            out_row.first_mut(),
+            r_prev.first(),
+            r_prev.get(1),
+            r_cur.first(),
+            r_cur.get(1),
+            r_next.first(),
+            r_next.get(1),
+        ) {
+            let mut acc = 0.0f32;
+            acc = kernel.corner.mul_add(p0, acc);
+            acc = kernel.edge.mul_add(p0, acc);
+            acc = kernel.corner.mul_add(p1, acc);
+            acc = kernel.edge.mul_add(c0, acc);
+            acc = kernel.centre.mul_add(c0, acc);
+            acc = kernel.edge.mul_add(c1, acc);
+            acc = kernel.corner.mul_add(n0, acc);
+            acc = kernel.edge.mul_add(n0, acc);
+            acc = kernel.corner.mul_add(n1, acc);
+            *slot = acc;
+        }
+        // Interior columns (1..w-1).
+        let n = w - 2;
+        if let (
+            Some(p_l),
+            Some(p_c),
+            Some(p_r),
+            Some(c_l),
+            Some(c_c),
+            Some(c_r),
+            Some(n_l),
+            Some(n_c),
+            Some(n_r),
+            Some(dst),
+        ) = (
+            r_prev.get(0..n),
+            r_prev.get(1..n + 1),
+            r_prev.get(2..n + 2),
+            r_cur.get(0..n),
+            r_cur.get(1..n + 1),
+            r_cur.get(2..n + 2),
+            r_next.get(0..n),
+            r_next.get(1..n + 1),
+            r_next.get(2..n + 2),
+            out_row.get_mut(1..n + 1),
+        ) {
+            gaborish_contiguous_row(p_l, p_c, p_r, c_l, c_c, c_r, n_l, n_c, n_r, dst, kernel);
+        }
+        // Right border column (x = w - 1): mirror(w, w) == w - 1.
+        if let (Some(slot), Some(&pl), Some(&pr), Some(&cl), Some(&cr), Some(&nl), Some(&nr)) = (
+            out_row.last_mut(),
+            r_prev.get(w - 2),
+            r_prev.get(w - 1),
+            r_cur.get(w - 2),
+            r_cur.get(w - 1),
+            r_next.get(w - 2),
+            r_next.get(w - 1),
+        ) {
+            let mut acc = 0.0f32;
+            acc = kernel.corner.mul_add(pl, acc);
+            acc = kernel.edge.mul_add(pr, acc);
+            acc = kernel.corner.mul_add(pr, acc);
+            acc = kernel.edge.mul_add(cl, acc);
+            acc = kernel.centre.mul_add(cr, acc);
+            acc = kernel.edge.mul_add(cr, acc);
+            acc = kernel.corner.mul_add(nl, acc);
+            acc = kernel.edge.mul_add(nr, acc);
+            acc = kernel.corner.mul_add(nr, acc);
+            *slot = acc;
+        }
+    }
+}
+
+#[inline(always)]
+fn gaborish_padded_rows_into_impl(
+    input: &PaddedPlane,
+    output: &mut [f32],
+    rows: core::ops::Range<usize>,
+    kernel: &GaborKernel,
+) {
+    let w = input.dims().width;
+    if w == 0 {
+        return;
+    }
+    for (row_idx, y) in rows.enumerate() {
+        let yi = as_i64(y);
+        let Some(out_row) = output.get_mut(row_idx * w..(row_idx + 1) * w) else {
+            continue;
+        };
+        let p_l = input.row_from(yi - 1, -1);
+        let p_c = input.row_from(yi - 1, 0);
+        let p_r = input.row_from(yi - 1, 1);
+        let c_l = input.row_from(yi, -1);
+        let c_c = input.row_from(yi, 0);
+        let c_r = input.row_from(yi, 1);
+        let n_l = input.row_from(yi + 1, -1);
+        let n_c = input.row_from(yi + 1, 0);
+        let n_r = input.row_from(yi + 1, 1);
+        if let (
+            Some(p_l),
+            Some(p_c),
+            Some(p_r),
+            Some(c_l),
+            Some(c_c),
+            Some(c_r),
+            Some(n_l),
+            Some(n_c),
+            Some(n_r),
+        ) = (
+            p_l.get(..w),
+            p_c.get(..w),
+            p_r.get(..w),
+            c_l.get(..w),
+            c_c.get(..w),
+            c_r.get(..w),
+            n_l.get(..w),
+            n_c.get(..w),
+            n_r.get(..w),
+        ) {
+            gaborish_contiguous_row(p_l, p_c, p_r, c_l, c_c, c_r, n_l, n_c, n_r, out_row, kernel);
         }
     }
 }
@@ -458,6 +716,8 @@ impl<'a> SigmaField<'a> {
 pub struct PaddedPlane {
     width: usize,
     height: usize,
+    y_origin: usize,
+    row_count: usize,
     pad: usize,
     stride: usize,
     data: Vec<f32>,
@@ -476,31 +736,51 @@ impl PaddedPlane {
     /// margins included — is written below, so stale contents cannot leak
     /// into the result and the output is identical to [`Self::new`]'s.
     #[must_use]
-    pub fn new_in(
-        plane: &[f32],
-        dims: PlaneDims,
-        pad: usize,
-        mut storage: Vec<f32>,
-    ) -> Option<Self> {
+    pub fn new_in(plane: &[f32], dims: PlaneDims, pad: usize, storage: Vec<f32>) -> Option<Self> {
         if plane.len() != dims.len() || dims.is_empty() {
             return None;
         }
+        Self::from_row_window_in(dims, 0, dims.height, pad, storage, |sy| {
+            plane.get(sy * dims.width..sy * dims.width + dims.width)
+        })
+    }
+
+    /// Builds a padded window covering image rows `y_origin..y_origin + row_count`
+    /// plus `pad` rows above and below (total `row_count + 2 * pad` rows),
+    /// mirroring vertical and horizontal coordinates against the full frame
+    /// `dims` per 18181-1 §5.2.
+    ///
+    /// `fetch_row(sy)` is called with mirrored image row indices `sy < dims.height`
+    /// and must return a slice of length `dims.width`.
+    #[must_use]
+    pub fn from_row_window_in<'a>(
+        dims: PlaneDims,
+        y_origin: usize,
+        row_count: usize,
+        pad: usize,
+        mut storage: Vec<f32>,
+        mut fetch_row: impl FnMut(usize) -> Option<&'a [f32]>,
+    ) -> Option<Self> {
+        if dims.is_empty() || row_count == 0 || y_origin.checked_add(row_count)? > dims.height {
+            return None;
+        }
         let stride = dims.width + 2 * pad;
-        let rows = dims.height + 2 * pad;
-        // No eager zero-fill: the row loop below writes all `stride` samples
-        // of every padded row, so resizing without clearing is exact — and an
-        // empty `storage` takes `vec!`'s lazily zeroed allocation rather than
-        // paying a memset it does not need.
+        let rows = row_count + 2 * pad;
+        let needed = stride.checked_mul(rows)?;
         if storage.is_empty() {
-            storage = vec![0.0f32; stride * rows];
+            storage = vec![0.0f32; needed];
         } else {
-            storage.truncate(stride * rows);
-            storage.resize(stride * rows, 0.0f32);
+            storage.truncate(needed);
+            storage.resize(needed, 0.0f32);
         }
         let mut data = storage;
         for py in 0..rows {
-            let sy = mirror1d(as_i64(py) - as_i64(pad), dims.height);
-            let src = plane.get(sy * dims.width..sy * dims.width + dims.width)?;
+            let image_y = as_i64(y_origin) + as_i64(py) - as_i64(pad);
+            let sy = mirror1d(image_y, dims.height);
+            let src = fetch_row(sy)?;
+            if src.len() != dims.width {
+                return None;
+            }
             let dst = data.get_mut(py * stride..py * stride + stride)?;
             dst.get_mut(pad..pad + dims.width)?.copy_from_slice(src);
             for px in 0..pad {
@@ -520,6 +800,8 @@ impl PaddedPlane {
         Some(Self {
             width: dims.width,
             height: dims.height,
+            y_origin,
+            row_count,
             pad,
             stride,
             data,
@@ -532,18 +814,19 @@ impl PaddedPlane {
         self.pad
     }
 
-    /// The unpadded dimensions.
+    /// The unpadded dimensions of the full frame.
     #[must_use]
     pub const fn dims(&self) -> PlaneDims {
         PlaneDims::new(self.width, self.height)
     }
 
-    /// Image row `y` (which may be in the padding, `-pad..height+pad`) with
-    /// `dx` extra leading offset: the slice starts at image column `dx - pad`
-    /// and runs to the end of the padded row. Empty outside the padded plane.
+    /// Image row `y` (which may be in the padding,
+    /// `y_origin - pad .. y_origin + row_count + pad`) with `dx` extra leading
+    /// offset: the slice starts at image column `dx - pad` and runs to the end
+    /// of the padded row. Empty outside the padded window.
     #[must_use]
     pub fn row_from(&self, y: i64, dx: i64) -> &[f32] {
-        let py = y + as_i64(self.pad);
+        let py = y - as_i64(self.y_origin) + as_i64(self.pad);
         let px = dx + as_i64(self.pad);
         if py < 0 || px < 0 {
             return &[];
@@ -551,7 +834,7 @@ impl PaddedPlane {
         let (Ok(py), Ok(px)) = (usize::try_from(py), usize::try_from(px)) else {
             return &[];
         };
-        if py >= self.height + 2 * self.pad || px > self.stride {
+        if py >= self.row_count + 2 * self.pad || px > self.stride {
             return &[];
         }
         self.data
@@ -1204,5 +1487,139 @@ mod tests {
             epf_steps(3),
             &[EpfStep::Step0, EpfStep::Step1, EpfStep::Step2]
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "test indexes buffers it just sized"
+    )]
+    fn gaborish_fast_and_padded_window_match_scalar_reference_bitwise() {
+        let kernel = GaborKernel::defaults();
+        for dims in [
+            PlaneDims::new(1, 1),
+            PlaneDims::new(2, 3),
+            PlaneDims::new(3, 2),
+            PlaneDims::new(83, 45),
+        ] {
+            let input: Vec<f32> = (0..dims.len())
+                .map(|i| {
+                    let v = u32::try_from(i).unwrap_or(0).wrapping_mul(2_654_435_761) ^ 0x51a7;
+                    f32::from(u16::try_from(v % 4096).unwrap_or(0)) / 1000.0 - 2.0
+                })
+                .collect();
+            let mut expected = vec![0.0f32; dims.len()];
+            for y in 0..dims.height {
+                let yi = as_i64(y);
+                for x in 0..dims.width {
+                    let xi = as_i64(x);
+                    let mut acc = 0.0f32;
+                    for dy in -1i64..=1 {
+                        for dx in -1i64..=1 {
+                            let w = kernel.weight_at(dx, dy);
+                            acc = w.mul_add(sample_mirrored(&input, dims, xi + dx, yi + dy), acc);
+                        }
+                    }
+                    expected[y * dims.width + x] = acc;
+                }
+            }
+            let mut fast = vec![0.0f32; dims.len()];
+            gaborish_into(&input, &mut fast, dims, &kernel);
+            for (i, (&got, &want)) in fast.iter().zip(&expected).enumerate() {
+                assert_eq!(got.to_bits(), want.to_bits(), "fast {dims:?} i={i}");
+            }
+            let mid = dims.height / 2;
+            let row_count = dims.height - mid;
+            let padded =
+                PaddedPlane::from_row_window_in(dims, mid, row_count, 1, Vec::new(), |sy| {
+                    input.get(sy * dims.width..(sy + 1) * dims.width)
+                })
+                .expect("window pads");
+            let mut win_out = vec![0.0f32; row_count * dims.width];
+            gaborish_padded_rows_into(&padded, &mut win_out, mid..dims.height, &kernel);
+            for (i, (&got, &want)) in win_out
+                .iter()
+                .zip(&expected[mid * dims.width..])
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "padded window {dims:?} i={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "test indexes buffers it just sized"
+    )]
+    fn windowed_padded_plane_matches_full_epf_bitwise() {
+        let dims = PlaneDims::new(67, 51);
+        let plane = |seed: u32| -> Vec<f32> {
+            (0..dims.len())
+                .map(|i| {
+                    let v = u32::try_from(i).unwrap_or(0).wrapping_mul(1_597_334_677) ^ seed;
+                    f32::from(u16::try_from(v % 2000).unwrap_or(0)) / 1000.0
+                })
+                .collect()
+        };
+        let planes = [plane(3), plane(11), plane(23)];
+        let (bx, by) = block_grid(dims);
+        let sigma: Vec<f32> = (0..bx * by).map(|i| 0.2 + 0.15 * (i % 13) as f32).collect();
+        let field = SigmaField::new(&sigma, bx, by).expect("valid");
+        let params = EpfParams::default();
+        let full_padded = planes
+            .each_ref()
+            .map(|p| PaddedPlane::new(p, dims, EPF_PAD).expect("full pad"));
+        for step in [EpfStep::Step0, EpfStep::Step1, EpfStep::Step2] {
+            for rows in [0..17, 17..35, 35..51] {
+                let win_padded = planes.each_ref().map(|p| {
+                    PaddedPlane::from_row_window_in(
+                        dims,
+                        rows.start,
+                        rows.len(),
+                        EPF_PAD,
+                        Vec::new(),
+                        |sy| p.get(sy * dims.width..(sy + 1) * dims.width),
+                    )
+                    .expect("window pad")
+                });
+                let len = rows.len() * dims.width;
+                let mut full_out = [vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]];
+                let mut win_out = [vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]];
+                {
+                    let [a, b, c] = &mut full_out;
+                    epf_step_rows(
+                        step,
+                        &full_padded,
+                        &params,
+                        &field,
+                        rows.clone(),
+                        &mut [a.as_mut_slice(), b.as_mut_slice(), c.as_mut_slice()],
+                    )
+                    .expect("full epf");
+                }
+                {
+                    let [a, b, c] = &mut win_out;
+                    epf_step_rows(
+                        step,
+                        &win_padded,
+                        &params,
+                        &field,
+                        rows.clone(),
+                        &mut [a.as_mut_slice(), b.as_mut_slice(), c.as_mut_slice()],
+                    )
+                    .expect("win epf");
+                }
+                for c in 0..3 {
+                    for (i, (&g, &w)) in win_out[c].iter().zip(&full_out[c]).enumerate() {
+                        assert_eq!(g.to_bits(), w.to_bits(), "{step:?} {rows:?} c={c} i={i}");
+                    }
+                }
+            }
+        }
     }
 }
