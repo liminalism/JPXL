@@ -445,7 +445,7 @@ With the same cover, Balanced spent most small-image planning time rebuilding qu
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-replan-cost/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#price-small-image-replan-corrections-from-the-cached-planner).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#price-small-image-replan-corrections-from-the-cached-planner).
 
 ### Predicted first-hit gain ties an independent Q85 miss to a one-probe win
 
@@ -455,7 +455,7 @@ Two finer Balanced Q85 moves get identical gain 0.25 minus 5/63. One loses 0.245
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-reprice-quality/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#predicted-first-hit-gain-ties-an-independent-q85-miss-to-a-one-probe-win).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#predicted-first-hit-gain-ties-an-independent-q85-miss-to-a-one-probe-win).
 
 ### Exact full-pipeline passes exceed P2 20% Q85 wall target with zero byte changes; keep LocalKey::with outside target_feature
 
@@ -475,7 +475,7 @@ On 756 Fast and Balanced non-routed fitting requests, 499 of 569 fixed-control r
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-finalist-limits/1`, `@jpegxl-rs.evidence.enc-p2-finalist-preservation/1`, `@jpegxl-rs.evidence.enc-p2-finalist-replay/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#fixed-cover-winner-replay-isolates-initial-prediction-error-and-exposes-cap-risk-at-the-real-seed).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#fixed-cover-winner-replay-isolates-initial-prediction-error-and-exposes-cap-risk-at-the-real-seed).
 
 ### Only one supported initial correction improved time, bytes and independent score
 
@@ -485,7 +485,7 @@ Forced and rescored every supported alternative for the small Balanced Q75/85/90
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-utility-screen/1`, `@jpegxl-rs.evidence.enc-p2-utility-time/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#only-one-supported-initial-correction-improved-time-bytes-and-independent-score).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#only-one-supported-initial-correction-improved-time-bytes-and-independent-score).
 
 ### High-Q disagreement survives self-decode parity and a bounded guard buys fewer misses with more bytes
 
@@ -495,7 +495,7 @@ JPXL re-decoding reproduced all Q95 in-loop scores within 0.0000005 points. On e
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-highq-gaps/1`, `@jpegxl-rs.evidence.enc-p2-highq-guard/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#high-q-disagreement-survives-self-decode-parity-and-a-bounded-guard-buys-fewer-misses-with-more-bytes).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#high-q-disagreement-survives-self-decode-parity-and-a-bounded-guard-buys-fewer-misses-with-more-bytes).
 
 ### Eight fixed-cover starting offsets leave 126 Balanced repeats even with hindsight
 
@@ -505,7 +505,7 @@ Production and fixed zero reached 54/189 one-probe encodes on 63 fitting familie
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-neighbors-opportunity/1`, `@jpegxl-rs.evidence.enc-p2-neighbors-quality/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#eight-fixed-cover-starting-offsets-leave-126-balanced-repeats-even-with-hindsight).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#eight-fixed-cover-starting-offsets-leave-126-balanced-repeats-even-with-hindsight).
 
 ### P1 stream identity across Colab sessions did not ensure external score identity
 
@@ -535,7 +535,7 @@ A 12.8% charge raises Balanced development one-probe successes from 47 to 51 of 
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-reprice-cost/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#cheaper-cached-replans-do-not-pay-for-selective-correction-across-the-eligible-panel).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#cheaper-cached-replans-do-not-pay-for-selective-correction-across-the-eligible-panel).
 
 ### Short-image 19.43-point scorer shortfall is a rust-av/ssimulacra2 v0.5.1 weight-index shift bug
 
@@ -553,7 +553,7 @@ All 594 Q85 tile cores matched full-frame samples. Initial median absolute score
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-spatial-accuracy/1`, `@jpegxl-rs.evidence.enc-p2-spatial-cores/1`, `@jpegxl-rs.evidence.enc-p2-spatial-cost/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#accurate-post-filter-cores-still-cost-too-much-and-predict-the-winning-scale-too-imprecisely).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `656c0023`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#accurate-post-filter-cores-still-cost-too-much-and-predict-the-winning-scale-too-imprecisely).
 
 ### Pass 4 cover Parseval/rect fix and bitrate text/UI routing flip Balanced dev BD-rate to -8.69% at 0.303x P0 wall
 
@@ -561,7 +561,7 @@ All 594 Q85 tile cores matched full-frame samples. Initial median absolute score
 
 Pass 4 fixed three root causes behind Balanced's +5.75% dev-split BD-rate deficit vs cjxl e7 and the bitrate-mode text/UI outliers: (1) tile_cfl_region_8x8 passed intra-8x8 edge winners (Dct4x4/Dct2x2/Afv/Hornuss) into block_cost_bounded_ex with cells=64 Parseval scaling (4x-64x too large), forcing bogus rectangular/large merges on textured photos/paintings/botanicals; dropping rectangular transforms and Dct4x4, scaling Dct8x8's exact Parseval cost by the pixel-domain win ratio, gating intra-8x8 on a genuinely flat 4x4 quadrant (min_quad_var*255^2 <= 0.5, dynamic_range_y*255 >= 24.0, 15% R-D margin, >=8 blocks per LF group), and removing unused rectangular preallocation from PREALLOC_EXTENDED_FAMILIES cut Balanced dev-split BD-rate vs cjxl e7 across all 97 non-holdout lossy images (96 families, 0 failures, 0 overshoots, holdout sealed) from +5.75% (31/91 wins) to -8.69% (77/84 wins; botanical 35/35 -9.94%, painting 32/32 -9.89%, natural_photo 5/5 -4.61%, difficult_photo -5.43%) while cutting median wall to 0.303x vs P0; (2) rate.rs now refreshes bounded entropy below 4 KiB, retains the closest feasible finalist across correction/rescue so rescue cannot collapse to Rung::FLOOR, and uses BoundedFinal inside Balanced rescue; (3) Bitrate-mode text/UI Modular/palette routing (effort 5, [256, 64, 32, 16, 8] ladder, PlanRenderEvaluator arbitration, plus --threads and 8-bit direct routing in jpxl-cli) cut ui_patches to +0.78% Fast / -0.06% Balanced (beating cjxl e7), ui_code_dark to lossless at >=0.75 bpp, console to +14.26%/+11.43%, and edge_text_on_flat_1024 to +46.28%/+40.36% (remaining low-bpp gap isolated to colour_reduce quantization vs median-cut). Full tables in JPXL/docs/experiments/2026-12-20-encoder-p3-pass4-pass5/README.md.
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pass-4-cover-parsevalrect-fix-and-bitrate-textui-routing-flip-balanced-dev-bd-rate-to--869-at-0303x-p0-wall).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pass-4-cover-parsevalrect-fix-and-bitrate-textui-routing-flip-balanced-dev-bd-rate-to--869-at-0303x-p0-wall).
 
 ### Pass 6: Full 4-track dev-split verification (all 10 classes <=+5%), LZ77+Ward/Wu palette, Fast SQUARE+CfL, and high-Q floor guard
 
@@ -569,7 +569,7 @@ Pass 4 fixed three root causes behind Balanced's +5.75% dev-split BD-rate defici
 
 Pass 6 verified all four dev-split tracks (97 dev lossy images; 20 holdout families strictly sealed; 2,522 encodes; 0 failures; 0 byte-cap overshoots) on Colab high-mem CPU (4 threads, binary sha256 b6be9643dadc7a8abe48fc53086f58f3b622314b0416aa540cd45710f3014d84). Changes: (1) deterministic i128 3D Ward/Wu variance-minimizing splits + 4 Y-sorted weighted Lloyd iterations + dominant-mode snapping in colour_reduce.rs; (2) group_size_shift=3 + EncodeOptions::palette_fast short-circuit + budget/score-bisected [4..512] text/UI ladders + tiny-image routing guard (pixels >= 4096 and >= 16*unique_colours); (3) Modular LZ77 HybridUintConfig(4,0,0) (max copy 1,048,578), 64K hash buckets, 256-row lookback, and Predictor::Zero on compact palettes <=512; (4) RateSearchPreset::Fast upgraded to SQUARE_TRANSFORMS (Dct8x8/16x16/32x32) + CfL; (5) smooth Q>80 SSIMULACRA2 high-Q floor guard (0 for Q<=80, +0.30 at Q85, +0.60 at Q90, +1.20 at Q95, capped at 99.5). Negative ablation: auto-enabling K.3 patches on TextUiLineArt VarDCT regressed Fast Quality and added 100-400ms overhead; not promoted. Results vs cjxl e7 on 97 dev images (0 holdout): b-fast -9.43% (78/81 wins, worst weave +3.15%, all 10 classes <=+5%), b-balanced -9.23% (79/81 wins, worst weave +1.86%, all 10 classes <=+5%), q-fast -10.60% base / -10.50% with qguard (92/94 and 91/94 wins, all 10 classes <=+5%), q-balanced -10.49% base / -10.50% with qguard (93/94 wins, all 10 classes strictly negative). P3 outliers: ui_patches -36.22% bpp / -41.73% quality; edge_text_on_flat_1024 -37.67% quality and strictly dominates cjxl e7 on bpp (lossless 118 KB at 1.0 bpp). Contract B Butteraugli improved vs P0 across all tracks. With the smooth Q>80 floor guard, independent Quality misses dropped -55.8% Fast (86->38, Q95 55->14) and -58.1% Balanced (93->39, Q95 56->13) at 0.998x/0.990x Q85 wall vs base p6. Mirrored ABBA large-anchor speed vs cjxl e7: 15.5 MP nat_arbeiterstadt 1.0 bpp 0.778x Fast (1.29x faster) / 0.829x Balanced (1.21x faster). Full tables in JPXL/docs/experiments/2026-12-20-encoder-p3-pass6/README.md; raw log in .agent/scratch/enc-p6/p6_dev_full.jsonl.
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/colour_reduce.rs"` was matched by `c548949b`, which touched `JPXL/crates/jpxl-encode-policy/src/colour_reduce.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pass-6-full-4-track-dev-split-verification-all-10-classes-5-lz77wardwu-palette-fast-squarecfl-and-high-q-floor-guard).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/colour_reduce.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/colour_reduce.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pass-6-full-4-track-dev-split-verification-all-10-classes-5-lz77wardwu-palette-fast-squarecfl-and-high-q-floor-guard).
 
 ### Pass 5 bit-exact AVX2 forward DCT, masked parallel AnalysisAtlas, and vb_comp fast paths cut large-image wall by 4.3-9.8%
 
@@ -587,7 +587,7 @@ Peak RSS measured per child through os.wait4 (not the cumulative RUSAGE_CHILDREN
 
 **derived_from** `@jpegxl-rs.evidence.e1a-retention-retest-quiet-2026-08-31/2`
 
-> **Stale** — `watches "JPXL/crates/jpxl-perceptual/src/reference.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-perceptual/src/reference.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#peak-memory-convention-jpxl-sits-between-cjxl-e7-and-cjxl-e9-and-below-e9-at-12-mp).
+> **Stale** — `watches "JPXL/crates/jpxl-perceptual/src/reference.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-perceptual/src/reference.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#peak-memory-convention-jpxl-sits-between-cjxl-e7-and-cjxl-e9-and-below-e9-at-12-mp).
 
 ### J.4 EPF has four flip points
 
@@ -733,7 +733,7 @@ Streams whose LF-group control-image MA tree splits on an H.4.1 previous-channel
 
 **supersedes** `@jpegxl-rs.observation.jxl-oxide-previous-channel-properties-2026-08-17/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs"` was matched by `a7197cd9`, which touched `JPXL/crates/jpxl-encode/src/vardct/modular_out.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#jxl-oxide-0126-misreads-h41-previous-channel-ma-tree-properties-fails-ans-final-state-check-djxl-and-jpxl-decode-read-them-per-the-clause).
+> **Stale** — `watches "JPXL/crates/jpxl-encode/src/vardct/modular_out.rs"` was matched by `741d44f1`, which touched `JPXL/crates/jpxl-encode/src/vardct/modular_out.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#jxl-oxide-0126-misreads-h41-previous-channel-ma-tree-properties-fails-ans-final-state-check-djxl-and-jpxl-decode-read-them-per-the-clause).
 
 ### K.2 upsampling exposes AFV dequant-weight transpose
 
@@ -1084,7 +1084,7 @@ Quiet-host (load 1.3-1.8) interleaved Balanced quality-vs-matched-rate walls at 
 
 **supersedes** `@jpegxl-rs.observation.pqc-wall-attribution-post-s2-2026-08-30/1` · **derived_from** `@jpegxl-rs.work.pqc-usable-efforts-cost/15`
 
-> **Stale** — `watches "JPXL/crates/jpxl-perceptual/src/**"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-perceptual/src/bands.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#post-e1-quality-wall-attribution-quiet-host-walls-and-the-first-real-cycle-profile).
+> **Stale** — `watches "JPXL/crates/jpxl-perceptual/src/**"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-perceptual/src/reference.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#post-e1-quality-wall-attribution-quiet-host-walls-and-the-first-real-cycle-profile).
 
 ### Quiet-host wall anchors: 12 MP 5.42x (4t) / 4.25x (8t); the quality path's fixed costs alone sit near 2x, so the 2.0x target is unreachable by search improvements
 
@@ -1444,7 +1444,7 @@ Interleaved quality-versus-matched-rate walls measured with JPXL/tools/quiet_ab.
 
 **derived_from** `@jpegxl-rs.decision.pqc-wall-target-renegotiation-shape/1`, `@jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2`
 
-> **Stale** — `watches "JPXL/crates/jpxl-perceptual/src/**"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-perceptual/src/bands.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#quality-vs-rate-wall-anchors-after-the-2026-08-31-cuts-227x-and-317x-at-4-threads-against-30x-and-45x-ceilings).
+> **Stale** — `watches "JPXL/crates/jpxl-perceptual/src/**"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-perceptual/src/reference.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#quality-vs-rate-wall-anchors-after-the-2026-08-31-cuts-227x-and-317x-at-4-threads-against-30x-and-45x-ceilings).
 
 ### Phase Q9 fixes Windows AVX2/fallback cube-root determinism without moving AVX2 production hashes
 
@@ -1540,7 +1540,7 @@ Method note for whoever picks this up. Two of five hypotheses this round were wr
 
 **derived_from** `@jpegxl-rs.evidence.blur-row-lanes-register-pressure-2026-08-31/2`, `@jpegxl-rs.evidence.epf-bounds-check-removal-negative-2026-08-31/1`, `@jpegxl-rs.evidence.epf-per-block-inv-sigma-2026-08-31/2`, `@jpegxl-rs.evidence.pool-fourth-power-hoist-2026-08-31/2`, `@jpegxl-rs.observation.wall-anchors-after-2026-08-31-cuts/1`
 
-> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.wall-anchors-after-2026-08-31-cuts/1` (stale: `watches "JPXL/crates/jpxl-perceptual/src/**"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-perceptual/src/bands.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#handoff-the-exact-codegen-frontier-on-the-quality-path-is-closed-the-only-remaining-lever-of-size-is-probe-count-which-needs-a-contract-b-decision).
+> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.wall-anchors-after-2026-08-31-cuts/1` (stale: `watches "JPXL/crates/jpxl-perceptual/src/**"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-perceptual/src/reference.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#handoff-the-exact-codegen-frontier-on-the-quality-path-is-closed-the-only-remaining-lever-of-size-is-probe-count-which-needs-a-contract-b-decision).
 
 ### Assess the 2026-08-21 libjxl-gap bridge against current JPXL
 
