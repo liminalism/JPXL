@@ -24,7 +24,98 @@
     reason = "colour components are u8 by construction and counts fit their targets"
 )]
 
-use std::collections::HashMap;
+/// Tiny deterministic open-addressed `u32 -> V` table using multiplicative
+/// mixing (no SipHash overhead on multi-million-pixel UI frames).
+struct FastU32Map<V: Copy + Default> {
+    keys: Vec<u32>,
+    vals: Vec<V>,
+    len: usize,
+    mask: usize,
+}
+
+const EMPTY_KEY: u32 = u32::MAX;
+
+impl<V: Copy + Default> FastU32Map<V> {
+    fn with_capacity(cap: usize) -> Self {
+        let slots = cap.saturating_mul(2).max(64).next_power_of_two();
+        Self {
+            keys: vec![EMPTY_KEY; slots],
+            vals: vec![V::default(); slots],
+            len: 0,
+            mask: slots - 1,
+        }
+    }
+
+    #[inline]
+    fn hash(key: u32) -> usize {
+        key.wrapping_mul(0x9E37_79B9) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_slots = self.keys.len() * 2;
+        let old_keys = std::mem::replace(&mut self.keys, vec![EMPTY_KEY; new_slots]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![V::default(); new_slots]);
+        self.mask = new_slots - 1;
+        for (k, v) in old_keys.into_iter().zip(old_vals) {
+            if k != EMPTY_KEY {
+                let mut i = Self::hash(k) & self.mask;
+                while self.keys[i] != EMPTY_KEY {
+                    i = (i + 1) & self.mask;
+                }
+                self.keys[i] = k;
+                self.vals[i] = v;
+            }
+        }
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, key: u32) -> &mut V {
+        debug_assert!(key <= 0x00FF_FFFF);
+        if (self.len + 1) * 10 >= self.keys.len() * 7 {
+            self.grow();
+        }
+        let mut i = Self::hash(key) & self.mask;
+        loop {
+            let k = self.keys[i];
+            if k == key {
+                return &mut self.vals[i];
+            }
+            if k == EMPTY_KEY {
+                self.keys[i] = key;
+                self.len += 1;
+                return &mut self.vals[i];
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, val: V) {
+        *self.entry_mut(key) = val;
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<V> {
+        let mut i = Self::hash(key) & self.mask;
+        loop {
+            let k = self.keys[i];
+            if k == key {
+                return Some(self.vals[i]);
+            }
+            if k == EMPTY_KEY {
+                return None;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, V)> + '_ {
+        self.keys
+            .iter()
+            .zip(self.vals.iter())
+            .filter_map(|(&k, &v)| (k != EMPTY_KEY).then_some((k, v)))
+    }
+}
 
 /// A frame reduced to at most `k` colours, in interleaved 8-bit sRGB.
 #[derive(Debug, Clone)]
@@ -53,17 +144,18 @@ impl ColourHistogram {
     /// degrades to "no candidate", never to a slow one.
     #[must_use]
     pub fn build(rgb: &[u8], colour_cap: u32) -> Option<Self> {
-        let mut histogram: HashMap<u32, u64> = HashMap::new();
+        let mut histogram: FastU32Map<u64> =
+            FastU32Map::with_capacity(usize::try_from(colour_cap.min(65_536)).unwrap_or(65_536));
         for px in rgb.chunks_exact(3) {
             let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
-            *histogram.entry(key).or_insert(0) += 1;
-            if histogram.len() > colour_cap as usize {
+            *histogram.entry_mut(key) += 1;
+            if histogram.len > colour_cap as usize {
                 return None;
             }
         }
         let mut colours: Vec<([u8; 3], u64)> = histogram
             .iter()
-            .map(|(&key, &w)| ([(key >> 16) as u8, (key >> 8) as u8, key as u8], w))
+            .map(|(key, w)| ([(key >> 16) as u8, (key >> 8) as u8, key as u8], w))
             .collect();
         colours.sort_unstable_by_key(|(c, _)| (c[0], c[1], c[2]));
         Some(Self { colours })
@@ -448,7 +540,7 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
         .map(|(i, &(_, pp))| (pp, i))
         .collect();
     sorted_palette.sort_unstable_by_key(|&(pp, i)| (pp[1], i));
-    let mut mapping: HashMap<u32, [u8; 3]> = HashMap::with_capacity(colours.len());
+    let mut mapping: FastU32Map<[u8; 3]> = FastU32Map::with_capacity(colours.len());
     for &(c, cp, _) in &colours {
         let best = nearest_xyb_y_sorted(cp, &sorted_palette);
         let key = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
@@ -458,7 +550,7 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
     let mut out = Vec::with_capacity(rgb.len());
     for px in rgb.chunks_exact(3) {
         let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
-        let mapped = mapping.get(&key).copied().unwrap_or([px[0], px[1], px[2]]);
+        let mapped = mapping.get(key).unwrap_or([px[0], px[1], px[2]]);
         out.extend_from_slice(&mapped);
     }
     ReducedFrame {

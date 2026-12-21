@@ -2528,21 +2528,30 @@ pub fn rate_text_precheck_srgb8(
     let Some(histogram) = ColourHistogram::build(rgb, ROUTE_MAX_COLOURS) else {
         return RateTextPrecheck::Skip;
     };
-    // Coarse descending probe ladder: stop at the first feasible rung `lo_k`,
-    // then run up to 2 midpoint bisections in `(lo_k, hi_k)` whenever the first
-    // feasible rung leaves >10% of `target_bytes` unused.
-    const COARSE_LADDER: [u32; 8] = [512, 256, 128, 64, 32, 16, 8, 4];
+    // Binary search the ascending palette ladder `[4, 8, 16, 32, 64, 128, 256, 512]`
+    // for the largest rung that fits `target_bytes` (at most 3-4 Modular encodes
+    // instead of scanning all 8 rungs linearly), then up to 2 midpoint bisections
+    // whenever >10% of `target_bytes` remains unused.
+    const ASC_LADDER: [u32; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
     let mut prev_over_k: Option<u32> = None;
     let mut best: Option<(u32, Vec<u8>, Vec<u8>, u64)> = None;
-    for k in COARSE_LADDER {
+    let mut lo_idx: usize = 0;
+    let mut hi_idx: usize = ASC_LADDER.len();
+    while lo_idx < hi_idx {
+        let mid = lo_idx + (hi_idx - lo_idx) / 2;
+        let Some(&k) = ASC_LADDER.get(mid) else {
+            break;
+        };
         if k >= 256 && lossless_len > target_bytes.saturating_mul(4) {
             prev_over_k = Some(k);
+            hi_idx = mid;
             continue;
         }
         let reduced = reduce_with_histogram(rgb, &histogram, k);
         if reduced.exact {
             // Exact equals the lossless input, which already exceeded `target_bytes`.
             prev_over_k = Some(u32::try_from(histogram.unique_colours()).unwrap_or(u32::MAX));
+            hi_idx = mid;
             continue;
         }
         if let Ok(codestream) = encode_text_modular_candidate_at(
@@ -2556,9 +2565,17 @@ pub fn rate_text_precheck_srgb8(
             let bytes = u64::try_from(codestream.len()).unwrap_or(u64::MAX);
             if bytes <= target_bytes {
                 best = Some((k, codestream, reduced.rgb, bytes));
-                break;
+                lo_idx = mid + 1;
+                if bytes.saturating_mul(100) >= target_bytes.saturating_mul(95) {
+                    break;
+                }
+            } else {
+                prev_over_k = Some(k);
+                hi_idx = mid;
             }
+        } else {
             prev_over_k = Some(k);
+            hi_idx = mid;
         }
     }
 

@@ -26,7 +26,7 @@ use crate::{LinearRgbView, MIN_DIMENSION, MetricError, SCALES, color, pyramid};
 /// bounded path, which is what stops a 50 MP encode from reaching the ~12 GB
 /// that once OOM-killed a 31 GB host
 /// (@jpegxl-rs.observation.pqc-memory-50mp-oom-2026-08-22).
-pub(crate) const LOW_MEMORY_PIXELS: u64 = 24_000_000;
+pub(crate) const LOW_MEMORY_PIXELS: u64 = 4_000_000;
 
 /// How much of the source-only work the reference retains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub enum ReferenceRetention {
 impl ReferenceRetention {
     /// Pixel count above which [`Self::default_for`] chooses
     /// [`Self::PlanesOnly`].
-    pub const MOMENTS_PIXEL_CAP: u64 = 24_000_000;
+    pub const MOMENTS_PIXEL_CAP: u64 = 4_000_000;
 
     /// [`Self::Moments`] up to [`Self::MOMENTS_PIXEL_CAP`] pixels, else
     /// [`Self::PlanesOnly`].

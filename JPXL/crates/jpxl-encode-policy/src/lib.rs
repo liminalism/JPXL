@@ -872,6 +872,7 @@ fn build_pixel_plan(
                                     &mut bank,
                                     &mut ForwardScratch::new(),
                                 )?;
+                                bank.compact_to_selected(&varblocks, (rect.x0, rect.y0));
                                 varblocks
                             }
                             CoverMode::Hierarchical => {
@@ -899,6 +900,7 @@ fn build_pixel_plan(
                                     &mut bank,
                                     &mut ForwardScratch::new(),
                                 )?;
+                                bank.compact_to_selected(&varblocks, (rect.x0, rect.y0));
                                 varblocks
                             }
                         };
@@ -1011,6 +1013,14 @@ fn build_pixel_plan(
                                     &mut bank,
                                     &mut ForwardScratch::new(),
                                 )?;
+                            }
+                            if cover_mode == CoverMode::Hierarchical {
+                                let mut bank = cache.group(index_usize)?.write().map_err(|_| {
+                                    PolicyError::Unsupported {
+                                        what: "a poisoned LF-group forward bank",
+                                    }
+                                })?;
+                                bank.compact_to_selected(&varblocks, (rect.x0, rect.y0));
                             }
                             all_groups.push((id, blocks, rect, PlannedVarblocks::owned(varblocks)));
                         }
@@ -3099,6 +3109,80 @@ impl CandidateGroupBank {
         (offset != EMPTY_FORWARD_SLOT)
             .then(|| bank.view(offset).ok())
             .flatten()
+    }
+
+    /// Retains only the forward coefficients belonging to `varblocks`,
+    /// freeing rejected cover-DP candidates and over-reserved bank capacity.
+    ///
+    /// Clears `cover_complete` / `extended_complete` so any subsequent
+    /// `AnchorReuse::None` cover pass lazily recomputes any entry it needs;
+    /// anchored probes (`CoverOnly` / `CoverAndCfl`) read only `varblocks`
+    /// and remain 100% cache-hit and bit-identical.
+    fn compact_to_selected(&mut self, varblocks: &[VarblockDecision], origin: (u32, u32)) {
+        let (x0, y0) = origin;
+        let mut keep: [Vec<usize>; 27] = core::array::from_fn(|_| Vec::new());
+        for vb in varblocks {
+            let Some(family) = Self::family(vb.transform) else {
+                continue;
+            };
+            let px = x0.saturating_add(vb.origin.bx().saturating_mul(8));
+            let py = y0.saturating_add(vb.origin.by().saturating_mul(8));
+            let Ok((bx, by)) = self.local_block(px, py) else {
+                continue;
+            };
+            let Some(bank) = self.banks.get(family).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Ok(slot) = bank.slot(bx, by) else {
+                continue;
+            };
+            if let Some(slots) = keep.get_mut(family) {
+                slots.push(slot);
+            }
+        }
+        for (family, slots) in keep.into_iter().enumerate() {
+            let Some(slot_ref) = self.banks.get_mut(family) else {
+                continue;
+            };
+            if slots.is_empty() {
+                *slot_ref = None;
+                continue;
+            }
+            let Some(bank) = slot_ref.as_mut() else {
+                continue;
+            };
+            let stride = bank.cells.saturating_mul(NUM_CHANNELS);
+            let new_len = slots.len().saturating_mul(stride);
+            // Skip compaction if it wouldn't reclaim meaningful memory (< 25% waste).
+            if bank.coefficients.capacity() <= new_len.saturating_add(new_len / 4) {
+                continue;
+            }
+            let mut new_coeffs = Vec::with_capacity(new_len);
+            let mut new_offsets = vec![EMPTY_FORWARD_SLOT; bank.offsets.len()];
+            for slot in slots {
+                let Some(&old_off) = bank.offsets.get(slot) else {
+                    continue;
+                };
+                if old_off == EMPTY_FORWARD_SLOT {
+                    continue;
+                }
+                let Some(slice) = bank
+                    .coefficients
+                    .get(old_off..old_off.saturating_add(stride))
+                else {
+                    continue;
+                };
+                let dst_off = new_coeffs.len();
+                new_coeffs.extend_from_slice(slice);
+                if let Some(dst) = new_offsets.get_mut(slot) {
+                    *dst = dst_off;
+                }
+            }
+            bank.offsets = new_offsets;
+            bank.coefficients = new_coeffs;
+        }
+        self.cover_complete = false;
+        self.extended_complete = false;
     }
 }
 

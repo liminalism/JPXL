@@ -271,6 +271,8 @@ struct ModularSearchBudget {
     sort_palette: bool,
     /// Whether to coordinate-tune Table H.5 `WpHeader` parameters when Weighted wins.
     tune_wp: bool,
+    /// Whether planning & emission use the bounded-lookback fast LZ77 path.
+    fast_lz77: bool,
 }
 
 /// The row stride the cheap tier actually uses: [`ModularSearchBudget::cheap_row_stride`]
@@ -381,6 +383,7 @@ impl ModularSearchBudget {
             max_palette_colours: 4096,
             sort_palette: true,
             tune_wp: false,
+            fast_lz77: effort.level() <= 3,
         };
         match effort.level() {
             1 => Self {
@@ -483,6 +486,13 @@ impl ModularSearchBudget {
     ///
     /// Each `None` keeps the effort's choice, so an empty override set is the
     /// identity and the shipped ladder is untouched.
+    fn with_palette_fast(mut self, palette_fast: bool) -> Self {
+        if palette_fast {
+            self.fast_lz77 = false;
+        }
+        self
+    }
+
     fn with_overrides(self, overrides: &crate::ModularSearchOverrides) -> Self {
         Self {
             max_tree_depth: overrides.max_tree_depth.unwrap_or(self.max_tree_depth),
@@ -534,7 +544,8 @@ pub fn plan_for(
 ) -> Result<ValidatedLosslessPlan> {
     reset_multiplicity();
     let budget = ModularSearchBudget::for_effort(options.effort)
-        .with_overrides(&options.modular_search_overrides);
+        .with_overrides(&options.modular_search_overrides)
+        .with_palette_fast(options.palette_fast);
     let group_size_shift = options.group_size_shift.unwrap_or_else(|| {
         if options.effort.level() >= 2
             && width <= 1024
@@ -978,7 +989,8 @@ fn plan_by_full_search(
             chosen_rct_type,
             best_tree.clone(),
             true,
-        );
+        )
+        .with_fast_lz77(budget.fast_lz77);
         best_cost = total_cost_source(&ma_source, group_size_shift, PriceTier::Exact { workers })?;
         let high_depth = score_planes
             .iter()
@@ -993,7 +1005,8 @@ fn plan_by_full_search(
                 chosen_rct_type,
                 grad_tree.clone(),
                 true,
-            );
+            )
+            .with_fast_lz77(budget.fast_lz77);
             let grad_cost =
                 total_cost_source(&grad_src, group_size_shift, PriceTier::Exact { workers })?;
             if grad_cost < best_cost {
@@ -1012,6 +1025,7 @@ fn plan_by_full_search(
             best_cost,
             group_size_shift,
             workers,
+            budget.fast_lz77,
         )?
     {
         best_cost = cost;
@@ -1100,7 +1114,8 @@ fn plan_by_full_search(
 
         if let Some((fwd, tree)) = winning_pal {
             let cost = total_cost_source(
-                &modular::ModularSource::from_palette(fwd.clone(), tree.clone(), true),
+                &modular::ModularSource::from_palette(fwd.clone(), tree.clone(), true)
+                    .with_fast_lz77(budget.fast_lz77),
                 group_size_shift,
                 PriceTier::Exact { workers },
             )?;
@@ -1126,7 +1141,8 @@ fn plan_by_full_search(
             chosen_rct_type,
             tree.clone(),
             true,
-        )?;
+        )?
+        .with_fast_lz77(budget.fast_lz77);
         let cost = total_cost_source(&source, group_size_shift, PriceTier::Exact { workers })?;
         if cost < best_cost {
             best_tree = tree;
@@ -1970,6 +1986,7 @@ fn weighted_challenger(
     finalist_cost: u64,
     group_size_shift: u32,
     workers: usize,
+    fast_lz77: bool,
 ) -> Result<Option<(u64, MaTree)>> {
     if finalist.contains_predictor(Predictor::Weighted) {
         return Ok(None);
@@ -1982,7 +1999,8 @@ fn weighted_challenger(
         rct_type,
         tree.clone(),
         true,
-    );
+    )
+    .with_fast_lz77(fast_lz77);
     let cost = total_cost_source(&source, group_size_shift, PriceTier::Exact { workers })?;
     Ok((cost < finalist_cost).then_some((cost, tree)))
 }
