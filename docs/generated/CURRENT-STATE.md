@@ -383,7 +383,7 @@ At HEAD 45d948630dec1bac11bc98e6a9ea727e33c2e2a8, fresh `cpu_core/cycles/u` prof
 
 **derived_from** `@jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1`, `@jpegxl-rs.policy.performance-baseline-rules/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#current-head-profiles-reproduce-the-perceptual-closure-and-expose-an-exact-base-encoder-frontier).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#current-head-profiles-reproduce-the-perceptual-closure-and-expose-an-exact-base-encoder-frontier).
 
 ### The cover/CfL objective misprices Y-channel error by 2.65x across DCT8x8 frequency; the mispricing is in the ruler, not the lever
 
@@ -445,7 +445,7 @@ With the same cover, Balanced spent most small-image planning time rebuilding qu
 
 **supported_by** `@jpegxl-rs.evidence.enc-p2-replan-cost/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#price-small-image-replan-corrections-from-the-cached-planner).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#price-small-image-replan-corrections-from-the-cached-planner).
 
 ### Predicted first-hit gain ties an independent Q85 miss to a one-probe win
 
@@ -561,7 +561,7 @@ All 594 Q85 tile cores matched full-frame samples. Initial median absolute score
 
 Pass 4 fixed three root causes behind Balanced's +5.75% dev-split BD-rate deficit vs cjxl e7 and the bitrate-mode text/UI outliers: (1) tile_cfl_region_8x8 passed intra-8x8 edge winners (Dct4x4/Dct2x2/Afv/Hornuss) into block_cost_bounded_ex with cells=64 Parseval scaling (4x-64x too large), forcing bogus rectangular/large merges on textured photos/paintings/botanicals; dropping rectangular transforms and Dct4x4, scaling Dct8x8's exact Parseval cost by the pixel-domain win ratio, gating intra-8x8 on a genuinely flat 4x4 quadrant (min_quad_var*255^2 <= 0.5, dynamic_range_y*255 >= 24.0, 15% R-D margin, >=8 blocks per LF group), and removing unused rectangular preallocation from PREALLOC_EXTENDED_FAMILIES cut Balanced dev-split BD-rate vs cjxl e7 across all 97 non-holdout lossy images (96 families, 0 failures, 0 overshoots, holdout sealed) from +5.75% (31/91 wins) to -8.69% (77/84 wins; botanical 35/35 -9.94%, painting 32/32 -9.89%, natural_photo 5/5 -4.61%, difficult_photo -5.43%) while cutting median wall to 0.303x vs P0; (2) rate.rs now refreshes bounded entropy below 4 KiB, retains the closest feasible finalist across correction/rescue so rescue cannot collapse to Rung::FLOOR, and uses BoundedFinal inside Balanced rescue; (3) Bitrate-mode text/UI Modular/palette routing (effort 5, [256, 64, 32, 16, 8] ladder, PlanRenderEvaluator arbitration, plus --threads and 8-bit direct routing in jpxl-cli) cut ui_patches to +0.78% Fast / -0.06% Balanced (beating cjxl e7), ui_code_dark to lossless at >=0.75 bpp, console to +14.26%/+11.43%, and edge_text_on_flat_1024 to +46.28%/+40.36% (remaining low-bpp gap isolated to colour_reduce quantization vs median-cut). Full tables in JPXL/docs/experiments/2026-12-20-encoder-p3-pass4-pass5/README.md.
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pass-4-cover-parsevalrect-fix-and-bitrate-textui-routing-flip-balanced-dev-bd-rate-to--869-at-0303x-p0-wall).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pass-4-cover-parsevalrect-fix-and-bitrate-textui-routing-flip-balanced-dev-bd-rate-to--869-at-0303x-p0-wall).
 
 ### Pass 6: Full 4-track dev-split verification (all 10 classes <=+5%), LZ77+Ward/Wu palette, Fast SQUARE+CfL, and high-Q floor guard
 
@@ -623,7 +623,7 @@ Full report: JPXL/docs/experiments/2026-08-12-special-exact-distortion.md. Raw: 
 
 **supersedes** `@jpegxl-rs.observation.exact-sample-specials-honest-negative-2026-08-12/1` · **derived_from** `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` · **verified_by** `@jpegxl-rs.evidence.phase5p-distortion-proof-2026-08-12/1`, `@jpegxl-rs.evidence.phase5p-policy-decision-2026-08-12/1`, `@jpegxl-rs.evidence.phase5p-quality-screen-2026-08-12/1`, `@jpegxl-rs.evidence.phase5p-rate-oracle-2026-08-12/1`
 
-> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#exact-sample-domain-special-transforms-regress-quality-honest-negative-research-mode-removed).
+> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#exact-sample-domain-special-transforms-regress-quality-honest-negative-research-mode-removed).
 
 ### Flip-point fixtures and a dead-code bug
 
@@ -1016,7 +1016,7 @@ Phase 5G promoted AQ Off, quant_lf 8, and no LF-fill after improving Butteraugli
 
 **supersedes** `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/10` · **derived_from** `@jpegxl-rs.observation.aq-field-is-a-net-perceptual-loss-2026-08-10/2` · **verified_by** `@jpegxl-rs.evidence.phase5a-aq-policy-gate-2026-08-11/2`, `@jpegxl-rs.evidence.phase5b-gaborish-negative-2026-08-11/2`, `@jpegxl-rs.evidence.phase5c-lf-hf-balance-2026-08-11/2`, `@jpegxl-rs.evidence.phase5d-fixed-cover-negative-2026-08-11/2`, `@jpegxl-rs.evidence.phase5e-epf-signalling-noop-2026-08-11/2`, `@jpegxl-rs.evidence.phase5f-oracle-gate-2026-08-11/1`, `@jpegxl-rs.evidence.phase5f-quality-regate-2026-08-11/2`, `@jpegxl-rs.evidence.phase5g-cjxl-equal-rate-anchors-2026-08-11/2`, `@jpegxl-rs.evidence.phase5g-corpus-matrix-2026-08-11/2`, `@jpegxl-rs.evidence.phase5g-target-default-2026-08-11/2`, `@jpegxl-rs.evidence.phase5h-quant-lf-tail-2026-08-11/1`, `@jpegxl-rs.evidence.phase5i-active-epf-activation-2026-08-11/1`, `@jpegxl-rs.evidence.phase5i-active-epf-promotion-2026-08-11/1`, `@jpegxl-rs.evidence.phase5i-active-epf-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5j-two-pass-error-implementation-2026-08-11/1`, `@jpegxl-rs.evidence.phase5j-two-pass-error-oracle-2026-08-11/1`, `@jpegxl-rs.evidence.phase5j-two-pass-error-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5k-active-epf-depth-policy-2026-08-11/1`, `@jpegxl-rs.evidence.phase5k-active-epf-depth-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5l-chroma-qm-policy-2026-08-11/1`, `@jpegxl-rs.evidence.phase5l-chroma-qm-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5l-chroma-qm-wire-2026-08-11/1`, `@jpegxl-rs.evidence.phase5m-spatial-epf-policy-2026-08-11/1`, `@jpegxl-rs.evidence.phase5m-spatial-epf-quality-2026-08-11/1`, `@jpegxl-rs.evidence.phase5m-spatial-epf-wire-2026-08-11/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#active-epf-remains-production-special-transforms-need-a-better-selector).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#active-epf-remains-production-special-transforms-need-a-better-selector).
 
 ### Parallelizing the serial varblock render and linearization cut 12 MP quality wall 21%; ratio 3.11x -> 2.46x on the measuring host
 
@@ -1175,7 +1175,7 @@ Standing three-photo ladder, Balanced, cjxl v0.13.0 -e 7 bisected to JPXL's byte
 
 **supersedes** `@jpegxl-rs.observation.q3-butteraugli-deficit-localisation-2026-08-18/2` · **derived_from** `@jpegxl-rs.observation.libjxl-comparison-2026-08-18/2`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q3-at-matched-bytes-jpxl-leads-cjxl--e7-on-ssimulacra2-in-every-cell-and-trails-on-butteraugli-and-psnr-the-deficit-sits-in-low-to-mid-activity-blocks-worst-where-an-edge-meets-flat-content).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q3-at-matched-bytes-jpxl-leads-cjxl--e7-on-ssimulacra2-in-every-cell-and-trails-on-butteraugli-and-psnr-the-deficit-sits-in-low-to-mid-activity-blocks-worst-where-an-edge-meets-flat-content).
 
 ### Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus
 
@@ -1185,7 +1185,7 @@ The Phase 4J/5A 'AQ is a net loss' screens measured a lattice that rounded any c
 
 **supersedes** `@jpegxl-rs.observation.q3-per-block-fields-lose-on-a-fine-lattice-2026-08-18/1` · **derived_from** `@jpegxl-rs.observation.aq-field-is-a-net-perceptual-loss-2026-08-10/1`, `@jpegxl-rs.observation.q3-butteraugli-deficit-localisation-2026-08-18/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus).
 
 ### Q4: the writer spends 1.5-2.0x the cover proxy's residual bits with a stable DCT8 < DCT16 < DCT32 ordering; SSIMULACRA2 and Butteraugli diverge because JPXL's SSIMULACRA2-first policy accepts localised worst-case error that Butteraugli's max-norm and masking model punish
 
@@ -1195,7 +1195,7 @@ Rate audit (tests/rate_proxy_audit.rs, 1 bpp Balanced): actual/proxy including f
 
 **supersedes** `@jpegxl-rs.observation.q4-rate-proxy-audit-and-metric-divergence-2026-08-18/2` · **derived_from** `@jpegxl-rs.observation.q3-butteraugli-deficit-localisation-2026-08-18/3`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q4-the-writer-spends-15-20x-the-cover-proxys-residual-bits-with-a-stable-dct8--dct16--dct32-ordering-ssimulacra2-and-butteraugli-diverge-because-jpxls-ssimulacra2-first-policy-accepts-localised-worst-case-error-that-butterauglis-max-norm-and-masking-model-punish).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#q4-the-writer-spends-15-20x-the-cover-proxys-residual-bits-with-a-stable-dct8--dct16--dct32-ordering-ssimulacra2-and-butteraugli-diverge-because-jpxls-ssimulacra2-first-policy-accepts-localised-worst-case-error-that-butterauglis-max-norm-and-masking-model-punish).
 
 ### Q5: the anchored controller's exhaustive fallback re-plans structure per probe, so cells that fall back receive Quality-tier output under a Fast/Balanced label; removing the fallback (second correction) costs up to -4 SSIMULACRA2 there while cutting mid2 2 bpp from 5.9 s to 0.8 s
 
@@ -1225,7 +1225,7 @@ On the working tree atop 45d948630dec1bac11bc98e6a9ea727e33c2e2a8, replacing tru
 
 **derived_from** `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1`
 
-> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#allocation-free-trailing-truncation-is-byte-identical-and-faster-in-all-four-pinned-rate-cells).
+> **Stale** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#allocation-free-trailing-truncation-is-byte-identical-and-faster-in-all-four-pinned-rate-cells).
 
 ### qpv2-st-1 predicts photos too fine by about 0.36 ln effective scale at targets 30-80, and its photo loss exponent (0.85) is above the oracle's (0.65)
 
@@ -1524,7 +1524,7 @@ The 2026-08-31 exact-codegen closure remains the right conclusion for the percep
 
 **derived_from** `@jpegxl-rs.assessment.exact-codegen-frontier-closed-2026-08-31/1`, `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1`
 
-> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#the-perceptual-closure-stands-but-three-exact-base-encoder-candidates-merit-measurement).
+> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#the-perceptual-closure-stands-but-three-exact-base-encoder-candidates-merit-measurement).
 
 ### Handoff: the exact-codegen frontier on the quality path is closed; the only remaining lever of size is probe count, which needs a Contract B decision
 
@@ -7178,7 +7178,7 @@ The next probe-simplification investigation is scoped as @jpegxl-rs.work.probe-s
 
 - `completed` `@jpegxl-rs.work.exact-base-encoder-frontier-2026-09-01/3` — check `probe-next-stage`
 
-> **At risk** at depth 2 via `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#the-next-probe-simplification-investigation-is-scoped-with-named-inputs-and-contract-b-gates).
+> **At risk** at depth 2 via `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#the-next-probe-simplification-investigation-is-scoped-with-named-inputs-and-contract-b-gates).
 
 ### Promoted band default matches the trial arm and is thread-count identical on 18/18 spot cells
 
@@ -7261,7 +7261,7 @@ The allocation-free trailing truncation preserved all 32 pre-change stream compa
 
 - `completed` `@jpegxl-rs.work.exact-base-encoder-frontier-2026-09-01/3` — check `qk4-byte-identity`
 
-> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#qk4-trailing-truncation-preserved-all-32-stream-comparisons).
+> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#qk4-trailing-truncation-preserved-all-32-stream-comparisons).
 
 ### QK4 trailing truncation was faster in all four pinned rate cells
 
@@ -7275,7 +7275,7 @@ The 12-repetition pinned ABBA matched-rate screen was faster in all four cells: 
 
 - `completed` `@jpegxl-rs.work.exact-base-encoder-frontier-2026-09-01/3` — check `qk4-wall-screen`
 
-> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#qk4-trailing-truncation-was-faster-in-all-four-pinned-rate-cells).
+> **At risk** at depth 1 via `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#qk4-trailing-truncation-was-faster-in-all-four-pinned-rate-cells).
 
 ### Current-corpus all-knot QPv2 source+transform blind holdout fails quick-screen and production gates; no runtime model was promoted.
 
@@ -8152,4 +8152,4 @@ On the screened tree (trailing truncation and the ANS lookup retained, the raw-e
 
 - `completed` `@jpegxl-rs.work.exact-base-encoder-frontier-2026-09-01/3` — check `workspace-gates`
 
-> **At risk** at depth 2 via `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#workspace-gates-pass-with-the-pre-existing-jpxl-perceptual-strict-clippy-failure-isolated).
+> **At risk** at depth 2 via `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#workspace-gates-pass-with-the-pre-existing-jpxl-perceptual-strict-clippy-failure-isolated).

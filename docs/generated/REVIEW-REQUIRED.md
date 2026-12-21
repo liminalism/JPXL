@@ -123,23 +123,59 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "JPXL/crates/jpxl-cli/src/main.rs"` was matched by `0fd5b3b0`, which touched `JPXL/crates/jpxl-cli/src/main.rs`.
 
-### Balanced direct-ceiling prediction is a measured quality regression
+### Current-HEAD profiles reproduce the perceptual closure and expose an exact base-encoder frontier
 
-`verified` · `@jpegxl-rs.observation.balanced-zero-prediction-reserve-negative-2026-08-21/1` · observation · **stale** · [Balanced direct-ceiling prediction is a measured quality regression](CURRENT-STATE.md#balanced-direct-ceiling-prediction-is-a-measured-quality-regression)
+`verified` · `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` · observation · **stale** · [Current-HEAD profiles reproduce the perceptual closure and expose an exact base-encoder frontier](CURRENT-STATE.md#current-head-profiles-reproduce-the-perceptual-closure-and-expose-an-exact-base-encoder-frontier)
 
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/rate.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/rate.rs`.
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.
+
+### Price small-image replan corrections from the cached planner
+
+`verified` · `@jpegxl-rs.observation.enc-p2-balanced-replan-cost/1` · observation · **stale** · [Price small-image replan corrections from the cached planner](CURRENT-STATE.md#price-small-image-replan-corrections-from-the-cached-planner)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
+
+### Pass 4 cover Parseval/rect fix and bitrate text/UI routing flip Balanced dev BD-rate to -8.69% at 0.303x P0 wall
+
+`verified` · `@jpegxl-rs.observation.enc-p3-pass4-cover-and-text-routing/1` · observation · **stale** · [Pass 4 cover Parseval/rect fix and bitrate text/UI routing flip Balanced dev BD-rate to -8.69% at 0.303x P0 wall](CURRENT-STATE.md#pass-4-cover-parsevalrect-fix-and-bitrate-textui-routing-flip-balanced-dev-bd-rate-to--869-at-0303x-p0-wall)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
+
+### Active EPF remains production; special transforms need a better selector
+
+`verified` · `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` · observation · **stale** · [Active EPF remains production; special transforms need a better selector](CURRENT-STATE.md#active-epf-remains-production-special-transforms-need-a-better-selector)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
 
 ### Q3: at matched bytes JPXL leads cjxl -e7 on SSIMULACRA2 in every cell and trails on Butteraugli and PSNR; the deficit sits in low-to-mid activity blocks, worst where an edge meets flat content
 
 `verified` · `@jpegxl-rs.observation.q3-butteraugli-deficit-localisation-2026-08-18/3` · observation · **stale** · [Q3: at matched bytes JPXL leads cjxl -e7 on SSIMULACRA2 in every cell and trails on Butteraugli and PSNR; the deficit sits in low-to-mid activity blocks, worst where an edge meets flat content](CURRENT-STATE.md#q3-at-matched-bytes-jpxl-leads-cjxl--e7-on-ssimulacra2-in-every-cell-and-trails-on-butteraugli-and-psnr-the-deficit-sits-in-low-to-mid-activity-blocks-worst-where-an-edge-meets-flat-content)
 
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
+
+### Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus
+
+`verified` · `@jpegxl-rs.observation.q3-per-block-fields-lose-on-a-fine-lattice-2026-08-18/2` · observation · **stale** · [Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus](CURRENT-STATE.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
 
 ### Q4: the writer spends 1.5-2.0x the cover proxy's residual bits with a stable DCT8 < DCT16 < DCT32 ordering; SSIMULACRA2 and Butteraugli diverge because JPXL's SSIMULACRA2-first policy accepts localised worst-case error that Butteraugli's max-norm and masking model punish
 
 `verified` · `@jpegxl-rs.observation.q4-rate-proxy-audit-and-metric-divergence-2026-08-18/3` · observation · **stale** · [Q4: the writer spends 1.5-2.0x the cover proxy's residual bits with a stable DCT8 < DCT16 < DCT32 ordering; SSIMULACRA2 and Butteraugli diverge because JPXL's SSIMULACRA2-first policy accepts localised worst-case error that Butteraugli's max-norm and masking model punish](CURRENT-STATE.md#q4-the-writer-spends-15-20x-the-cover-proxys-residual-bits-with-a-stable-dct8--dct16--dct32-ordering-ssimulacra2-and-butteraugli-diverge-because-jpxls-ssimulacra2-first-policy-accepts-localised-worst-case-error-that-butterauglis-max-norm-and-masking-model-punish)
 
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
+
+### Allocation-free trailing truncation is byte-identical and faster in all four pinned rate cells
+
+`verified` · `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` · observation · **stale** · [Allocation-free trailing truncation is byte-identical and faster in all four pinned rate cells](CURRENT-STATE.md#allocation-free-trailing-truncation-is-byte-identical-and-faster-in-all-four-pinned-rate-cells)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.
+
+### Balanced direct-ceiling prediction is a measured quality regression
+
+`verified` · `@jpegxl-rs.observation.balanced-zero-prediction-reserve-negative-2026-08-21/1` · observation · **stale** · [Balanced direct-ceiling prediction is a measured quality regression](CURRENT-STATE.md#balanced-direct-ceiling-prediction-is-a-measured-quality-regression)
+
+**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/rate.rs"` was matched by `23635f68`, which touched `JPXL/crates/jpxl-encode-policy/src/rate.rs`.
 
 ### Perceptual encodes of 50 MP sources reach ~12 GB RSS; two concurrent measurement runs OOM-killed a 31 GB host twice
 
@@ -207,18 +243,6 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quality.rs"` was matched by `2b1a0555`, which touched `JPXL/crates/jpxl-encode-policy/src/quality.rs`.
 
-### Price small-image replan corrections from the cached planner
-
-`verified` · `@jpegxl-rs.observation.enc-p2-balanced-replan-cost/1` · observation · **stale** · [Price small-image replan corrections from the cached planner](CURRENT-STATE.md#price-small-image-replan-corrections-from-the-cached-planner)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
-
-### Pass 4 cover Parseval/rect fix and bitrate text/UI routing flip Balanced dev BD-rate to -8.69% at 0.303x P0 wall
-
-`verified` · `@jpegxl-rs.observation.enc-p3-pass4-cover-and-text-routing/1` · observation · **stale** · [Pass 4 cover Parseval/rect fix and bitrate text/UI routing flip Balanced dev BD-rate to -8.69% at 0.303x P0 wall](CURRENT-STATE.md#pass-4-cover-parsevalrect-fix-and-bitrate-textui-routing-flip-balanced-dev-bd-rate-to--869-at-0303x-p0-wall)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/lib.rs"` was matched by `2f3319d6`, which touched `JPXL/crates/jpxl-encode-policy/src/lib.rs`.
-
 ### Pass 6: Full 4-track dev-split verification (all 10 classes <=+5%), LZ77+Ward/Wu palette, Fast SQUARE+CfL, and high-Q floor guard
 
 `verified` · `@jpegxl-rs.observation.enc-p3-pass6-dev-full-and-qguard/1` · observation · **stale** · [Pass 6: Full 4-track dev-split verification (all 10 classes <=+5%), LZ77+Ward/Wu palette, Fast SQUARE+CfL, and high-Q floor guard](CURRENT-STATE.md#pass-6-full-4-track-dev-split-verification-all-10-classes-5-lz77wardwu-palette-fast-squarecfl-and-high-q-floor-guard)
@@ -255,41 +279,17 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "JPXL/crates/jpxl-plan-render/src/lib.rs"` was matched by `2fc041fa`, which touched `JPXL/crates/jpxl-plan-render/src/lib.rs`.
 
-### Active EPF remains production; special transforms need a better selector
-
-`verified` · `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` · observation · **stale** · [Active EPF remains production; special transforms need a better selector](CURRENT-STATE.md#active-epf-remains-production-special-transforms-need-a-better-selector)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
-
-### Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus
-
-`verified` · `@jpegxl-rs.observation.q3-per-block-fields-lose-on-a-fine-lattice-2026-08-18/2` · observation · **stale** · [Q3: no variance-based per-block HfMul field or activity-adaptive EPF sharpness beats the frame-uniform quantizer, even on a sixteenth-octave lattice; the size penalty and X scale 3 stay negative on the corpus](CURRENT-STATE.md#q3-no-variance-based-per-block-hfmul-field-or-activity-adaptive-epf-sharpness-beats-the-frame-uniform-quantizer-even-on-a-sixteenth-octave-lattice-the-size-penalty-and-x-scale-3-stay-negative-on-the-corpus)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.
-
 ### Phase Q9 fixes Windows AVX2/fallback cube-root determinism without moving AVX2 production hashes
 
 `verified` · `@jpegxl-rs.observation.windows-msvc-avx2-fallback-not-bit-identical-2026-08-18/3` · observation · **stale** · [Phase Q9 fixes Windows AVX2/fallback cube-root determinism without moving AVX2 production hashes](CURRENT-STATE.md#phase-q9-fixes-windows-avx2fallback-cube-root-determinism-without-moving-avx2-production-hashes)
 
 **Cause** — `watches "JPXL/crates/jpxl-core/src/color.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-core/src/color.rs`.
 
-### Current-HEAD profiles reproduce the perceptual closure and expose an exact base-encoder frontier
-
-`verified` · `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` · observation · **stale** · [Current-HEAD profiles reproduce the perceptual closure and expose an exact base-encoder frontier](CURRENT-STATE.md#current-head-profiles-reproduce-the-perceptual-closure-and-expose-an-exact-base-encoder-frontier)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.
-
 ### Instruction-mix profiling contradicts "no exact lever left": the top metric kernels are dominated by spill, shuffle and scalar FP
 
 `verified` · `@jpegxl-rs.observation.hot-kernel-instruction-mix-2026-08-31/1` · observation · **stale** · [Instruction-mix profiling contradicts "no exact lever left": the top metric kernels are dominated by spill, shuffle and scalar FP](CURRENT-STATE.md#instruction-mix-profiling-contradicts-no-exact-lever-left-the-top-metric-kernels-are-dominated-by-spill-shuffle-and-scalar-fp)
 
 **Cause** — `watches "JPXL/crates/jpxl-perceptual/src/blur.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-perceptual/src/blur.rs`.
-
-### Allocation-free trailing truncation is byte-identical and faster in all four pinned rate cells
-
-`verified` · `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` · observation · **stale** · [Allocation-free trailing truncation is byte-identical and faster in all four pinned rate cells](CURRENT-STATE.md#allocation-free-trailing-truncation-is-byte-identical-and-faster-in-all-four-pinned-rate-cells)
-
-**Cause** — `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.
 
 ### Quality-corpus generator now provides 26 saturated and 25 gradient/banding families; locked holdout fixtures byte-unchanged
 
@@ -423,7 +423,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `verified` · `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` · assessment · **depth 1** · [The perceptual closure stands, but three exact base-encoder candidates merit measurement](CURRENT-STATE.md#the-perceptual-closure-stands-but-three-exact-base-encoder-candidates-merit-measurement)
 
-**Via** `derived_from` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
 
 ### Handoff: the exact-codegen frontier on the quality path is closed; the only remaining lever of size is probe count, which needs a Contract B decision
 
@@ -555,19 +555,19 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `verified` · `@jpegxl-rs.evidence.qk4-identity-matrix-2026-09-01/1` · evidence · **depth 1** · [QK4 trailing truncation preserved all 32 stream comparisons](CURRENT-STATE.md#qk4-trailing-truncation-preserved-all-32-stream-comparisons)
 
-**Via** `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
 
 ### QK4 trailing truncation was faster in all four pinned rate cells
 
 `verified` · `@jpegxl-rs.evidence.qk4-wall-screen-2026-09-01/1` · evidence · **depth 1** · [QK4 trailing truncation was faster in all four pinned rate cells](CURRENT-STATE.md#qk4-trailing-truncation-was-faster-in-all-four-pinned-rate-cells)
 
-**Via** `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.observation.qk4-allocation-free-truncation-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
 
 ### Exact sample-domain special transforms regress quality: honest negative, research mode removed
 
 `verified` · `@jpegxl-rs.observation.exact-sample-specials-honest-negative-2026-08-12/2` · observation · **depth 1** · [Exact sample-domain special transforms regress quality: honest negative, research mode removed](CURRENT-STATE.md#exact-sample-domain-special-transforms-regress-quality-honest-negative-research-mode-removed)
 
-**Via** `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `352f45a9`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.observation.phase5-quality-policy-screen-2026-08-11/11` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/field.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/field.rs`.)
 
 ### Lambda×4 under trailing truncation is the first rate-aware quantizer operating point that improves SSIMULACRA2 while keeping butteraugli gain
 
@@ -621,10 +621,10 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `verified` · `@jpegxl-rs.evidence.probe-next-stage-scoped-2026-09-01/1` · evidence · **depth 2** · [The next probe-simplification investigation is scoped with named inputs and Contract B gates](CURRENT-STATE.md#the-next-probe-simplification-investigation-is-scoped-with-named-inputs-and-contract-b-gates)
 
-**Via** `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
 
 ### Workspace gates pass with the pre-existing jpxl-perceptual strict-clippy failure isolated
 
 `verified` · `@jpegxl-rs.evidence.workspace-gates-2026-09-01/1` · evidence · **depth 2** · [Workspace gates pass with the pre-existing jpxl-perceptual strict-clippy failure isolated](CURRENT-STATE.md#workspace-gates-pass-with-the-pre-existing-jpxl-perceptual-strict-clippy-failure-isolated)
 
-**Via** `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `496cca28`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
+**Via** `derived_from` → `@jpegxl-rs.assessment.exact-base-encoder-frontier-2026-09-01/1` → `@jpegxl-rs.observation.current-head-quality-rate-profile-2026-09-01/1` (stale: `watches "JPXL/crates/jpxl-encode-policy/src/quantize.rs"` was matched by `1f4b14ce`, which touched `JPXL/crates/jpxl-encode-policy/src/quantize.rs`.)
