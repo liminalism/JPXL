@@ -246,12 +246,188 @@ pub(crate) fn horizontal_band(input: BlurInput<'_>, out_band: &mut [f32], width:
     });
 }
 
+/// Explicit AVX2 4-row horizontal pass with zero stack spills and zero
+/// per-sample bounds checks. Processes 4 rows per `__m256d` register using
+/// exact IEEE-754 `mul`/`add`/`sub` order (no FMA contraction), so every
+/// output sample is bit-identical to [`horizontal_row`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    reason = "AVX2 intrinsics on verified in-bounds padded row buffers"
+)]
+unsafe fn horizontal_4rows_padded_avx2(
+    padded: &[f32],
+    stride: usize,
+    width: usize,
+    out_rows: [&mut [f32]; 4],
+) {
+    use core::arch::x86_64::{
+        _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps, _mm_set_ps, _mm_shuffle_ps, _mm_storeu_ps,
+        _mm_unpackhi_ps, _mm_unpacklo_ps, _mm256_add_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_sub_pd,
+    };
+
+    let m_in0 = _mm256_set1_pd(MUL_IN[0]);
+    let m_in1 = _mm256_set1_pd(MUL_IN[1]);
+    let m_in2 = _mm256_set1_pd(MUL_IN[2]);
+    let m_pr0 = _mm256_set1_pd(MUL_PREV[0]);
+    let m_pr1 = _mm256_set1_pd(MUL_PREV[1]);
+    let m_pr2 = _mm256_set1_pd(MUL_PREV[2]);
+
+    let mut p1 = _mm256_setzero_pd();
+    let mut q1 = _mm256_setzero_pd();
+    let mut p3 = _mm256_setzero_pd();
+    let mut q3 = _mm256_setzero_pd();
+    let mut p5 = _mm256_setzero_pd();
+    let mut q5 = _mm256_setzero_pd();
+
+    let warm = RADIUS_USIZE - 1;
+    let r0 = padded.as_ptr();
+    // SAFETY: `padded.len() >= 4 * stride` as verified by caller.
+    let r1 = unsafe { r0.add(stride) };
+    // SAFETY: `padded.len() >= 4 * stride` as verified by caller.
+    let r2 = unsafe { r0.add(2 * stride) };
+    // SAFETY: `padded.len() >= 4 * stride` as verified by caller.
+    let r3 = unsafe { r0.add(3 * stride) };
+
+    macro_rules! step_vec {
+        ($s_f32:expr) => {{
+            let s = _mm256_cvtps_pd($s_f32);
+            let o1 = _mm256_sub_pd(
+                _mm256_add_pd(_mm256_mul_pd(s, m_in0), _mm256_mul_pd(m_pr0, p1)),
+                q1,
+            );
+            q1 = p1;
+            p1 = o1;
+            let o3 = _mm256_sub_pd(
+                _mm256_add_pd(_mm256_mul_pd(s, m_in1), _mm256_mul_pd(m_pr1, p3)),
+                q3,
+            );
+            q3 = p3;
+            p3 = o3;
+            let o5 = _mm256_sub_pd(
+                _mm256_add_pd(_mm256_mul_pd(s, m_in2), _mm256_mul_pd(m_pr2, p5)),
+                q5,
+            );
+            q5 = p5;
+            p5 = o5;
+            _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(o1, o3), o5))
+        }};
+    }
+
+    // Warm-up: 4 samples (indices 0..4), done in one 4x4 transpose block.
+    // SAFETY: `stride = width + 3 * RADIUS_USIZE >= LEFT_PAD + 4` and AVX2 is enabled.
+    unsafe {
+        let l0 = _mm_loadu_ps(r0);
+        let l1 = _mm_loadu_ps(r1);
+        let l2 = _mm_loadu_ps(r2);
+        let l3 = _mm_loadu_ps(r3);
+        let rt0 = _mm_loadu_ps(r0.add(LEFT_PAD));
+        let rt1 = _mm_loadu_ps(r1.add(LEFT_PAD));
+        let rt2 = _mm_loadu_ps(r2.add(LEFT_PAD));
+        let rt3 = _mm_loadu_ps(r3.add(LEFT_PAD));
+        let s0 = _mm_add_ps(l0, rt0);
+        let s1 = _mm_add_ps(l1, rt1);
+        let s2 = _mm_add_ps(l2, rt2);
+        let s3 = _mm_add_ps(l3, rt3);
+        let t0 = _mm_unpacklo_ps(s0, s1);
+        let t1 = _mm_unpacklo_ps(s2, s3);
+        let t2 = _mm_unpackhi_ps(s0, s1);
+        let t3 = _mm_unpackhi_ps(s2, s3);
+        let c0 = _mm_shuffle_ps::<0x44>(t0, t1);
+        let c1 = _mm_shuffle_ps::<0xEE>(t0, t1);
+        let c2 = _mm_shuffle_ps::<0x44>(t2, t3);
+        let c3 = _mm_shuffle_ps::<0xEE>(t2, t3);
+        let _ = step_vec!(c0);
+        let _ = step_vec!(c1);
+        let _ = step_vec!(c2);
+        let _ = step_vec!(c3);
+    }
+
+    let [o0, o1, o2, o3] = out_rows;
+    let d0 = o0.as_mut_ptr();
+    let d1 = o1.as_mut_ptr();
+    let d2 = o2.as_mut_ptr();
+    let d3 = o3.as_mut_ptr();
+
+    // Main loop: 4 columns × 4 rows at a time via 4x4 SSE transpose (zero
+    // strided loads or stores!).
+    let mut n = 0usize;
+    while n + 4 <= width {
+        let idx = n + warm;
+        // SAFETY: `idx + LEFT_PAD + 4 <= stride` and `n + 4 <= width == o*.len()`.
+        unsafe {
+            let s0 = _mm_add_ps(
+                _mm_loadu_ps(r0.add(idx)),
+                _mm_loadu_ps(r0.add(idx + LEFT_PAD)),
+            );
+            let s1 = _mm_add_ps(
+                _mm_loadu_ps(r1.add(idx)),
+                _mm_loadu_ps(r1.add(idx + LEFT_PAD)),
+            );
+            let s2 = _mm_add_ps(
+                _mm_loadu_ps(r2.add(idx)),
+                _mm_loadu_ps(r2.add(idx + LEFT_PAD)),
+            );
+            let s3 = _mm_add_ps(
+                _mm_loadu_ps(r3.add(idx)),
+                _mm_loadu_ps(r3.add(idx + LEFT_PAD)),
+            );
+            let t0 = _mm_unpacklo_ps(s0, s1);
+            let t1 = _mm_unpacklo_ps(s2, s3);
+            let t2 = _mm_unpackhi_ps(s0, s1);
+            let t3 = _mm_unpackhi_ps(s2, s3);
+            let c0 = _mm_shuffle_ps::<0x44>(t0, t1);
+            let c1 = _mm_shuffle_ps::<0xEE>(t0, t1);
+            let c2 = _mm_shuffle_ps::<0x44>(t2, t3);
+            let c3 = _mm_shuffle_ps::<0xEE>(t2, t3);
+
+            let v0 = step_vec!(c0);
+            let v1 = step_vec!(c1);
+            let v2 = step_vec!(c2);
+            let v3 = step_vec!(c3);
+
+            // Transpose 4x4 back to row-major and store 4 contiguous f32s/row.
+            let u0 = _mm_unpacklo_ps(v0, v1);
+            let u1 = _mm_unpacklo_ps(v2, v3);
+            let u2 = _mm_unpackhi_ps(v0, v1);
+            let u3 = _mm_unpackhi_ps(v2, v3);
+            _mm_storeu_ps(d0.add(n), _mm_shuffle_ps::<0x44>(u0, u1));
+            _mm_storeu_ps(d1.add(n), _mm_shuffle_ps::<0xEE>(u0, u1));
+            _mm_storeu_ps(d2.add(n), _mm_shuffle_ps::<0x44>(u2, u3));
+            _mm_storeu_ps(d3.add(n), _mm_shuffle_ps::<0xEE>(u2, u3));
+        }
+        n += 4;
+    }
+    while n < width {
+        let idx = n + warm;
+        // SAFETY: `idx + LEFT_PAD < stride` and `n < width == o*.len()`.
+        unsafe {
+            let s = _mm_set_ps(
+                *r3.add(idx) + *r3.add(idx + LEFT_PAD),
+                *r2.add(idx) + *r2.add(idx + LEFT_PAD),
+                *r1.add(idx) + *r1.add(idx + LEFT_PAD),
+                *r0.add(idx) + *r0.add(idx + LEFT_PAD),
+            );
+            let v = step_vec!(s);
+            *d0.add(n) = _mm_cvtss_f32(v);
+            *d1.add(n) = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(v, v));
+            *d2.add(n) = _mm_cvtss_f32(_mm_shuffle_ps::<0xAA>(v, v));
+            *d3.add(n) = _mm_cvtss_f32(_mm_shuffle_ps::<0xFF>(v, v));
+        }
+        n += 1;
+    }
+}
+
 /// [`horizontal_band`] compiled for AVX2.
 ///
 /// Calling it is `unsafe` unless the host supports AVX2 (see
 /// [`crate::cpu::has_avx2`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code, reason = "AVX2 intrinsics on in-bounds slices")]
 fn horizontal_band_avx2(
     input: BlurInput<'_>,
     out_band: &mut [f32],
@@ -259,7 +435,77 @@ fn horizontal_band_avx2(
     padded_t: &mut Vec<f32>,
     padded: &mut Vec<f32>,
 ) {
-    horizontal_band_impl(input, out_band, width, padded_t, padded);
+    if width == 0 {
+        return;
+    }
+    let stride = width + 3 * RADIUS_USIZE;
+    let total_pad = 4 * stride;
+    if padded_t.len() != total_pad {
+        padded_t.clear();
+        padded_t.resize(total_pad, 0.0);
+    }
+    let group = width * 4;
+    match input {
+        BlurInput::Plane(in_band) => {
+            let mut ins = in_band.chunks_exact(group);
+            let mut outs = out_band.chunks_exact_mut(group);
+            for (rows_in, rows_out) in ins.by_ref().zip(outs.by_ref()) {
+                for r in 0..4 {
+                    if let (Some(src), Some(dst)) = (
+                        rows_in.get(r * width..(r + 1) * width),
+                        padded_t.get_mut(r * stride + LEFT_PAD..r * stride + LEFT_PAD + width),
+                    ) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+                let (o0, rest) = rows_out.split_at_mut(width);
+                let (o1, rest) = rest.split_at_mut(width);
+                let (o2, o3) = rest.split_at_mut(width);
+                // SAFETY: `padded_t.len() == 4 * stride` and AVX2 is enabled.
+                unsafe { horizontal_4rows_padded_avx2(padded_t, stride, width, [o0, o1, o2, o3]) };
+            }
+            for (row_in, row_out) in ins
+                .remainder()
+                .chunks_exact(width)
+                .zip(outs.into_remainder().chunks_exact_mut(width))
+            {
+                horizontal_row(row_in, row_out, padded);
+            }
+        }
+        BlurInput::Product(a, b) => {
+            let mut a_groups = a.chunks_exact(group);
+            let mut b_groups = b.chunks_exact(group);
+            let mut outs = out_band.chunks_exact_mut(group);
+            for ((a_rows, b_rows), rows_out) in
+                a_groups.by_ref().zip(b_groups.by_ref()).zip(outs.by_ref())
+            {
+                for r in 0..4 {
+                    if let (Some(ar), Some(br), Some(dst)) = (
+                        a_rows.get(r * width..(r + 1) * width),
+                        b_rows.get(r * width..(r + 1) * width),
+                        padded_t.get_mut(r * stride + LEFT_PAD..r * stride + LEFT_PAD + width),
+                    ) {
+                        for ((d, &av), &bv) in dst.iter_mut().zip(ar).zip(br) {
+                            *d = av * bv;
+                        }
+                    }
+                }
+                let (o0, rest) = rows_out.split_at_mut(width);
+                let (o1, rest) = rest.split_at_mut(width);
+                let (o2, o3) = rest.split_at_mut(width);
+                // SAFETY: `padded_t.len() == 4 * stride` and AVX2 is enabled.
+                unsafe { horizontal_4rows_padded_avx2(padded_t, stride, width, [o0, o1, o2, o3]) };
+            }
+            for ((a_row, b_row), row_out) in a_groups
+                .remainder()
+                .chunks_exact(width)
+                .zip(b_groups.remainder().chunks_exact(width))
+                .zip(outs.into_remainder().chunks_exact_mut(width))
+            {
+                horizontal_product_row(a_row, b_row, row_out, padded);
+            }
+        }
+    }
 }
 
 /// Fused horizontal pass for a plane `x` and its per-sample square `x * x`.
@@ -295,7 +541,8 @@ pub(crate) fn horizontal_band_plane_and_square(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code, reason = "AVX2 intrinsics on in-bounds slices")]
 fn horizontal_band_plane_and_square_avx2(
     in_band: &[f32],
     out_plane: &mut [f32],
@@ -304,7 +551,64 @@ fn horizontal_band_plane_and_square_avx2(
     padded_t: &mut Vec<f32>,
     padded: &mut Vec<f32>,
 ) {
-    horizontal_band_plane_and_square_impl(in_band, out_plane, out_sq, width, padded_t, padded);
+    if width == 0 {
+        return;
+    }
+    let stride = width + 3 * RADIUS_USIZE;
+    let total_pad = 4 * stride;
+    if padded_t.len() != total_pad {
+        padded_t.clear();
+        padded_t.resize(total_pad, 0.0);
+    }
+    let group = width * 4;
+    let mut ins = in_band.chunks_exact(group);
+    let mut outs_p = out_plane.chunks_exact_mut(group);
+    let mut outs_s = out_sq.chunks_exact_mut(group);
+    for ((rows_in, rows_out_p), rows_out_s) in
+        ins.by_ref().zip(outs_p.by_ref()).zip(outs_s.by_ref())
+    {
+        for r in 0..4 {
+            if let (Some(src), Some(dst)) = (
+                rows_in.get(r * width..(r + 1) * width),
+                padded_t.get_mut(r * stride + LEFT_PAD..r * stride + LEFT_PAD + width),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        let (p0, rest) = rows_out_p.split_at_mut(width);
+        let (p1, rest) = rest.split_at_mut(width);
+        let (p2, p3) = rest.split_at_mut(width);
+        // SAFETY: `padded_t.len() == 4 * stride` and AVX2 is enabled.
+        unsafe { horizontal_4rows_padded_avx2(padded_t, stride, width, [p0, p1, p2, p3]) };
+        for r in 0..4 {
+            if let Some(body) =
+                padded_t.get_mut(r * stride + LEFT_PAD..r * stride + LEFT_PAD + width)
+            {
+                for v in body {
+                    *v *= *v;
+                }
+            }
+        }
+        let (s0, rest) = rows_out_s.split_at_mut(width);
+        let (s1, rest) = rest.split_at_mut(width);
+        let (s2, s3) = rest.split_at_mut(width);
+        // SAFETY: `padded_t.len() == 4 * stride` and AVX2 is enabled.
+        unsafe { horizontal_4rows_padded_avx2(padded_t, stride, width, [s0, s1, s2, s3]) };
+    }
+    for ((row_in, row_out_p), row_out_s) in ins
+        .remainder()
+        .chunks_exact(width)
+        .zip(outs_p.into_remainder().chunks_exact_mut(width))
+        .zip(outs_s.into_remainder().chunks_exact_mut(width))
+    {
+        horizontal_row(row_in, row_out_p, padded);
+        if let Some(body) = padded.get_mut(LEFT_PAD..LEFT_PAD + width) {
+            for v in body {
+                *v *= *v;
+            }
+        }
+        horizontal_padded(row_out_s, padded);
+    }
 }
 
 #[inline(always)]
@@ -675,6 +979,124 @@ fn pole_step(
             *acc = o;
         } else {
             *acc += o;
+        }
+    }
+}
+
+/// Advances every column of `state` across a batch of `steps` rows in one
+/// loop-inverted AVX2 pass, keeping all 6 pole registers (`p1, q1, p3, q3,
+/// p5, q5`) in `ymm` across the entire batch (`32x` less state memory traffic,
+/// zero stack buffers, exact IEEE-754 order = bit-identical to calling
+/// [`vertical_row`] row-by-row).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    reason = "AVX2 intrinsics on verified in-bounds column windows"
+)]
+pub(crate) unsafe fn vertical_batch_avx2(
+    tops: &[&[f32]],
+    bottoms: &[&[f32]],
+    outs: &mut [Option<&mut [f32]>],
+    state: &mut StripState,
+) {
+    use core::arch::x86_64::{
+        _mm_add_ps, _mm_loadu_ps, _mm_storeu_ps, _mm256_add_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd,
+        _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    let steps = tops.len().min(bottoms.len()).min(outs.len());
+    let cols = state.cols;
+    let aligned = cols - (cols % 4);
+
+    let m_in0 = _mm256_set1_pd(MUL_IN[0]);
+    let m_in1 = _mm256_set1_pd(MUL_IN[1]);
+    let m_in2 = _mm256_set1_pd(MUL_IN[2]);
+    let m_pr0 = _mm256_set1_pd(MUL_PREV[0]);
+    let m_pr1 = _mm256_set1_pd(MUL_PREV[1]);
+    let m_pr2 = _mm256_set1_pd(MUL_PREV[2]);
+
+    let mut c = 0usize;
+    while c < aligned {
+        // SAFETY: `c + 4 <= aligned <= cols <= STRIP`, slice lengths are checked
+        // before every load/store, and AVX2 is enabled by `#[target_feature]`.
+        unsafe {
+            let mut p1 = _mm256_loadu_pd(state.prev[0].as_ptr().add(c));
+            let mut q1 = _mm256_loadu_pd(state.prev2[0].as_ptr().add(c));
+            let mut p3 = _mm256_loadu_pd(state.prev[1].as_ptr().add(c));
+            let mut q3 = _mm256_loadu_pd(state.prev2[1].as_ptr().add(c));
+            let mut p5 = _mm256_loadu_pd(state.prev[2].as_ptr().add(c));
+            let mut q5 = _mm256_loadu_pd(state.prev2[2].as_ptr().add(c));
+
+            for k in 0..steps {
+                let top = tops[k];
+                let bot = bottoms[k];
+                if top.len() < c + 4 || bot.len() < c + 4 {
+                    continue;
+                }
+                let sum_f32 = _mm_add_ps(
+                    _mm_loadu_ps(top.as_ptr().add(c)),
+                    _mm_loadu_ps(bot.as_ptr().add(c)),
+                );
+                let s = _mm256_cvtps_pd(sum_f32);
+                let o1 = _mm256_sub_pd(
+                    _mm256_add_pd(_mm256_mul_pd(s, m_in0), _mm256_mul_pd(m_pr0, p1)),
+                    q1,
+                );
+                q1 = p1;
+                p1 = o1;
+                let o3 = _mm256_sub_pd(
+                    _mm256_add_pd(_mm256_mul_pd(s, m_in1), _mm256_mul_pd(m_pr1, p3)),
+                    q3,
+                );
+                q3 = p3;
+                p3 = o3;
+                let o5 = _mm256_sub_pd(
+                    _mm256_add_pd(_mm256_mul_pd(s, m_in2), _mm256_mul_pd(m_pr2, p5)),
+                    q5,
+                );
+                q5 = p5;
+                p5 = o5;
+                if let Some(out_row) = outs[k].as_deref_mut()
+                    && out_row.len() >= c + 4
+                {
+                    let acc = _mm256_add_pd(_mm256_add_pd(o1, o3), o5);
+                    _mm_storeu_ps(out_row.as_mut_ptr().add(c), _mm256_cvtpd_ps(acc));
+                }
+            }
+
+            _mm256_storeu_pd(state.prev[0].as_mut_ptr().add(c), p1);
+            _mm256_storeu_pd(state.prev2[0].as_mut_ptr().add(c), q1);
+            _mm256_storeu_pd(state.prev[1].as_mut_ptr().add(c), p3);
+            _mm256_storeu_pd(state.prev2[1].as_mut_ptr().add(c), q3);
+            _mm256_storeu_pd(state.prev[2].as_mut_ptr().add(c), p5);
+            _mm256_storeu_pd(state.prev2[2].as_mut_ptr().add(c), q5);
+        }
+        c += 4;
+    }
+
+    // Scalar tail for the remaining `cols % 4` columns (at most 3).
+    if aligned < cols {
+        for col in aligned..cols {
+            let mut p = [state.prev[0][col], state.prev[1][col], state.prev[2][col]];
+            let mut q = [
+                state.prev2[0][col],
+                state.prev2[1][col],
+                state.prev2[2][col],
+            ];
+            for k in 0..steps {
+                let t = tops[k].get(col).copied().unwrap_or(0.0);
+                let b = bottoms[k].get(col).copied().unwrap_or(0.0);
+                let v = step(t + b, &mut p, &mut q);
+                if let Some(slot) = outs[k].as_deref_mut().and_then(|r| r.get_mut(col)) {
+                    *slot = v;
+                }
+            }
+            for pole in 0..3 {
+                state.prev[pole][col] = p[pole];
+                state.prev2[pole][col] = q[pole];
+            }
         }
     }
 }

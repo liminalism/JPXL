@@ -22,10 +22,28 @@ jpxl-perceptual = { path = "../jpxl-perceptual", version = "0.4.1", features = [
 jpxl-bitstream.workspace = true
 
 [features]
-default = ["parallel", "simd", "anchor-sketch"]
+default = [
+    "parallel",
+    "simd",
+    "anchor-sketch",
+    "g5-bounded-entropy",
+    "one-shot-controller",
+    "corrected-stop",
+    "flagged-median-start",
+    "reserve-coupled-band",
+    "case-predictor",
+]
 parallel = ["jpxl-encode/parallel", "jpxl-encode-policy/parallel"]
 simd = ["jpxl-core/simd", "jpxl-encode/simd", "jpxl-encode-policy/simd"]
 anchor-sketch = ["jpxl-encode-policy/anchor-sketch"]
+g5-bounded-entropy = ["jpxl-encode-policy/g5-bounded-entropy"]
+one-shot-controller = ["jpxl-encode-policy/one-shot-controller"]
+surrogate-navigation = ["jpxl-encode-policy/surrogate-navigation"]
+trusted-first-probe = ["jpxl-encode-policy/trusted-first-probe"]
+corrected-stop = ["jpxl-encode-policy/corrected-stop"]
+flagged-median-start = ["jpxl-encode-policy/flagged-median-start"]
+reserve-coupled-band = ["jpxl-encode-policy/reserve-coupled-band"]
+case-predictor = ["jpxl-encode-policy/case-predictor"]
 # Expose the exhaustive-reference `Effort::Quality` lossy effort. Off by
 # default; the internal `RateSearchPreset::Quality` is unaffected either way.
 quality-effort = []

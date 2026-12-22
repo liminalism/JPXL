@@ -1750,6 +1750,274 @@ impl OpsinInverse {
             self.xyb_to_srgb_u8_interleaved_scalar(xr, yr, br, or);
         }
     }
+
+    /// Fused L.2.2 XYB -> linear sRGB -> exact 8-bit sRGB level -> linear LUT
+    /// in place over three planes. Bit-identical to running [`Self::convert`],
+    /// quantizing through [`linear_to_srgb_fast_u8`], and looking up `lut[q]`.
+    pub fn xyb_to_linear_srgb8_planes_in_place(
+        &self,
+        x: &mut [f32],
+        y: &mut [f32],
+        b: &mut [f32],
+        lut: &[f32; 256],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_fma() {
+            // SAFETY: `xyb_to_linear_srgb8_planes_in_place_fma` only requires
+            // AVX2+FMA, which `has_fma` has just confirmed.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.xyb_to_linear_srgb8_planes_in_place_fma(x, y, b, lut);
+            }
+            return;
+        }
+        self.xyb_to_linear_srgb8_planes_in_place_scalar(x, y, b, lut);
+    }
+
+    /// Scalar reference for [`Self::xyb_to_linear_srgb8_planes_in_place`].
+    pub fn xyb_to_linear_srgb8_planes_in_place_scalar(
+        &self,
+        x: &mut [f32],
+        y: &mut [f32],
+        b: &mut [f32],
+        lut: &[f32; 256],
+    ) {
+        let table = srgb_fast_u8_table();
+        let n = x.len().min(y.len()).min(b.len());
+        let (Some(xs), Some(ys), Some(bs)) = (x.get_mut(..n), y.get_mut(..n), b.get_mut(..n))
+        else {
+            return;
+        };
+        for ((xp, yp), bp) in xs.iter_mut().zip(ys.iter_mut()).zip(bs.iter_mut()) {
+            let [r, g, bl] = self.convert([*xp, *yp, *bp]);
+            let qr = usize::from(linear_to_srgb_fast_u8_with_table(r, table));
+            let qg = usize::from(linear_to_srgb_fast_u8_with_table(g, table));
+            let qb = usize::from(linear_to_srgb_fast_u8_with_table(bl, table));
+            *xp = lut.get(qr).copied().unwrap_or(0.0);
+            *yp = lut.get(qg).copied().unwrap_or(0.0);
+            *bp = lut.get(qb).copied().unwrap_or(0.0);
+        }
+    }
+
+    /// AVX2+FMA 8-wide fused XYB -> exact 8-bit sRGB -> 1 KiB L1 linear LUT
+    /// in place. Eliminates `DepthClassifier`'s 768 KiB L2 table lookups while
+    /// matching [`Self::xyb_to_linear_srgb8_planes_in_place_scalar`] bitwise.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(
+        unsafe_code,
+        reason = "AVX2+FMA intrinsics and proven-in-bounds slice pointers"
+    )]
+    unsafe fn xyb_to_linear_srgb8_planes_in_place_fma(
+        &self,
+        x: &mut [f32],
+        y: &mut [f32],
+        b: &mut [f32],
+        lut: &[f32; 256],
+    ) {
+        use core::arch::x86_64::{
+            _CMP_GT_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT, _mm256_add_ps,
+            _mm256_and_ps, _mm256_andnot_ps, _mm256_blendv_ps, _mm256_cmp_ps, _mm256_cvtps_epi32,
+            _mm256_fmadd_ps, _mm256_i32gather_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps,
+            _mm256_movemask_ps, _mm256_mul_ps, _mm256_round_ps, _mm256_set1_ps, _mm256_sqrt_ps,
+            _mm256_storeu_ps, _mm256_sub_ps,
+        };
+
+        let n = x.len().min(y.len()).min(b.len());
+        let table = srgb_fast_u8_table();
+        let lut_ptr = lut.as_ptr();
+
+        let root0 = _mm256_set1_ps(self.bias_cbrt[0]);
+        let root1 = _mm256_set1_ps(self.bias_cbrt[1]);
+        let root2 = _mm256_set1_ps(self.bias_cbrt[2]);
+        let bias0 = _mm256_set1_ps(self.bias[0]);
+        let bias1 = _mm256_set1_ps(self.bias[1]);
+        let bias2 = _mm256_set1_ps(self.bias[2]);
+        let itscale = _mm256_set1_ps(self.itscale);
+
+        let m00 = _mm256_set1_ps(self.matrix[0]);
+        let m01 = _mm256_set1_ps(self.matrix[1]);
+        let m02 = _mm256_set1_ps(self.matrix[2]);
+        let m10 = _mm256_set1_ps(self.matrix[3]);
+        let m11 = _mm256_set1_ps(self.matrix[4]);
+        let m12 = _mm256_set1_ps(self.matrix[5]);
+        let m20 = _mm256_set1_ps(self.matrix[6]);
+        let m21 = _mm256_set1_ps(self.matrix[7]);
+        let m22 = _mm256_set1_ps(self.matrix[8]);
+
+        let zero = _mm256_set1_ps(0.0);
+        let one = _mm256_set1_ps(1.0);
+        let inf_v = _mm256_set1_ps(f32::INFINITY);
+        let toe_thresh = _mm256_set1_ps(0.003_130_8);
+        let toe_scale = _mm256_set1_ps(255.0 * 12.92);
+        let sign_mask = _mm256_set1_ps(-0.0);
+        let c6 = _mm256_set1_ps(15.742_249);
+        let c5 = _mm256_set1_ps(-75.033_15);
+        let c4 = _mm256_set1_ps(158.355_58);
+        let c3 = _mm256_set1_ps(-210.446_41);
+        let c2 = _mm256_set1_ps(345.416_02);
+        let c1 = _mm256_set1_ps(36.199_356);
+        let c0 = _mm256_set1_ps(-15.233_448);
+        let safe_lim = _mm256_set1_ps(0.498_5);
+
+        let xp = x.as_mut_ptr();
+        let yp = y.as_mut_ptr();
+        let bp = b.as_mut_ptr();
+        let mut r_arr = [0.0f32; 8];
+        let mut g_arr = [0.0f32; 8];
+        let mut b_arr = [0.0f32; 8];
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n <= x.len(), y.len(), b.len()`, `lut` has 256
+            // entries and `qr/qg/qb` are clamped to `0..=255`, and AVX2+FMA is
+            // enabled by the function's `#[target_feature]`.
+            unsafe {
+                let xv = _mm256_loadu_ps(xp.add(i));
+                let yv = _mm256_loadu_ps(yp.add(i));
+                let bv = _mm256_loadu_ps(bp.add(i));
+
+                let d0 = _mm256_sub_ps(_mm256_add_ps(yv, xv), root0);
+                let d1 = _mm256_sub_ps(_mm256_sub_ps(yv, xv), root1);
+                let d2 = _mm256_sub_ps(bv, root2);
+
+                let l_mix = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(d0, d0), d0), bias0),
+                    itscale,
+                );
+                let m_mix = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(d1, d1), d1), bias1),
+                    itscale,
+                );
+                let s_mix = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(d2, d2), d2), bias2),
+                    itscale,
+                );
+
+                let r = _mm256_fmadd_ps(
+                    m02,
+                    s_mix,
+                    _mm256_fmadd_ps(m01, m_mix, _mm256_fmadd_ps(m00, l_mix, zero)),
+                );
+                let g = _mm256_fmadd_ps(
+                    m12,
+                    s_mix,
+                    _mm256_fmadd_ps(m11, m_mix, _mm256_fmadd_ps(m10, l_mix, zero)),
+                );
+                let bl = _mm256_fmadd_ps(
+                    m22,
+                    s_mix,
+                    _mm256_fmadd_ps(m21, m_mix, _mm256_fmadd_ps(m20, l_mix, zero)),
+                );
+
+                let cr = _mm256_min_ps(_mm256_max_ps(r, zero), one);
+                let cg = _mm256_min_ps(_mm256_max_ps(g, zero), one);
+                let cb = _mm256_min_ps(_mm256_max_ps(bl, zero), one);
+
+                let ur = _mm256_sqrt_ps(_mm256_sqrt_ps(cr));
+                let ug = _mm256_sqrt_ps(_mm256_sqrt_ps(cg));
+                let ub = _mm256_sqrt_ps(_mm256_sqrt_ps(cb));
+
+                let pr = _mm256_fmadd_ps(c6, ur, c5);
+                let pg = _mm256_fmadd_ps(c6, ug, c5);
+                let pb = _mm256_fmadd_ps(c6, ub, c5);
+                let pr = _mm256_fmadd_ps(pr, ur, c4);
+                let pg = _mm256_fmadd_ps(pg, ug, c4);
+                let pb = _mm256_fmadd_ps(pb, ub, c4);
+                let pr = _mm256_fmadd_ps(pr, ur, c3);
+                let pg = _mm256_fmadd_ps(pg, ug, c3);
+                let pb = _mm256_fmadd_ps(pb, ub, c3);
+                let pr = _mm256_fmadd_ps(pr, ur, c2);
+                let pg = _mm256_fmadd_ps(pg, ug, c2);
+                let pb = _mm256_fmadd_ps(pb, ub, c2);
+                let pr = _mm256_fmadd_ps(pr, ur, c1);
+                let pg = _mm256_fmadd_ps(pg, ug, c1);
+                let pb = _mm256_fmadd_ps(pb, ub, c1);
+                let pr = _mm256_fmadd_ps(pr, ur, c0);
+                let pg = _mm256_fmadd_ps(pg, ug, c0);
+                let pb = _mm256_fmadd_ps(pb, ub, c0);
+
+                let yr = _mm256_blendv_ps(
+                    _mm256_mul_ps(cr, toe_scale),
+                    pr,
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(cr, toe_thresh),
+                );
+                let yg = _mm256_blendv_ps(
+                    _mm256_mul_ps(cg, toe_scale),
+                    pg,
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(cg, toe_thresh),
+                );
+                let yb = _mm256_blendv_ps(
+                    _mm256_mul_ps(cb, toe_scale),
+                    pb,
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(cb, toe_thresh),
+                );
+
+                let qr = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(yr);
+                let qg = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(yg);
+                let qb = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(yb);
+
+                let safe_r = _mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, _mm256_sub_ps(yr, qr)),
+                    safe_lim,
+                );
+                let safe_g = _mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, _mm256_sub_ps(yg, qg)),
+                    safe_lim,
+                );
+                let safe_b = _mm256_cmp_ps::<_CMP_LT_OQ>(
+                    _mm256_andnot_ps(sign_mask, _mm256_sub_ps(yb, qb)),
+                    safe_lim,
+                );
+                let no_pos_inf =
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_max_ps(_mm256_max_ps(r, g), bl), inf_v);
+                let all_safe = _mm256_movemask_ps(_mm256_and_ps(
+                    _mm256_and_ps(safe_r, safe_g),
+                    _mm256_and_ps(safe_b, no_pos_inf),
+                ));
+
+                let ri = _mm256_cvtps_epi32(qr);
+                let gi = _mm256_cvtps_epi32(qg);
+                let bi = _mm256_cvtps_epi32(qb);
+
+                _mm256_storeu_ps(xp.add(i), _mm256_i32gather_ps::<4>(lut_ptr, ri));
+                _mm256_storeu_ps(yp.add(i), _mm256_i32gather_ps::<4>(lut_ptr, gi));
+                _mm256_storeu_ps(bp.add(i), _mm256_i32gather_ps::<4>(lut_ptr, bi));
+
+                if all_safe != 0xFF {
+                    _mm256_storeu_ps(r_arr.as_mut_ptr(), r);
+                    _mm256_storeu_ps(g_arr.as_mut_ptr(), g);
+                    _mm256_storeu_ps(b_arr.as_mut_ptr(), bl);
+                    let mut bad = (!all_safe) & 0xFF;
+                    while bad != 0 {
+                        let k = bad.trailing_zeros() as usize;
+                        bad &= bad - 1;
+                        let qr_s = usize::from(linear_to_srgb_fast_u8_with_table(
+                            *r_arr.get_unchecked(k),
+                            table,
+                        ));
+                        let qg_s = usize::from(linear_to_srgb_fast_u8_with_table(
+                            *g_arr.get_unchecked(k),
+                            table,
+                        ));
+                        let qb_s = usize::from(linear_to_srgb_fast_u8_with_table(
+                            *b_arr.get_unchecked(k),
+                            table,
+                        ));
+                        *xp.add(i + k) = *lut.get_unchecked(qr_s);
+                        *yp.add(i + k) = *lut.get_unchecked(qg_s);
+                        *bp.add(i + k) = *lut.get_unchecked(qb_s);
+                    }
+                }
+            }
+            i += 8;
+        }
+        if i < n
+            && let (Some(xr), Some(yr), Some(br)) =
+                (x.get_mut(i..n), y.get_mut(i..n), b.get_mut(i..n))
+        {
+            self.xyb_to_linear_srgb8_planes_in_place_scalar(xr, yr, br, lut);
+        }
+    }
 }
 
 #[cfg(test)]

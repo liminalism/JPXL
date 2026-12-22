@@ -450,18 +450,38 @@ impl StreamedScale0Scorer {
         }
     }
 
-    /// Consumes the next 32-row linear-RGB candidate batch (converting it to
-    /// positive XYB into the candidate ring slot) and the corresponding
-    /// reference batch (from `compact` when present, else `reference.xyb`),
-    /// then advances one superstep.
-    pub(crate) fn push_linear_batch(
+    /// Consumes the next 32-row linear-RGB candidate batch, fusing candidate
+    /// positive-XYB conversion, optional scale-1 2x downscale, and optional
+    /// compact-reference positive-XYB conversion into ONE `executor.run`
+    /// barrier before advancing the superstep.
+    pub(crate) fn push_linear_batch_with_scale1(
         &mut self,
         scratch: &mut Scratch,
         reference: &ReferenceScale,
         compact: Option<&crate::reference::CompactScale0>,
         cand_linear: [&[f32]; 3],
+        scale1_out: Option<[&mut [f32]; 3]>,
         executor: &dyn BandExecutor,
     ) {
+        enum PrepItem<'a> {
+            CandXyb {
+                lo: usize,
+                rp: &'a mut [f32],
+                gp: &'a mut [f32],
+                bp: &'a mut [f32],
+            },
+            RefXyb {
+                px_off: usize,
+                rp: &'a mut [f32],
+                gp: &'a mut [f32],
+                bp: &'a mut [f32],
+            },
+            Downscale {
+                src: &'a [f32],
+                dst: &'a mut [f32],
+            },
+        }
+
         let b = self.next_batch;
         if b >= self.batches {
             return;
@@ -473,30 +493,73 @@ impl StreamedScale0Scorer {
         let pixels = self.width.saturating_mul(rows);
         let slot = b % TEMP_SLOTS;
 
-        // Convert candidate linear-RGB batch to positive XYB into `cand_ring[slot]`.
-        if let Some(cand_slot) = self.cand_ring.get_mut(slot) {
-            for plane in cand_slot.iter_mut() {
-                crate::bands::shaped_in_place(plane, pixels);
-            }
-            if pixels > 0 {
-                let sub_rows = rows.div_ceil(4).max(1);
-                let sub_len = self.width.saturating_mul(sub_rows);
+        if pixels > 0 {
+            let mut prep: Vec<PrepItem<'_>> = Vec::with_capacity(11);
+            let sub_rows = rows.div_ceil(4).max(1);
+            let sub_len = self.width.saturating_mul(sub_rows);
+
+            if let Some(cand_slot) = self.cand_ring.get_mut(slot) {
+                for plane in cand_slot.iter_mut() {
+                    crate::bands::shaped_in_place(plane, pixels);
+                }
                 let [cx, cy, cb] = cand_slot;
-                let bands = crate::bands::mutable_bands(
-                    vec![cx.as_mut_slice(), cy.as_mut_slice(), cb.as_mut_slice()],
-                    sub_len,
-                );
-                executor.run(bands.len(), &|index| {
-                    let Some(mut outs) = bands.take(index) else {
-                        return;
-                    };
-                    if outs.len() != 3 {
-                        return;
-                    }
-                    let bp = outs.pop().unwrap_or(&mut []);
-                    let gp = outs.pop().unwrap_or(&mut []);
-                    let rp = outs.pop().unwrap_or(&mut []);
-                    let lo = index.saturating_mul(sub_len);
+                for (idx, ((rp, gp), bp)) in cx
+                    .chunks_mut(sub_len)
+                    .zip(cy.chunks_mut(sub_len))
+                    .zip(cb.chunks_mut(sub_len))
+                    .enumerate()
+                {
+                    prep.push(PrepItem::CandXyb {
+                        lo: idx.saturating_mul(sub_len),
+                        rp,
+                        gp,
+                        bp,
+                    });
+                }
+            }
+
+            if compact.is_some()
+                && let Some(ref_slot) = self.ref_ring.get_mut(slot)
+            {
+                for plane in ref_slot.iter_mut() {
+                    crate::bands::shaped_in_place(plane, pixels);
+                }
+                let start_px = b.saturating_mul(BAND_ROWS).saturating_mul(self.width);
+                let [rx, ry, rb] = ref_slot;
+                for (idx, ((rp, gp), bp)) in rx
+                    .chunks_mut(sub_len)
+                    .zip(ry.chunks_mut(sub_len))
+                    .zip(rb.chunks_mut(sub_len))
+                    .enumerate()
+                {
+                    prep.push(PrepItem::RefXyb {
+                        px_off: start_px.saturating_add(idx.saturating_mul(sub_len)),
+                        rp,
+                        gp,
+                        bp,
+                    });
+                }
+            }
+
+            if let Some([d0, d1, d2]) = scale1_out {
+                prep.push(PrepItem::Downscale {
+                    src: cand_linear[0],
+                    dst: d0,
+                });
+                prep.push(PrepItem::Downscale {
+                    src: cand_linear[1],
+                    dst: d1,
+                });
+                prep.push(PrepItem::Downscale {
+                    src: cand_linear[2],
+                    dst: d2,
+                });
+            }
+
+            let handoff = Handoff::new(prep);
+            let width = self.width;
+            executor.run(handoff.len(), &|index| match handoff.take(index) {
+                Some(PrepItem::CandXyb { lo, rp, gp, bp }) => {
                     let hi = lo.saturating_add(rp.len());
                     crate::color::planes_to_positive_xyb(
                         cand_linear[0].get(lo..hi).unwrap_or(&[]),
@@ -506,21 +569,17 @@ impl StreamedScale0Scorer {
                         gp,
                         bp,
                     );
-                });
-            }
-        }
-
-        // Populate `ref_ring[slot]` when scale-0 reference is compact-backed.
-        if let Some(compact) = compact
-            && let Some(ref_slot) = self.ref_ring.get_mut(slot)
-        {
-            compact.fill_positive_xyb_batch(
-                self.width,
-                b.saturating_mul(BAND_ROWS),
-                rows,
-                ref_slot,
-                executor,
-            );
+                }
+                Some(PrepItem::RefXyb { px_off, rp, gp, bp }) => {
+                    if let Some(c) = compact {
+                        c.fill_positive_xyb_subslice(px_off, rp, gp, bp);
+                    }
+                }
+                Some(PrepItem::Downscale { src, dst }) => {
+                    crate::pyramid::downscale_by_2(src, width, rows, dst);
+                }
+                None => {}
+            });
         }
 
         self.run_superstep(scratch, reference, compact.is_some(), b, executor);
@@ -839,9 +898,57 @@ fn vert_channel_batch(job: VertChannelJob<'_>) {
 /// Calling it is `unsafe` unless the host supports AVX2 (see
 /// [`crate::cpu::has_avx2`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    reason = "AVX2 batch vertical blur on disjoint column windows"
+)]
 fn vert_channel_batch_avx2(job: VertChannelJob<'_>) {
-    vert_channel_batch_impl(job);
+    let VertChannelJob {
+        maps,
+        x0,
+        cols,
+        batch,
+        batch_rows,
+        width,
+    } = job;
+    let base = isize::try_from(batch * BAND_ROWS).unwrap_or(isize::MAX);
+    let start = if batch == 0 { 1 - RADIUS } else { base };
+    let end = base.saturating_add(isize::try_from(batch_rows).unwrap_or(0));
+    let mut tops: [&[f32]; BAND_ROWS + 8] = [&[]; BAND_ROWS + 8];
+    let mut bots: [&[f32]; BAND_ROWS + 8] = [&[]; BAND_ROWS + 8];
+    let mut outs: [Option<&mut [f32]>; BAND_ROWS + 8] = core::array::from_fn(|_| None);
+    for map in maps.into_iter().flatten() {
+        let VertMap { rows, state, out } = map;
+        let mut count = 0usize;
+        let mut n = start;
+        while n < end && count < tops.len() {
+            if let Some(slot) = tops.get_mut(count) {
+                *slot = rows.row(n - RADIUS - 1).get(x0..x0 + cols).unwrap_or(&[]);
+            }
+            if let Some(slot) = bots.get_mut(count) {
+                *slot = rows.row(n + RADIUS - 1).get(x0..x0 + cols).unwrap_or(&[]);
+            }
+            if let Some(slot) = outs.get_mut(count) {
+                *slot = usize::try_from(n - base).ok().and_then(|local| {
+                    // SAFETY: this strip's `x0 .. x0 + cols` columns are disjoint
+                    // across workers and `local < batch_rows`.
+                    unsafe { out.window(local * width + x0, cols) }
+                });
+            }
+            count += 1;
+            n += 1;
+        }
+        // SAFETY: AVX2 is enabled by `#[target_feature]` and all slices are valid.
+        unsafe {
+            crate::blur::vertical_batch_avx2(
+                tops.get(..count).unwrap_or(&[]),
+                bots.get(..count).unwrap_or(&[]),
+                outs.get_mut(..count).unwrap_or(&mut []),
+                state,
+            );
+        }
+    }
 }
 
 #[inline(always)]

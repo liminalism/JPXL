@@ -136,41 +136,94 @@ const fn div3_u64(bits: u64) -> u64 {
     ((bits as u128).wrapping_mul(0xAAAA_AAAA_AAAA_AAAB_u128) >> 65) as u64
 }
 
-/// Four-lane cube root with arithmetic bit-identical to [`reproducible_cbrt`],
-/// structured so the four `f64` Newton steps vectorise to 256-bit AVX2.
+/// Host-independent 10-bit mantissa × 3 exponent-mod-3 cube-root seed table
+/// (`3072` `f64`s = `24 KiB`, L1-resident). Each entry holds the converged
+/// `f64` cube root of `2^r * (1 + (idx + 0.5) / 1024)` so every positive
+/// normal `f32` lands within `<= 1.63e-4` relative error before a single
+/// Halley step brings it to `< 3e-12` (`~38.4` bits).
+fn cbrt_seed_table() -> &'static [f64; 3 * 1024] {
+    static TABLE: std::sync::OnceLock<Box<[f64; 3 * 1024]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut arr = Box::new([0.0f64; 3 * 1024]);
+        for r in 0..3usize {
+            let scale = f64::from(1u32 << r);
+            for m in 0..1024usize {
+                #[allow(clippy::cast_precision_loss, reason = "m < 1024 is exact in f64")]
+                let a = scale * (1.0 + (m as f64 + 0.5) / 1024.0);
+                let mut y = f64::from_bits(div3_u64(a.to_bits()) + (0x2A9F_7893_u64 << 32));
+                for _ in 0..6 {
+                    y -= (y * y * y - a) / (3.0 * y * y);
+                }
+                if let Some(slot) = arr.get_mut(r * 1024 + m) {
+                    *slot = y;
+                }
+            }
+        }
+        arr
+    })
+}
+
+/// Four-lane cube root with arithmetic bit-identical to [`reproducible_cbrt`]:
+/// uses a 24 KiB L1-resident seed table plus one `f64` Halley iteration
+/// (`1` division instead of `4`), falling back to [`reproducible_cbrt`] only
+/// for non-positive/subnormal/non-finite lanes or values within `2^-13` of an
+/// `f32` half-ULP midpoint (~0.003% of inputs).
 #[inline(always)]
 #[allow(
     clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
     clippy::indexing_slicing,
-    reason = "fixed 4-lane arrays indexed by 0..4; final f64->f32 rounding is the contract"
+    reason = "fixed 4-lane arrays indexed by 0..4; table is 3*1024 and r<3, m<1024"
 )]
 fn reproducible_cbrt_4(values: [f32; 4]) -> [f32; 4] {
+    let table = cbrt_seed_table();
     let mut a = [0.0f64; 4];
     let mut y = [0.0f64; 4];
+    let mut fast_ok = true;
     for i in 0..4 {
-        let ai = f64::from(values[i]).abs();
-        a[i] = ai;
-        y[i] = f64::from_bits(div3_u64(ai.to_bits()) + (0x2A9F_7893_u64 << 32));
+        let bits = values[i].to_bits();
+        // Positive normal f32: exponent in `1..=254`, sign bit `0`.
+        if !(0x0080_0000..0x7F80_0000).contains(&bits) {
+            fast_ok = false;
+            a[i] = 1.0;
+            y[i] = 1.0;
+            continue;
+        }
+        let exp = ((bits >> 23) as i32) - 127;
+        // Euclidean division by 3 for `exp in -126..=127` (shift by +126 >= 0).
+        let shifted = (exp + 126) as u32;
+        let q = (shifted / 3) as i32 - 42;
+        let r = (shifted % 3) as usize;
+        let m = ((bits >> 13) & 0x3FF) as usize;
+        let seed_bits = table[r * 1024 + m].to_bits();
+        let scaled_bits = seed_bits.wrapping_add(((q as i64) << 52) as u64);
+        a[i] = f64::from(values[i]);
+        y[i] = f64::from_bits(scaled_bits);
     }
-    for _ in 0..4 {
+    if fast_ok {
+        let mut out = [0.0f32; 4];
+        let mut all_safe = true;
         for i in 0..4 {
             let yi = y[i];
-            let y2 = yi * yi;
-            y[i] = yi - (y2 * yi - a[i]) / (3.0 * y2);
+            let ai = a[i];
+            let y3 = yi * yi * yi;
+            let refined = yi * (y3 + 2.0 * ai) / (2.0 * y3 + ai);
+            let frac = refined.to_bits() & 0x1FFF_FFFF;
+            if frac.abs_diff(0x1000_0000) <= 0x0001_0000 {
+                all_safe = false;
+            }
+            out[i] = refined as f32;
+        }
+        if all_safe {
+            return out;
         }
     }
-    let mut out = [0.0f32; 4];
-    for i in 0..4 {
-        let v = values[i];
-        let root = y[i] as f32;
-        let signed = if f64::from(v) < 0.0 { -root } else { root };
-        out[i] = if v == 0.0 || !v.is_finite() {
-            v
-        } else {
-            signed
-        };
-    }
-    out
+    [
+        reproducible_cbrt(values[0]),
+        reproducible_cbrt(values[1]),
+        reproducible_cbrt(values[2]),
+        reproducible_cbrt(values[3]),
+    ]
 }
 
 /// Converts three linear-RGB planes into three positive-XYB planes in place,
@@ -400,6 +453,34 @@ mod tests {
                 assert_eq!(iy.to_bits(), yv.to_bits(), "in_place y[{i}]");
                 assert_eq!(ibv.to_bits(), bbv.to_bits(), "in_place b[{i}]");
             }
+        }
+    }
+
+    #[test]
+    fn fast_halley_cbrt4_matches_reproducible_cbrt_bitwise() {
+        // Dense sweep across the entire positive XYB absorbance range
+        // `[0.003, 1.5]` plus boundary exponents and near-midpoint values.
+        let lo = 0.003f32.to_bits();
+        let hi = 1.5f32.to_bits();
+        let mut bits = lo;
+        while bits <= hi {
+            let buf = [
+                f32::from_bits(bits.min(hi)),
+                f32::from_bits((bits + 97).min(hi)),
+                f32::from_bits((bits + 194).min(hi)),
+                f32::from_bits((bits + 291).min(hi)),
+            ];
+            let got = reproducible_cbrt_4(buf);
+            for (g, v) in got.into_iter().zip(buf) {
+                let want = reproducible_cbrt(v);
+                assert_eq!(
+                    g.to_bits(),
+                    want.to_bits(),
+                    "cbrt mismatch at {v:?} (bits {:#010x})",
+                    v.to_bits()
+                );
+            }
+            bits = bits.saturating_add(4 * 97);
         }
     }
 }

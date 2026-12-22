@@ -108,14 +108,151 @@ pub fn accumulate_band(bands: &MomentBands<'_>, sums: &mut MapSums) {
     accumulate_band_impl(bands, sums);
 }
 
-/// [`accumulate_band`] compiled for AVX2.
+/// [`accumulate_band`] compiled for AVX2 with explicit 8-wide `f32` and
+/// dual 4-wide `f64` intrinsics (exact IEEE-754 order, no FMA contraction,
+/// bit-identical to [`accumulate_scalar`]).
 ///
 /// Calling it is `unsafe` unless the host supports AVX2 (see
 /// [`crate::cpu::has_avx2`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    reason = "AVX2 intrinsics on verified in-bounds 8-pixel chunks"
+)]
 fn accumulate_band_avx2(bands: &MomentBands<'_>, sums: &mut MapSums) {
-    accumulate_band_impl(bands, sums);
+    use core::arch::x86_64::{
+        _mm256_add_pd, _mm256_add_ps, _mm256_andnot_ps, _mm256_castps256_ps128, _mm256_cvtps_pd,
+        _mm256_div_pd, _mm256_div_ps, _mm256_extractf128_ps, _mm256_loadu_ps, _mm256_max_pd,
+        _mm256_mul_pd, _mm256_mul_ps, _mm256_set1_pd, _mm256_set1_ps, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd, _mm256_sub_ps, _mm256_xor_pd,
+    };
+
+    let MomentBands {
+        img1,
+        mu1,
+        s11,
+        img2,
+        mu2,
+        s22,
+        s12,
+    } = *bands;
+
+    let n = img1
+        .len()
+        .min(mu1.len())
+        .min(s11.len())
+        .min(img2.len())
+        .min(mu2.len())
+        .min(s22.len())
+        .min(s12.len());
+    let whole = n - n % 8;
+
+    let one_f = _mm256_set1_ps(1.0);
+    let two_f = _mm256_set1_ps(2.0);
+    let c2_f = _mm256_set1_ps(SSIM_C2);
+    let sign_f = _mm256_set1_ps(-0.0);
+
+    let one_d = _mm256_set1_pd(1.0);
+    let zero_d = _mm256_setzero_pd();
+    let sign_d = _mm256_set1_pd(-0.0);
+
+    let (p_i1, p_m1, p_v11) = (img1.as_ptr(), mu1.as_ptr(), s11.as_ptr());
+    let (p_i2, p_m2, p_v22, p_v12) = (img2.as_ptr(), mu2.as_ptr(), s22.as_ptr(), s12.as_ptr());
+
+    macro_rules! fold_half {
+        ($ratio4:expr, $abs2_4:expr, $abs1_4:expr) => {{
+            let d = _mm256_max_pd(_mm256_sub_pd(one_d, _mm256_cvtps_pd($ratio4)), zero_d);
+            let d4 = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(d, d), d), d);
+
+            let num = _mm256_add_pd(one_d, _mm256_cvtps_pd($abs2_4));
+            let den = _mm256_add_pd(one_d, _mm256_cvtps_pd($abs1_4));
+            let d1 = _mm256_sub_pd(_mm256_div_pd(num, den), one_d);
+
+            let a = _mm256_max_pd(d1, zero_d);
+            let a4 = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(a, a), a), a);
+
+            let l = _mm256_max_pd(_mm256_xor_pd(d1, sign_d), zero_d);
+            let l4 = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(l, l), l), l);
+
+            let mut bd = [0.0f64; 4];
+            let mut bd4 = [0.0f64; 4];
+            let mut ba = [0.0f64; 4];
+            let mut ba4 = [0.0f64; 4];
+            let mut bl = [0.0f64; 4];
+            let mut bl4 = [0.0f64; 4];
+            _mm256_storeu_pd(bd.as_mut_ptr(), d);
+            _mm256_storeu_pd(bd4.as_mut_ptr(), d4);
+            _mm256_storeu_pd(ba.as_mut_ptr(), a);
+            _mm256_storeu_pd(ba4.as_mut_ptr(), a4);
+            _mm256_storeu_pd(bl.as_mut_ptr(), l);
+            _mm256_storeu_pd(bl4.as_mut_ptr(), l4);
+            for lane in 0..4 {
+                sums.ssim[0] += bd[lane];
+                sums.ssim[1] += bd4[lane];
+                sums.artifact[0] += ba[lane];
+                sums.artifact[1] += ba4[lane];
+                sums.detail_lost[0] += bl[lane];
+                sums.detail_lost[1] += bl4[lane];
+            }
+        }};
+    }
+
+    let mut idx = 0usize;
+    while idx < whole {
+        // SAFETY: `idx + 8 <= whole <= n`, so all 7 planes have at least 8
+        // readable elements at `idx`, and AVX2 is enabled by `#[target_feature]`.
+        unsafe {
+            let i1 = _mm256_loadu_ps(p_i1.add(idx));
+            let m1 = _mm256_loadu_ps(p_m1.add(idx));
+            let v11 = _mm256_loadu_ps(p_v11.add(idx));
+            let i2 = _mm256_loadu_ps(p_i2.add(idx));
+            let m2 = _mm256_loadu_ps(p_m2.add(idx));
+            let v22 = _mm256_loadu_ps(p_v22.add(idx));
+            let v12 = _mm256_loadu_ps(p_v12.add(idx));
+
+            let mu11 = _mm256_mul_ps(m1, m1);
+            let mu22 = _mm256_mul_ps(m2, m2);
+            let mu12 = _mm256_mul_ps(m1, m2);
+            let mu_diff = _mm256_sub_ps(m1, m2);
+            let num_m = _mm256_sub_ps(one_f, _mm256_mul_ps(mu_diff, mu_diff));
+            let num_s = _mm256_add_ps(_mm256_mul_ps(two_f, _mm256_sub_ps(v12, mu12)), c2_f);
+            let denom_s = _mm256_add_ps(
+                _mm256_add_ps(_mm256_sub_ps(v11, mu11), _mm256_sub_ps(v22, mu22)),
+                c2_f,
+            );
+            let ratio = _mm256_div_ps(_mm256_mul_ps(num_m, num_s), denom_s);
+
+            let abs2 = _mm256_andnot_ps(sign_f, _mm256_sub_ps(i2, m2));
+            let abs1 = _mm256_andnot_ps(sign_f, _mm256_sub_ps(i1, m1));
+
+            fold_half!(
+                _mm256_castps256_ps128(ratio),
+                _mm256_castps256_ps128(abs2),
+                _mm256_castps256_ps128(abs1)
+            );
+            fold_half!(
+                _mm256_extractf128_ps::<1>(ratio),
+                _mm256_extractf128_ps::<1>(abs2),
+                _mm256_extractf128_ps::<1>(abs1)
+            );
+        }
+        idx += 8;
+    }
+
+    accumulate_scalar(
+        &[
+            &img1[whole..],
+            &mu1[whole..],
+            &s11[whole..],
+            &img2[whole..],
+            &mu2[whole..],
+            &s22[whole..],
+            &s12[whole..],
+        ],
+        sums,
+    );
 }
 
 /// Pixels whose error terms are computed together as one vector lane block.

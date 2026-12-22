@@ -486,8 +486,8 @@ impl ModularSearchBudget {
     ///
     /// Each `None` keeps the effort's choice, so an empty override set is the
     /// identity and the shipped ladder is untouched.
-    fn with_palette_fast(mut self, palette_fast: bool) -> Self {
-        if palette_fast {
+    fn with_palette_fast(mut self, palette_fast: bool, effort: Effort) -> Self {
+        if palette_fast && effort.level() > 2 {
             self.fast_lz77 = false;
         }
         self
@@ -559,7 +559,7 @@ pub(crate) fn plan_for_with_store(
     reset_multiplicity();
     let budget = ModularSearchBudget::for_effort(options.effort)
         .with_overrides(&options.modular_search_overrides)
-        .with_palette_fast(options.palette_fast);
+        .with_palette_fast(options.palette_fast, options.effort);
     let group_size_shift = options.group_size_shift.unwrap_or_else(|| {
         if options.effort.level() >= 2
             && width <= 1024

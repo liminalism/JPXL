@@ -3639,7 +3639,9 @@ fn encode_lossy_to_target(
         } else {
             jpxl::RateTextPrecheck::Skip
         };
-        if let jpxl::RateTextPrecheck::LosslessFits(codestream) = precheck {
+        if let jpxl::RateTextPrecheck::LosslessFits(codestream)
+        | jpxl::RateTextPrecheck::PaletteDirectWin(codestream) = precheck
+        {
             return Ok(modular_report(
                 codestream,
                 target_bytes,

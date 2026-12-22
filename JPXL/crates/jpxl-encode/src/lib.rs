@@ -504,7 +504,8 @@ pub fn encode_codestream_with_plan_options(
     }
     let geometry = Geometry::new(width, height, plan.group_size_shift)?;
     let allow_lossy = options.modular_max_error > 0;
-    let fast_lz77 = options.effort.level() <= 3 && !options.palette_fast;
+    let fast_lz77 =
+        options.effort.level() <= 3 && (!options.palette_fast || options.effort.level() <= 2);
 
     let source = if let Some(ref palette) = plan.palette {
         ModularSource::from_palette(palette.clone(), plan.tree.clone(), true)

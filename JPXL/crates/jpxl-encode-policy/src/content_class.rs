@@ -161,6 +161,15 @@ pub fn classify_srgb8(width: u32, height: u32, rgb: &[u8]) -> ContentHint {
     })
 }
 
+/// Classifies an 8-bit grayscale frame directly without allocating a `3x` RGB copy.
+#[must_use]
+pub fn classify_gray8(width: u32, height: u32, gray: &[u8]) -> ContentHint {
+    classify_impl(width, height, |i| {
+        let g = gray.get(i).copied().unwrap_or(0);
+        [g, g, g]
+    })
+}
+
 /// [`classify_srgb8`] for interleaved samples wider than a byte: each sample
 /// is reduced to its top eight bits before the census and the cell pass.
 /// An 8-bit source widened to `u16` (the facade's common case) reduces to

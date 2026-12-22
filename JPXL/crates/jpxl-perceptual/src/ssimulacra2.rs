@@ -400,35 +400,26 @@ impl Ssimulacra2 {
 
         let mut on_batch = |row0: usize, cand_linear: [&[f32]; 3]| -> core::result::Result<(), E> {
             let batch_rows = cand_linear[0].len() / w0.max(1);
-            if let Some(ref mut s1) = scale1_rgb
-                && batch_rows > 0
-            {
+            let s1_slice = scale1_rgb.as_mut().filter(|_| batch_rows > 0).map(|s1| {
                 let oy0 = row0 / 2;
                 let out_rows = pyramid::half(batch_rows);
                 let dst_lo = oy0.saturating_mul(w1);
                 let dst_hi = dst_lo.saturating_add(out_rows.saturating_mul(w1));
                 let [s1r, s1g, s1b] = s1;
-                let items = crate::bands::Handoff::new(vec![
-                    (
-                        cand_linear[0],
-                        s1r.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
-                    ),
-                    (
-                        cand_linear[1],
-                        s1g.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
-                    ),
-                    (
-                        cand_linear[2],
-                        s1b.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
-                    ),
-                ]);
-                executor.run(items.len(), &|index| {
-                    if let Some((input, output)) = items.take(index) {
-                        pyramid::downscale_by_2(input, w0, batch_rows, output);
-                    }
-                });
-            }
-            scorer.push_linear_batch(stream_ref, scale0, compact, cand_linear, executor);
+                [
+                    s1r.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    s1g.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    s1b.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                ]
+            });
+            scorer.push_linear_batch_with_scale1(
+                stream_ref,
+                scale0,
+                compact,
+                cand_linear,
+                s1_slice,
+                executor,
+            );
             Ok(())
         };
 

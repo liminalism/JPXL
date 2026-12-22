@@ -419,7 +419,73 @@ fn compute_cell_row(
         let mut cr_sum = 0i64;
         let mut cr_sq = 0i64;
         for y in y0..y0 + CELL as i64 {
-            let local_row = (y as usize - y_origin) * width;
+            let yu = y as usize;
+            let local_row = (yu - y_origin) * width;
+            let prev_row = (yu.saturating_sub(1) - y_origin) * width;
+            let next_row = ((yu + 1).min(height - 1) - y_origin) * width;
+            let x_start = x0 as usize;
+            let x_end = x_start + CELL;
+            // Fast interior path when the entire 32-pixel span sits inside
+            // `1..width-1`, eliminating 9x per-pixel clamp/multiply/bounds work.
+            if x_start >= 1
+                && x_end < width
+                && let (Some(r_prev), Some(r_cur), Some(r_next), Some(cb_row), Some(cr_row)) = (
+                    luma.get(prev_row + x_start - 1..prev_row + x_end + 1),
+                    luma.get(local_row + x_start - 1..local_row + x_end + 1),
+                    luma.get(next_row + x_start - 1..next_row + x_end + 1),
+                    cb.get(local_row + x_start..local_row + x_end),
+                    cr.get(local_row + x_start..local_row + x_end),
+                )
+            {
+                for dx in 0..CELL {
+                    let tl = i32::from(r_prev.get(dx).copied().unwrap_or(0));
+                    let tc = i32::from(r_prev.get(dx + 1).copied().unwrap_or(0));
+                    let tr = i32::from(r_prev.get(dx + 2).copied().unwrap_or(0));
+                    let ml = i32::from(r_cur.get(dx).copied().unwrap_or(0));
+                    let c = i32::from(r_cur.get(dx + 1).copied().unwrap_or(0));
+                    let mr = i32::from(r_cur.get(dx + 2).copied().unwrap_or(0));
+                    let bl = i32::from(r_next.get(dx).copied().unwrap_or(0));
+                    let bc = i32::from(r_next.get(dx + 1).copied().unwrap_or(0));
+                    let br = i32::from(r_next.get(dx + 2).copied().unwrap_or(0));
+                    sum += i64::from(c);
+                    sum_sq += i64::from(c * c);
+                    let gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
+                    let gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
+                    let grad = gx.abs() + gy.abs();
+                    if grad > EDGE_GRAD {
+                        edge_count += 1;
+                        let ax = gx.abs();
+                        let ay = gy.abs();
+                        let bin = if ax >= 2 * ay {
+                            0
+                        } else if ay >= 2 * ax {
+                            1
+                        } else if (gx > 0) == (gy > 0) {
+                            2
+                        } else {
+                            3
+                        };
+                        if let Some(d) = dir.get_mut(bin) {
+                            *d += 1;
+                        }
+                    }
+                    if grad < FLAT_GRAD {
+                        flat_count += 1;
+                    }
+                    if grad < WEAK_GRAD {
+                        let box_mean = (tl + tc + tr + ml + c + mr + bl + bc + br) / 9;
+                        noise_sum += i64::from((c - box_mean).abs());
+                        weak_count += 1;
+                    }
+                    let vb = i64::from(cb_row.get(dx).copied().unwrap_or(128));
+                    let vr = i64::from(cr_row.get(dx).copied().unwrap_or(128));
+                    cb_sum += vb;
+                    cb_sq += vb * vb;
+                    cr_sum += vr;
+                    cr_sq += vr * vr;
+                }
+                continue;
+            }
             for x in x0..x0 + CELL as i64 {
                 let c = lum(x, y);
                 sum += i64::from(c);

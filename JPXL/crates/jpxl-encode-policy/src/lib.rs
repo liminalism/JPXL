@@ -3500,7 +3500,30 @@ pub(crate) fn quality_transform_summary(
     let _ = cache;
     let n_groups = usize::try_from(geometry.num_lf_groups()).unwrap_or(usize::MAX);
 
-    let summarize_group = |index: usize| -> Result<TransformPartial> {
+    const STRIPE_BLOCK_ROWS: u32 = 16;
+    let mut jobs: Vec<(jpxl_encode::vardct::Rect, u32, u32, u32)> = Vec::new();
+    for index in 0..n_groups {
+        let id = LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX));
+        let rect = geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
+            what: "an LF group outside the frame's grid",
+        })?;
+        let grid = geometry
+            .lf_group_blocks(id)
+            .ok_or(PolicyError::Unsupported {
+                what: "an LF group outside the frame's block grid",
+            })?;
+        let mut by0 = 0u32;
+        while by0 < grid.height {
+            let by1 = by0.saturating_add(STRIPE_BLOCK_ROWS).min(grid.height);
+            jobs.push((rect, grid.width, by0, by1));
+            by0 = by1;
+        }
+    }
+
+    let summarize_stripe = |job_idx: usize| -> Result<TransformPartial> {
+        let &(rect, grid_w, by0, by1) = jobs.get(job_idx).ok_or(PolicyError::Unsupported {
+            what: "an out-of-range transform summary stripe",
+        })?;
         let mut scratch = ForwardScratch::new();
         let mut partial = TransformPartial {
             histogram: vec![0u64; HIST_BINS],
@@ -3517,17 +3540,8 @@ pub(crate) fn quality_transform_summary(
             dc_sum: 0.0,
             dc_sumsq: 0.0,
         };
-        let id = LfGroupId::new(u32::try_from(index).unwrap_or(u32::MAX));
-        let rect = geometry.lf_group_rect(id).ok_or(PolicyError::Unsupported {
-            what: "an LF group outside the frame's grid",
-        })?;
-        let grid = geometry
-            .lf_group_blocks(id)
-            .ok_or(PolicyError::Unsupported {
-                what: "an LF group outside the frame's block grid",
-            })?;
-        for by in 0..grid.height {
-            for bx in 0..grid.width {
+        for by in by0..by1 {
+            for bx in 0..grid_w {
                 let px = rect.x0.saturating_add(bx.saturating_mul(8));
                 let py = rect.y0.saturating_add(by.saturating_mul(8));
                 let cells = forward_varblock_all(
@@ -3600,9 +3614,11 @@ pub(crate) fn quality_transform_summary(
     };
 
     let partials: Vec<TransformPartial> = if let Some(executor) = executor {
-        executor.map_ordered(n_groups, summarize_group)?
+        executor.map_ordered(jobs.len(), summarize_stripe)?
     } else {
-        (0..n_groups).map(summarize_group).collect::<Result<_>>()?
+        (0..jobs.len())
+            .map(summarize_stripe)
+            .collect::<Result<_>>()?
     };
 
     // Fixed-order combination of the per-group partials.

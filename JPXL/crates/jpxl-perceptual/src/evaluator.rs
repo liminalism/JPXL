@@ -130,6 +130,37 @@ impl<'e> PlanRenderEvaluator<'e> {
         Self::from_srgb8(width, height, &rgb, executor)
     }
 
+    /// Builds the evaluator directly from 8-bit grayscale sRGB (`1 B/px`),
+    /// avoiding a `3x` RGB expansion copy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_srgb8`].
+    pub fn from_gray8(
+        width: u32,
+        height: u32,
+        gray: &[u8],
+        executor: &'e EncodeExecutor,
+    ) -> Result<Self, EvaluatorError> {
+        if u64::from(width).saturating_mul(u64::from(height)) >= LOW_MEMORY_PIXELS {
+            let reference = PrecomputedReference::from_gray8_compact(
+                width,
+                height,
+                std::sync::Arc::from(gray),
+                executor,
+            )?;
+            return Self::from_precomputed_reference(width, height, reference, 8, executor);
+        }
+        let lut: [f32; 256] =
+            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        let plane: Vec<f32> = gray
+            .iter()
+            .map(|&v| lut.get(usize::from(v)).copied().unwrap_or(0.0))
+            .collect();
+        let planes = [plane.clone(), plane.clone(), plane];
+        Self::from_linear_planes(width, height, planes, 8, executor)
+    }
+
     /// Builds the evaluator from interleaved high-precision sRGB samples of
     /// `bits_per_sample` bits each.
     ///
@@ -406,6 +437,71 @@ impl<'e> PlanRenderEvaluator<'e> {
     ) -> Result<f64, MetricError> {
         let lut: [f32; 256] =
             core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        if self.low_memory && self.hybrid.is_none() {
+            if width != self.reference.width() || height != self.reference.height() {
+                return Err(MetricError::DimensionMismatch {
+                    reference: (self.reference.width(), self.reference.height()),
+                    candidate: (width, height),
+                });
+            }
+            let w = usize::try_from(width).unwrap_or(usize::MAX);
+            let h = usize::try_from(height).unwrap_or(usize::MAX);
+            let expected = w.saturating_mul(h).saturating_mul(3);
+            if rgb.len() != expected {
+                return Err(MetricError::PlaneLength {
+                    expected: u64::from(width).saturating_mul(u64::from(height)),
+                    found: (rgb.len() / 3) as u64,
+                });
+            }
+            let band_rows = crate::bands::BAND_ROWS;
+            let max_px = w.saturating_mul(band_rows);
+            let mut br = vec![0.0f32; max_px];
+            let mut bg = vec![0.0f32; max_px];
+            let mut bb = vec![0.0f32; max_px];
+            let executor = self.executor;
+            let s0_out = self.metric.score_streamed_scale0(
+                &self.reference,
+                executor,
+                |on_batch| -> Result<(), MetricError> {
+                    let mut y0 = 0usize;
+                    while y0 < h {
+                        let rows = h.saturating_sub(y0).min(band_rows);
+                        let px = w.saturating_mul(rows);
+                        let s0 = y0.saturating_mul(w).saturating_mul(3);
+                        let s1 = s0.saturating_add(px.saturating_mul(3));
+                        if let (Some(src), Some(r_sl), Some(g_sl), Some(b_sl)) = (
+                            rgb.get(s0..s1),
+                            br.get_mut(..px),
+                            bg.get_mut(..px),
+                            bb.get_mut(..px),
+                        ) {
+                            for (((p, rv), gv), bv) in src
+                                .chunks_exact(3)
+                                .zip(r_sl.iter_mut())
+                                .zip(g_sl.iter_mut())
+                                .zip(b_sl.iter_mut())
+                            {
+                                if let [cr, cg, cb] = *p {
+                                    *rv = lut.get(usize::from(cr)).copied().unwrap_or(0.0);
+                                    *gv = lut.get(usize::from(cg)).copied().unwrap_or(0.0);
+                                    *bv = lut.get(usize::from(cb)).copied().unwrap_or(0.0);
+                                }
+                            }
+                            on_batch(y0, [r_sl, g_sl, b_sl])?;
+                        }
+                        y0 = y0.saturating_add(rows);
+                    }
+                    Ok(())
+                },
+            )??;
+            let (s0_terms, scale1_rgb) = s0_out;
+            let result =
+                self.metric
+                    .finish_from_scale1(&self.reference, s0_terms, scale1_rgb, executor)?;
+            self.metric.release_scratch();
+            self.evaluations = self.evaluations.saturating_add(1);
+            return Ok(result.score);
+        }
         let planes = deinterleave_rgb_with(width, rgb, self.executor, |v| {
             lut.get(usize::from(v)).copied().unwrap_or(0.0)
         });
@@ -422,6 +518,45 @@ impl<'e> PlanRenderEvaluator<'e> {
         };
         self.evaluations = self.evaluations.saturating_add(1);
         Ok(score)
+    }
+
+    /// Fast half-resolution surrogate SSIMULACRA2 score of an 8-bit sRGB
+    /// candidate raster (`~4x` faster than [`Self::score_srgb8_candidate`]).
+    /// Used only to propose a palette rung; the caller must still canonically
+    /// verify the chosen rung via [`Self::score_srgb8_candidate`].
+    ///
+    /// # Errors
+    ///
+    /// [`MetricError`] if dimensions do not match or the frame is too small for
+    /// a half-resolution scale.
+    pub fn score_srgb8_surrogate(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+    ) -> Result<f64, MetricError> {
+        if width != self.reference.width() || height != self.reference.height() {
+            return Err(MetricError::DimensionMismatch {
+                reference: (self.reference.width(), self.reference.height()),
+                candidate: (width, height),
+            });
+        }
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let lut: [f32; 256] =
+            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        let s1 = crate::reference::downscale_srgb8_to_scale1(rgb, &lut, w, h, self.executor);
+        let w1 = u32::try_from(crate::pyramid::half(w)).unwrap_or(u32::MAX);
+        let h1 = u32::try_from(crate::pyramid::half(h)).unwrap_or(u32::MAX);
+        let [r, g, b] = &s1;
+        let view = LinearRgbView::new(w1, h1, r, g, b)?;
+        let res = self
+            .metric
+            .score_surrogate_prescaled(&self.reference, view, self.executor)?;
+        if self.low_memory {
+            self.metric.release_scratch();
+        }
+        Ok(res.score)
     }
 
     /// How many candidates have been scored.
@@ -570,8 +705,12 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
             let (s0_terms, scale1_rgb) = s0_out.map_err(|_| PolicyError::Unsupported {
                 what: "a candidate whose dimensions differ from the source",
             })?;
-            // Release coefficient payload and renderer scratch before scoring scales 1..N.
-            drop(candidate);
+            // Release renderer scratch before scoring scales 1..N; keep the
+            // compact coefficient payload (`candidate`) alive so the quality
+            // controller can emit the finalist directly without rebuilding the
+            // cover, CfL, and quantization from scratch. During
+            // `score_streamed_scale0`, `candidate` was already live alongside
+            // renderer scratch, so returning it does not raise peak RSS.
             self.renderer.release_scratch();
             let result = self
                 .metric
@@ -594,7 +733,7 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
                     metric_millis: Some(total_ms),
                     partial_errors: partials,
                 },
-                None,
+                Some(candidate),
             ));
         }
 

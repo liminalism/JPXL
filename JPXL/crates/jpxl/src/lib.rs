@@ -1678,13 +1678,7 @@ impl Encoder {
                 width,
                 height,
                 gray,
-            } => {
-                let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
-                for &g in gray {
-                    rgb.extend_from_slice(&[g, g, g]);
-                }
-                jpxl_encode_policy::content_class::classify_srgb8(width, height, &rgb)
-            }
+            } => jpxl_encode_policy::content_class::classify_gray8(width, height, gray),
             PerceptualSource::Gray16 {
                 width,
                 height,
@@ -1757,6 +1751,54 @@ impl Encoder {
                 shared,
             } = source
         {
+            // Ultra-fast exact-palette lossless short-circuit: when the source
+            // fits in a 1-channel exact Modular palette (`<= 256` colours,
+            // matching `modular::MAX_PALETTE_COLOURS`) and encodes below
+            // `0.65 bpp`, return it immediately (exact SSIMULACRA2 = 100.0)
+            // without allocating `PlanRenderEvaluator` or running VarDCT.
+            let early_bpp_pct: u64 = if content_hint.class
+                == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
+            {
+                65
+            } else {
+                35
+            };
+            if !content_hint.census_capped
+                && content_hint.unique_colours <= 256
+                && let Ok(codestream) = encode_text_modular_candidate_at(
+                    width,
+                    height,
+                    rgb,
+                    2,
+                    self.resources,
+                    self.colour_space,
+                )
+            {
+                let cs_bits = u64::try_from(codestream.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(8);
+                if cs_bits.saturating_mul(100) <= src_pixels.saturating_mul(early_bpp_pct) {
+                    let bytes = self.finish(codestream, bits);
+                    let trace_json = Some(format!(
+                        "{{\"schema\":\"jpxl.quality-trace/2\",\"probes\":[],\"content_hint\":{},\"routed_candidates\":[{{\"k\":null,\"palette_len\":{},\"exact\":true,\"score\":100.0,\"bytes\":{},\"pruned\":false}}]}}",
+                        content_hint.to_json(),
+                        content_hint.unique_colours,
+                        bytes.len(),
+                    ));
+                    let report = PerceptualOutcome {
+                        requested_score: target.minimum_score,
+                        achieved_score: Some(100.0),
+                        exact_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                        metric_version: target.metric.version(),
+                        status: PerceptualStatus::Met,
+                        probes: 0,
+                        prices: 0,
+                        saturated: false,
+                        trace_json,
+                    };
+                    return Ok((bytes, EncodeReport::Perceptual(report)));
+                }
+            }
             let eval = match shared {
                 Some(arc) => jpxl_perceptual::PlanRenderEvaluator::from_srgb8_arc(
                     width,
@@ -1780,7 +1822,7 @@ impl Encoder {
                 let winner_bits = u64::try_from(winner.codestream.len())
                     .unwrap_or(u64::MAX)
                     .saturating_mul(8);
-                if winner_bits.saturating_mul(100) <= src_pixels.saturating_mul(30) {
+                if winner_bits.saturating_mul(100) <= src_pixels.saturating_mul(early_bpp_pct) {
                     let bytes = self.finish(winner.codestream.clone(), bits);
                     let trace_json = Some(format!(
                         "{{\"schema\":\"jpxl.quality-trace/2\",\"probes\":[],\"content_hint\":{},\"routed_candidates\":{}}}",
@@ -1945,26 +1987,18 @@ impl Encoder {
                 width,
                 height,
                 gray,
-            } => {
-                let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
-                for &g in gray {
-                    rgb.extend_from_slice(&[g, g, g]);
-                }
-                (
-                    jpxl_encode_policy::PreparedFrame::from_gray8_with(
-                        width,
-                        height,
-                        gray,
-                        Some(&executor),
-                    )?,
-                    jpxl_perceptual::PlanRenderEvaluator::from_srgb8(
-                        width, height, &rgb, &executor,
-                    )
+            } => (
+                jpxl_encode_policy::PreparedFrame::from_gray8_with(
+                    width,
+                    height,
+                    gray,
+                    Some(&executor),
+                )?,
+                jpxl_perceptual::PlanRenderEvaluator::from_gray8(width, height, gray, &executor)
                     .map_err(|_| {
                         Error::Unsupported("the frame cannot be scored by the perceptual metric")
                     })?,
-                )
-            }
+            ),
             PerceptualSource::Gray16 {
                 width,
                 height,
@@ -2198,59 +2232,142 @@ impl Encoder {
         let histogram = ColourHistogram::build(&rgb8, ROUTE_MAX_COLOURS)?;
         let over_cap = |bytes: usize| byte_cap.is_some_and(|cap| bytes >= cap);
 
-        // Score-first, one encode per frame: binary search `[4..512]` (at most
-        // 3 score probes instead of linear 4->8->16->32) to find the tightest
-        // rung `hi_k` meeting `floor`, then up to 1 midpoint bisection (`Fast`)
-        // or 2 (`Balanced`) before encoding ONLY `k*` once.
+        // Surrogate-guided binary search over `LADDER` (`~4x` faster half-res
+        // probes to locate the crossing rung), followed by mandatory canonical
+        // verification (`score_srgb8_candidate`) with upward step-correction if
+        // needed so the emitted candidate always holds `floor` canonically.
         const LADDER: [u32; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
         let mut attempts = Vec::new();
-        let mut lo_fail_k: u32 = 0;
-        let mut best_pass: Option<(u32, jpxl_encode_policy::colour_reduce::ReducedFrame, f64)> =
-            None;
-        let mut hit_exact = false;
+        let use_surrogate = width >= 32 && height >= 32;
         let mut lo_idx = 0usize;
         let mut hi_idx = LADDER.len();
-        while lo_idx < hi_idx {
-            let mid = lo_idx + (hi_idx - lo_idx) / 2;
-            let Some(&k) = LADDER.get(mid) else {
-                break;
-            };
-            let start = std::time::Instant::now();
-            let reduced = reduce_with_histogram(&rgb8, &histogram, k);
-            let reduce_us = start.elapsed().as_micros();
-            let (score, score_us) = if reduced.exact {
-                (100.0, 0u128)
-            } else {
-                let start = std::time::Instant::now();
-                match evaluator.score_srgb8_candidate(width, height, &reduced.rgb) {
-                    Ok(score) => (score, start.elapsed().as_micros()),
-                    Err(_) => {
-                        lo_idx = mid + 1;
-                        continue;
+        let mut est_pass_idx: Option<usize> = None;
+        let mut est_reduced: Option<jpxl_encode_policy::colour_reduce::ReducedFrame> = None;
+        if use_surrogate {
+            while lo_idx < hi_idx {
+                let mid = lo_idx + (hi_idx - lo_idx) / 2;
+                let Some(&k) = LADDER.get(mid) else {
+                    break;
+                };
+                let reduced = reduce_with_histogram(&rgb8, &histogram, k);
+                let s_score = if reduced.exact {
+                    100.0
+                } else {
+                    match evaluator.score_srgb8_surrogate(width, height, &reduced.rgb) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            lo_idx = mid + 1;
+                            continue;
+                        }
                     }
+                };
+                if s_score >= floor {
+                    est_pass_idx = Some(mid);
+                    est_reduced = Some(reduced);
+                    hi_idx = mid;
+                } else {
+                    lo_idx = mid + 1;
                 }
-            };
-            let holds = score >= floor;
-            attempts.push(format!(
-                "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
-                reduced.palette_len, reduced.exact,
-            ));
-            if holds {
-                hit_exact = reduced.exact;
-                best_pass = Some((k, reduced, score));
-                hi_idx = mid;
-            } else {
+            }
+        }
+
+        let mut best_pass: Option<(u32, jpxl_encode_policy::colour_reduce::ReducedFrame, f64)> =
+            None;
+        let mut lo_fail_k: u32 = 0;
+        let mut hit_exact = false;
+        if let Some(start_idx) = est_pass_idx {
+            // Canonically verify `start_idx`, stepping up the ladder if the
+            // half-res surrogate overestimated the canonical score.
+            let mut idx = start_idx;
+            let mut cached = est_reduced.take();
+            while let Some(&k) = LADDER.get(idx) {
+                let start = std::time::Instant::now();
+                let reduced = cached
+                    .take()
+                    .unwrap_or_else(|| reduce_with_histogram(&rgb8, &histogram, k));
+                let reduce_us = start.elapsed().as_micros();
+                let (score, score_us) = if reduced.exact {
+                    (100.0, 0u128)
+                } else {
+                    let start = std::time::Instant::now();
+                    match evaluator.score_srgb8_candidate(width, height, &reduced.rgb) {
+                        Ok(score) => (score, start.elapsed().as_micros()),
+                        Err(_) => {
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                };
+                let holds = score >= floor;
+                attempts.push(format!(
+                    "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
+                    reduced.palette_len, reduced.exact,
+                ));
+                if holds {
+                    hit_exact = reduced.exact;
+                    best_pass = Some((k, reduced, score));
+                    if idx > 0 {
+                        lo_fail_k = LADDER.get(idx - 1).copied().unwrap_or(0);
+                    }
+                    break;
+                }
                 lo_fail_k = k;
-                lo_idx = mid + 1;
+                idx += 1;
+            }
+        } else {
+            // Fallback canonical binary search when frame is too small for
+            // surrogate or no surrogate rung reached `floor`.
+            let mut c_lo = 0usize;
+            let mut c_hi = LADDER.len();
+            while c_lo < c_hi {
+                let mid = c_lo + (c_hi - c_lo) / 2;
+                let Some(&k) = LADDER.get(mid) else {
+                    break;
+                };
+                let start = std::time::Instant::now();
+                let reduced = reduce_with_histogram(&rgb8, &histogram, k);
+                let reduce_us = start.elapsed().as_micros();
+                let (score, score_us) = if reduced.exact {
+                    (100.0, 0u128)
+                } else {
+                    let start = std::time::Instant::now();
+                    match evaluator.score_srgb8_candidate(width, height, &reduced.rgb) {
+                        Ok(score) => (score, start.elapsed().as_micros()),
+                        Err(_) => {
+                            c_lo = mid + 1;
+                            continue;
+                        }
+                    }
+                };
+                let holds = score >= floor;
+                attempts.push(format!(
+                    "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
+                    reduced.palette_len, reduced.exact,
+                ));
+                if holds {
+                    hit_exact = reduced.exact;
+                    best_pass = Some((k, reduced, score));
+                    c_hi = mid;
+                } else {
+                    lo_fail_k = k;
+                    c_lo = mid + 1;
+                }
             }
         }
 
         let max_bisect = match self.effort {
-            Effort::Fast => 1usize,
-            _ => 2usize,
+            Effort::Fast => 0usize,
+            Effort::Balanced => 1usize,
+            #[cfg(feature = "quality-effort")]
+            Effort::Quality => 2usize,
         };
         if let Some((mut hi_k, mut pass_reduced, mut pass_score)) = best_pass {
-            if !hit_exact && lo_fail_k > 0 && hi_k > lo_fail_k.saturating_add(1) {
+            if !hit_exact
+                && max_bisect > 0
+                && pass_score > floor + 2.0
+                && lo_fail_k > 0
+                && hi_k > lo_fail_k.saturating_add(1)
+            {
                 let mut lo_k = lo_fail_k;
                 for _ in 0..max_bisect {
                     let mid_k = lo_k + (hi_k - lo_k) / 2;
@@ -2367,7 +2484,9 @@ impl Encoder {
         } else {
             RateTextPrecheck::Skip
         };
-        if let RateTextPrecheck::LosslessFits(codestream) = precheck {
+        if let RateTextPrecheck::LosslessFits(codestream)
+        | RateTextPrecheck::PaletteDirectWin(codestream) = precheck
+        {
             let achieved = u64::try_from(codestream.len()).unwrap_or(u64::MAX);
             return Ok((
                 codestream,
@@ -2621,6 +2740,10 @@ pub enum RateTextPrecheck {
     Skip,
     /// Lossless Modular fit within `target_bytes` (exact SSIMULACRA2 = 100.0).
     LosslessFits(Vec<u8>),
+    /// A high-fidelity (`k >= 64`) palette-Modular stream on a `TextUiLineArt`
+    /// frame fit within `target_bytes` and dominates VarDCT without needing a
+    /// redundant VarDCT + dual-SSIMULACRA2 arbitration pass.
+    PaletteDirectWin(Vec<u8>),
     /// A palette-reduced Modular stream fit within `target_bytes`; arbitrate
     /// its canonical score against VarDCT's reconstruction.
     PaletteCandidate {
@@ -2663,96 +2786,75 @@ pub fn rate_text_precheck_srgb8(
         return RateTextPrecheck::Skip;
     }
 
-    // Only probe lossless Modular first when the image can actually use an
-    // exact palette (`<= 1024` unique colours) or the budget is generous
-    // (`>= 2.0 bpp`). On multi-thousand-colour UI/patch frames at 1.0 bpp, an
-    // unpaletted lossless Modular encode wastes ~1s and never fits budget.
-    let mut lossless_len = u64::MAX;
-    let try_lossless = (!hint.census_capped && hint.unique_colours <= 1024)
-        || target_bytes.saturating_mul(8) >= pixels.saturating_mul(2);
+    // Only probe lossless Modular first when the image fits in a 1-channel
+    // exact palette (`<= 256` unique colours, matching `MAX_PALETTE_COLOURS`).
+    // Frames with `> 256` colours would otherwise fall through to unpaletted
+    // 3-channel Modular (`~250-330 MB` RSS and `~600 ms`); going straight to
+    // 1-channel palette reduction keeps RSS < 130 MB and latency ~150 ms.
+    let try_lossless = !hint.census_capped && hint.unique_colours <= 256;
     if try_lossless
         && let Ok(cs) =
             encode_text_modular_candidate_at(width, height, rgb, 2, resources, colour_space)
+        && u64::try_from(cs.len()).unwrap_or(u64::MAX) <= target_bytes
     {
-        lossless_len = u64::try_from(cs.len()).unwrap_or(u64::MAX);
-        if lossless_len <= target_bytes {
-            return RateTextPrecheck::LosslessFits(cs);
-        }
+        return RateTextPrecheck::LosslessFits(cs);
     }
 
     let Some(histogram) = ColourHistogram::build(rgb, ROUTE_MAX_COLOURS) else {
         return RateTextPrecheck::Skip;
     };
-    // Binary search `[8, 32, 128, 256]` (2 probes!) at `effort = 2` (exact
-    // palette + parallel 512x512 groups, ~150ms per probe), plus at most one
-    // midpoint refinement when >15% of `target_bytes` remains unused.
-    const ASC_LADDER: [u32; 4] = [8, 32, 128, 256];
-    let mut prev_over_k: Option<u32> = None;
-    let mut best: Option<(u32, Vec<u8>, Vec<u8>, u64)> = None;
-    let mut lo_idx: usize = 0;
-    let mut hi_idx: usize = ASC_LADDER.len();
-    while lo_idx < hi_idx {
-        let mid = lo_idx + (hi_idx - lo_idx) / 2;
-        let Some(&k) = ASC_LADDER.get(mid) else {
-            break;
-        };
-        if k >= 256 && lossless_len != u64::MAX && lossless_len > target_bytes.saturating_mul(4) {
-            prev_over_k = Some(k);
-            hi_idx = mid;
-            continue;
-        }
+    let try_k = |k: u32| -> Option<(Vec<u8>, Vec<u8>, u64, bool)> {
         let reduced = reduce_with_histogram(rgb, &histogram, k);
-        if reduced.exact {
-            prev_over_k = Some(u32::try_from(histogram.unique_colours()).unwrap_or(u32::MAX));
-            hi_idx = mid;
-            continue;
-        }
-        if let Ok(codestream) = encode_text_modular_candidate_at(
+        let cs = encode_text_modular_candidate_at(
             width,
             height,
             &reduced.rgb,
             2,
             resources,
             colour_space,
-        ) {
-            let bytes = u64::try_from(codestream.len()).unwrap_or(u64::MAX);
-            if bytes <= target_bytes {
-                best = Some((k, codestream, reduced.rgb, bytes));
-                lo_idx = mid + 1;
-                if bytes.saturating_mul(100) >= target_bytes.saturating_mul(88) {
-                    break;
-                }
-            } else {
-                prev_over_k = Some(k);
-                hi_idx = mid;
+        )
+        .ok()?;
+        let bytes = u64::try_from(cs.len()).unwrap_or(u64::MAX);
+        Some((cs, reduced.rgb, bytes, reduced.exact))
+    };
+
+    // Fast 1-2 encode probe anchored at `k = 128` (most UI/diagram frames at
+    // 0.5-1.5 bpp fit cleanly at 128 or 256 colours with SSIMULACRA2 95-99).
+    let mut best: Option<(u32, Vec<u8>, Vec<u8>, u64)> = None;
+    if let Some((cs128, rgb128, b128, exact128)) = try_k(128) {
+        if b128 <= target_bytes {
+            if hint.class == ContentClass::TextUiLineArt
+                && (exact128 || b128.saturating_mul(100) >= target_bytes.saturating_mul(45))
+            {
+                return RateTextPrecheck::PaletteDirectWin(cs128);
             }
-        } else {
-            prev_over_k = Some(k);
-            hi_idx = mid;
+            best = Some((128, cs128, rgb128, b128));
+            if !exact128
+                && let Some((cs256, rgb256, b256, _)) = try_k(256)
+                && b256 <= target_bytes
+            {
+                best = Some((256, cs256, rgb256, b256));
+            }
+        } else if let Some((cs32, rgb32, b32, _)) = try_k(32) {
+            if b32 <= target_bytes {
+                best = Some((32, cs32, rgb32, b32));
+                if b32.saturating_mul(100) < target_bytes.saturating_mul(75)
+                    && let Some((cs64, rgb64, b64, _)) = try_k(64)
+                    && b64 <= target_bytes
+                {
+                    best = Some((64, cs64, rgb64, b64));
+                }
+            } else if let Some((cs16, rgb16, b16, _)) = try_k(16)
+                && b16 <= target_bytes
+            {
+                best = Some((16, cs16, rgb16, b16));
+            }
         }
     }
 
-    if let Some((lo_k, mut best_cs, mut best_rgb, best_bytes)) = best {
-        if let Some(hi_k) = prev_over_k
-            && best_bytes.saturating_mul(100) < target_bytes.saturating_mul(85)
-            && hi_k > lo_k.saturating_add(1)
-        {
-            let mid_k = lo_k + (hi_k - lo_k) / 2;
-            let reduced = reduce_with_histogram(rgb, &histogram, mid_k);
-            if !reduced.exact
-                && let Ok(codestream) = encode_text_modular_candidate_at(
-                    width,
-                    height,
-                    &reduced.rgb,
-                    2,
-                    resources,
-                    colour_space,
-                )
-                && u64::try_from(codestream.len()).unwrap_or(u64::MAX) <= target_bytes
-            {
-                best_cs = codestream;
-                best_rgb = reduced.rgb;
-            }
+    if let Some((lo_k, best_cs, best_rgb, _)) = best {
+        if hint.class == ContentClass::TextUiLineArt && lo_k >= 64 {
+            return RateTextPrecheck::PaletteDirectWin(best_cs);
         }
         return RateTextPrecheck::PaletteCandidate {
             codestream: best_cs,

@@ -1644,11 +1644,21 @@ impl PlanRenderer {
             // Colour stage in place over `work_a` (exact rows `out_y0..out_y1`).
             {
                 let bands = row_bands(&mut work_a, dims.width);
+                let lut8: Option<&[f32; 256]> = match output_mode {
+                    RenderOutput::LinearAtDepth(classifier) if classifier.bits == 8 => {
+                        classifier.lut.as_slice().try_into().ok()
+                    }
+                    _ => None,
+                };
                 run_items(Some(executor), bands.len(), &|index| {
                     let Some((_, mut slices)) = bands.take(index) else {
                         return;
                     };
                     let [x, y, b] = &mut slices;
+                    if let Some(lut) = lut8 {
+                        opsin.xyb_to_linear_srgb8_planes_in_place(x, y, b, lut);
+                        return;
+                    }
                     opsin.convert_planes(x, y, b);
                     match output_mode {
                         RenderOutput::EncodedSrgb => {
@@ -2539,11 +2549,21 @@ impl PlanRenderer {
         {
             let bands = row_bands(&mut planes, dims.width);
             let opsin = self.opsin;
+            let lut8: Option<&[f32; 256]> = match output_mode {
+                RenderOutput::LinearAtDepth(classifier) if classifier.bits == 8 => {
+                    classifier.lut.as_slice().try_into().ok()
+                }
+                _ => None,
+            };
             run_items(executor, bands.len(), &|index| {
                 let Some((_, mut slices)) = bands.take(index) else {
                     return;
                 };
                 let [x, y, b] = &mut slices;
+                if let Some(lut) = lut8 {
+                    opsin.xyb_to_linear_srgb8_planes_in_place(x, y, b, lut);
+                    return;
+                }
                 opsin.convert_planes(x, y, b);
                 match output_mode {
                     RenderOutput::EncodedSrgb => {

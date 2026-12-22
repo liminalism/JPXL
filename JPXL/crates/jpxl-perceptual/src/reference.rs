@@ -30,9 +30,9 @@ use crate::{LinearRgbView, MIN_DIMENSION, MetricError, SCALES, color, pyramid};
 /// release-early and strip-streamed path instead of retaining full-resolution
 /// intermediate planes between probes.
 ///
-/// Lowered from 4 MP to 1 MP in Pass 5A so 1-4 MP frames also clear the P4
-/// `<= 1.25x cjxl` peak-RSS bar with zero quality or bit-identity drift.
-pub(crate) const LOW_MEMORY_PIXELS: u64 = 1_000_000;
+/// Lowered from 1 MP to 250 KP in Pass 5D so sub-1 MP P0 frames also clear
+/// the P4 `<= 1.25x cjxl` peak-RSS bar with zero quality or bit-identity drift.
+pub(crate) const LOW_MEMORY_PIXELS: u64 = 250_000;
 
 /// How much of the source-only work the reference retains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub enum ReferenceRetention {
 impl ReferenceRetention {
     /// Pixel count above which [`Self::default_for`] chooses
     /// [`Self::PlanesOnly`].
-    pub const MOMENTS_PIXEL_CAP: u64 = 1_000_000;
+    pub const MOMENTS_PIXEL_CAP: u64 = 250_000;
 
     /// [`Self::Moments`] up to [`Self::MOMENTS_PIXEL_CAP`] pixels, else
     /// [`Self::PlanesOnly`].
@@ -75,6 +75,11 @@ pub(crate) enum CompactScale0 {
         rgb: std::sync::Arc<[u8]>,
         lut: Box<[f32; 256]>,
     },
+    /// 8-bit grayscale sRGB samples (`1 B/px`) plus the exact 256-entry LUT.
+    Gray8 {
+        gray: std::sync::Arc<[u8]>,
+        lut: Box<[f32; 256]>,
+    },
     /// Interleaved `1..=16`-bit sRGB samples plus the exact linear LUT.
     Srgb16 {
         rgb: std::sync::Arc<[u16]>,
@@ -88,8 +93,85 @@ impl CompactScale0 {
     pub(crate) fn retained_bytes(&self) -> usize {
         match self {
             Self::Srgb8 { rgb, .. } => rgb.len(),
+            Self::Gray8 { gray, .. } => gray.len(),
             Self::Srgb16 { rgb, .. } => rgb.len().saturating_mul(core::mem::size_of::<u16>()),
         }
+    }
+
+    /// Converts one contiguous sub-slice starting at `px_off` into positive XYB.
+    pub(crate) fn fill_positive_xyb_subslice(
+        &self,
+        px_off: usize,
+        rp: &mut [f32],
+        gp: &mut [f32],
+        bp: &mut [f32],
+    ) {
+        match self {
+            Self::Srgb8 { rgb, lut } => {
+                let s0 = px_off.saturating_mul(3);
+                let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
+                if let Some(src) = rgb.get(s0..s1) {
+                    for (((px, rv), gv), bv) in src
+                        .chunks_exact(3)
+                        .zip(rp.iter_mut())
+                        .zip(gp.iter_mut())
+                        .zip(bp.iter_mut())
+                    {
+                        if let [cr, cg, cb] = *px {
+                            *rv = lut.get(usize::from(cr)).copied().unwrap_or(0.0);
+                            *gv = lut.get(usize::from(cg)).copied().unwrap_or(0.0);
+                            *bv = lut.get(usize::from(cb)).copied().unwrap_or(0.0);
+                        }
+                    }
+                }
+            }
+            Self::Gray8 { gray, lut } => {
+                let s1 = px_off.saturating_add(rp.len()).min(gray.len());
+                if let Some(src) = gray.get(px_off..s1) {
+                    for (((&g, rv), gv), bv) in src
+                        .iter()
+                        .zip(rp.iter_mut())
+                        .zip(gp.iter_mut())
+                        .zip(bp.iter_mut())
+                    {
+                        let v = lut.get(usize::from(g)).copied().unwrap_or(0.0);
+                        *rv = v;
+                        *gv = v;
+                        *bv = v;
+                    }
+                }
+            }
+            Self::Srgb16 {
+                rgb,
+                bits_per_sample,
+                lut,
+            } => {
+                let clamped_bits = (*bits_per_sample).clamp(1, 16);
+                let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+                let s0 = px_off.saturating_mul(3);
+                let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
+                if let Some(src) = rgb.get(s0..s1) {
+                    for (((px, rv), gv), bv) in src
+                        .chunks_exact(3)
+                        .zip(rp.iter_mut())
+                        .zip(gp.iter_mut())
+                        .zip(bp.iter_mut())
+                    {
+                        if let [cr, cg, cb] = *px {
+                            let lookup = |v: u16| {
+                                lut.get(usize::from(v)).copied().unwrap_or_else(|| {
+                                    jpxl_core::color::srgb_to_linear(f32::from(v) / max)
+                                })
+                            };
+                            *rv = lookup(cr);
+                            *gv = lookup(cg);
+                            *bv = lookup(cb);
+                        }
+                    }
+                }
+            }
+        }
+        color::planes_to_positive_xyb_in_place(rp, gp, bp);
     }
 
     /// Materialises positive-XYB planes for rows `row0..row0 + rows` of a
@@ -129,56 +211,7 @@ impl CompactScale0 {
             let gp = outs.pop().unwrap_or(&mut []);
             let rp = outs.pop().unwrap_or(&mut []);
             let px_off = start_px.saturating_add(index.saturating_mul(sub_len));
-            match self {
-                Self::Srgb8 { rgb, lut } => {
-                    let s0 = px_off.saturating_mul(3);
-                    let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
-                    if let Some(src) = rgb.get(s0..s1) {
-                        for (((px, rv), gv), bv) in src
-                            .chunks_exact(3)
-                            .zip(rp.iter_mut())
-                            .zip(gp.iter_mut())
-                            .zip(bp.iter_mut())
-                        {
-                            if let [cr, cg, cb] = *px {
-                                *rv = lut.get(usize::from(cr)).copied().unwrap_or(0.0);
-                                *gv = lut.get(usize::from(cg)).copied().unwrap_or(0.0);
-                                *bv = lut.get(usize::from(cb)).copied().unwrap_or(0.0);
-                            }
-                        }
-                    }
-                }
-                Self::Srgb16 {
-                    rgb,
-                    bits_per_sample,
-                    lut,
-                } => {
-                    let clamped_bits = (*bits_per_sample).clamp(1, 16);
-                    let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
-                    let s0 = px_off.saturating_mul(3);
-                    let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
-                    if let Some(src) = rgb.get(s0..s1) {
-                        for (((px, rv), gv), bv) in src
-                            .chunks_exact(3)
-                            .zip(rp.iter_mut())
-                            .zip(gp.iter_mut())
-                            .zip(bp.iter_mut())
-                        {
-                            if let [cr, cg, cb] = *px {
-                                let lookup = |v: u16| {
-                                    lut.get(usize::from(v)).copied().unwrap_or_else(|| {
-                                        jpxl_core::color::srgb_to_linear(f32::from(v) / max)
-                                    })
-                                };
-                                *rv = lookup(cr);
-                                *gv = lookup(cg);
-                                *bv = lookup(cb);
-                            }
-                        }
-                    }
-                }
-            }
-            color::planes_to_positive_xyb_in_place(rp, gp, bp);
+            self.fill_positive_xyb_subslice(px_off, rp, gp, bp);
         });
     }
 }
@@ -414,6 +447,35 @@ impl PrecomputedReference {
         let h = usize::try_from(height).unwrap_or(usize::MAX);
         let s1 = downscale_srgb8_to_scale1(&rgb, &lut, w, h, executor);
         let compact = CompactScale0::Srgb8 { rgb, lut };
+        Self::from_compact_scale0(width, height, compact, s1, executor)
+    }
+
+    /// Prepares a compact `PlanesOnly` reference directly from 8-bit grayscale
+    /// (`1 B/px`) without expanding to 3-channel RGB or retaining full-res `f32`.
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn from_gray8_compact(
+        width: u32,
+        height: u32,
+        gray: std::sync::Arc<[u8]>,
+        executor: &dyn BandExecutor,
+    ) -> Result<Self, MetricError> {
+        if width < MIN_DIMENSION || height < MIN_DIMENSION {
+            return Err(MetricError::TooSmall { width, height });
+        }
+        let expected_pixels = u64::from(width).saturating_mul(u64::from(height));
+        if gray.len() as u64 != expected_pixels {
+            return Err(MetricError::PlaneLength {
+                expected: expected_pixels,
+                found: gray.len() as u64,
+            });
+        }
+        let lut: Box<[f32; 256]> = Box::new(core::array::from_fn(|v| {
+            jpxl_core::color::srgb_to_linear(v as f32 / 255.0)
+        }));
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let s1 = downscale_gray8_to_scale1(&gray, &lut, w, h, executor);
+        let compact = CompactScale0::Gray8 { gray, lut };
         Self::from_compact_scale0(width, height, compact, s1, executor)
     }
 
@@ -737,7 +799,11 @@ pub(crate) fn blur_moments(
 /// without allocating full-resolution `f32` planes. Bit-identical to
 /// `deinterleave_rgb_with` + `downscale_by_2`.
 #[cfg(feature = "evaluator")]
-fn downscale_srgb8_to_scale1(
+#[allow(
+    clippy::indexing_slicing,
+    reason = "u8 index into [f32; 256] LUT is statically in bounds"
+)]
+pub(crate) fn downscale_srgb8_to_scale1(
     rgb: &[u8],
     lut: &[f32; 256],
     in_w: usize,
@@ -776,38 +842,177 @@ fn downscale_srgb8_to_scale1(
         let rp = outs.pop().unwrap_or(&mut []);
         let oy0 = index.saturating_mul(band_rows);
         let rows = rp.len() / out_w.max(1);
+        let row_bytes = in_w.saturating_mul(3);
+        let full_pairs = in_w / 2;
         for local_y in 0..rows {
             let oy = oy0 + local_y;
             let y0 = (oy * 2).min(last_y);
             let y1 = (oy * 2 + 1).min(last_y);
-            let r0_base = y0.saturating_mul(in_w).saturating_mul(3);
-            let r1_base = y1.saturating_mul(in_w).saturating_mul(3);
+            let r0_base = y0.saturating_mul(row_bytes);
+            let r1_base = y1.saturating_mul(row_bytes);
             let out_base = local_y.saturating_mul(out_w);
-            for ox in 0..out_w {
-                let x0 = (ox * 2).min(last_x).saturating_mul(3);
-                let x1 = (ox * 2 + 1).min(last_x).saturating_mul(3);
+            if let (Some(src0), Some(src1), Some(ro), Some(go), Some(bo)) = (
+                rgb.get(r0_base..r0_base.saturating_add(full_pairs.saturating_mul(6))),
+                rgb.get(r1_base..r1_base.saturating_add(full_pairs.saturating_mul(6))),
+                rp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                gp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                bp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+            ) {
+                for ((((p0, p1), r_slot), g_slot), b_slot) in src0
+                    .chunks_exact(6)
+                    .zip(src1.chunks_exact(6))
+                    .zip(ro.iter_mut())
+                    .zip(go.iter_mut())
+                    .zip(bo.iter_mut())
+                {
+                    if let (&[r00, g00, b00, r01, g01, b01], &[r10, g10, b10, r11, g11, b11]) =
+                        (p0, p1)
+                    {
+                        *r_slot = (lut[usize::from(r00)]
+                            + lut[usize::from(r01)]
+                            + lut[usize::from(r10)]
+                            + lut[usize::from(r11)])
+                            * 0.25;
+                        *g_slot = (lut[usize::from(g00)]
+                            + lut[usize::from(g01)]
+                            + lut[usize::from(g10)]
+                            + lut[usize::from(g11)])
+                            * 0.25;
+                        *b_slot = (lut[usize::from(b00)]
+                            + lut[usize::from(b01)]
+                            + lut[usize::from(b10)]
+                            + lut[usize::from(b11)])
+                            * 0.25;
+                    }
+                }
+            }
+            if full_pairs < out_w {
+                let ox = full_pairs;
+                let x0 = last_x.saturating_mul(3);
                 let i00 = r0_base + x0;
-                let i01 = r0_base + x1;
                 let i10 = r1_base + x0;
-                let i11 = r1_base + x1;
                 let out_idx = out_base + ox;
                 let sample = |base: usize, ch: usize| -> f32 {
-                    rgb.get(base + ch)
-                        .and_then(|&v| lut.get(usize::from(v)))
-                        .copied()
-                        .unwrap_or(0.0)
+                    rgb.get(base + ch).map_or(0.0, |&v| lut[usize::from(v)])
                 };
                 if let Some(slot) = rp.get_mut(out_idx) {
-                    *slot =
-                        (sample(i00, 0) + sample(i01, 0) + sample(i10, 0) + sample(i11, 0)) * 0.25;
+                    let s0 = sample(i00, 0);
+                    let s1 = sample(i10, 0);
+                    *slot = (s0 + s0 + s1 + s1) * 0.25;
                 }
                 if let Some(slot) = gp.get_mut(out_idx) {
-                    *slot =
-                        (sample(i00, 1) + sample(i01, 1) + sample(i10, 1) + sample(i11, 1)) * 0.25;
+                    let s0 = sample(i00, 1);
+                    let s1 = sample(i10, 1);
+                    *slot = (s0 + s0 + s1 + s1) * 0.25;
                 }
                 if let Some(slot) = bp.get_mut(out_idx) {
-                    *slot =
-                        (sample(i00, 2) + sample(i01, 2) + sample(i10, 2) + sample(i11, 2)) * 0.25;
+                    let s0 = sample(i00, 2);
+                    let s1 = sample(i10, 2);
+                    *slot = (s0 + s0 + s1 + s1) * 0.25;
+                }
+            }
+        }
+    });
+    dst
+}
+
+/// Directly box-downscales 8-bit grayscale sRGB into 3 identical scale-1
+/// linear-RGB planes without allocating a 3-channel RGB8 copy.
+#[cfg(feature = "evaluator")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "u8 index into [f32; 256] LUT is statically in bounds"
+)]
+fn downscale_gray8_to_scale1(
+    gray: &[u8],
+    lut: &[f32; 256],
+    in_w: usize,
+    in_h: usize,
+    executor: &dyn BandExecutor,
+) -> [Vec<f32>; 3] {
+    let out_w = pyramid::half(in_w);
+    let out_h = pyramid::half(in_h);
+    let out_len = out_w.saturating_mul(out_h);
+    let mut dst: [Vec<f32>; 3] = [
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+    ];
+    if in_w == 0 || in_h == 0 {
+        return dst;
+    }
+    let last_x = in_w - 1;
+    let last_y = in_h - 1;
+    let band_rows = BAND_ROWS;
+    let band_len = out_w.saturating_mul(band_rows);
+    let [r, g, b] = &mut dst;
+    let bands = mutable_bands(
+        vec![r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+        band_len,
+    );
+    executor.run(bands.len(), &|index| {
+        let Some(mut outs) = bands.take(index) else {
+            return;
+        };
+        if outs.len() != 3 {
+            return;
+        }
+        let bp = outs.pop().unwrap_or(&mut []);
+        let gp = outs.pop().unwrap_or(&mut []);
+        let rp = outs.pop().unwrap_or(&mut []);
+        let oy0 = index.saturating_mul(band_rows);
+        let rows = rp.len() / out_w.max(1);
+        let full_pairs = in_w / 2;
+        for local_y in 0..rows {
+            let oy = oy0 + local_y;
+            let y0 = (oy * 2).min(last_y);
+            let y1 = (oy * 2 + 1).min(last_y);
+            let r0_base = y0.saturating_mul(in_w);
+            let r1_base = y1.saturating_mul(in_w);
+            let out_base = local_y.saturating_mul(out_w);
+            if let (Some(src0), Some(src1), Some(ro), Some(go), Some(bo)) = (
+                gray.get(r0_base..r0_base.saturating_add(full_pairs.saturating_mul(2))),
+                gray.get(r1_base..r1_base.saturating_add(full_pairs.saturating_mul(2))),
+                rp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                gp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                bp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+            ) {
+                for ((((p0, p1), r_slot), g_slot), b_slot) in src0
+                    .chunks_exact(2)
+                    .zip(src1.chunks_exact(2))
+                    .zip(ro.iter_mut())
+                    .zip(go.iter_mut())
+                    .zip(bo.iter_mut())
+                {
+                    if let (&[v00, v01], &[v10, v11]) = (p0, p1) {
+                        let v = (lut[usize::from(v00)]
+                            + lut[usize::from(v01)]
+                            + lut[usize::from(v10)]
+                            + lut[usize::from(v11)])
+                            * 0.25;
+                        *r_slot = v;
+                        *g_slot = v;
+                        *b_slot = v;
+                    }
+                }
+            }
+            if full_pairs < out_w {
+                let out_idx = out_base + full_pairs;
+                let s0 = gray
+                    .get(r0_base + last_x)
+                    .map_or(0.0, |&v| lut[usize::from(v)]);
+                let s1 = gray
+                    .get(r1_base + last_x)
+                    .map_or(0.0, |&v| lut[usize::from(v)]);
+                let v = (s0 + s0 + s1 + s1) * 0.25;
+                if let Some(slot) = rp.get_mut(out_idx) {
+                    *slot = v;
+                }
+                if let Some(slot) = gp.get_mut(out_idx) {
+                    *slot = v;
+                }
+                if let Some(slot) = bp.get_mut(out_idx) {
+                    *slot = v;
                 }
             }
         }

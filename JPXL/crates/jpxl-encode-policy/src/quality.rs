@@ -396,10 +396,10 @@ impl QualityBudget {
         match preset {
             RateSearchPreset::Fast => Self {
                 pixel_probes: 3,
-                exact_prices: 2,
+                exact_prices: 1,
                 structural_builds: 2,
                 policy_trials: 0,
-                reserve: 0.06,
+                reserve: 0.085,
                 reducer: None,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -1327,9 +1327,9 @@ impl Navigator<'_, '_, '_, '_, '_> {
         self.probes.retain(|p| p.canonical);
     }
 
-    /// Keeps the pixel plans of the two coarsest feasible probes only; every
-    /// other probe's pixels are dropped so a large frame holds at most two
-    /// coefficient payloads besides the one being planned.
+    /// Keeps the pixel plans of the coarsest feasible probes only (`1` on
+    /// large frames or single-finalist budgets, at most `2` otherwise); every
+    /// other probe's pixels are dropped so peak memory stays bounded.
     fn retain_finalist_pixels(&mut self) {
         let mut feasible: Vec<(u32, usize)> = self
             .probes
@@ -1339,7 +1339,12 @@ impl Navigator<'_, '_, '_, '_, '_> {
             .map(|(i, p)| (p.rung.get(), i))
             .collect();
         feasible.sort_unstable();
-        let keep: Vec<usize> = feasible.iter().take(2).map(|&(_, i)| i).collect();
+        let keep_limit = if self.ctx.frame_pixels() >= 1_000_000 || self.budget.exact_prices <= 1 {
+            1
+        } else {
+            2
+        };
+        let keep: Vec<usize> = feasible.iter().take(keep_limit).map(|&(_, i)| i).collect();
         for (i, probe) in self.probes.iter_mut().enumerate() {
             if !keep.contains(&i) {
                 probe.pixels = None;
@@ -1545,7 +1550,12 @@ impl Navigator<'_, '_, '_, '_, '_> {
     /// Tighter cap for unbracketed one-shot acceptance so low targets (`q30..50`)
     /// do not stop blind when Probe 1 overshoots by 4–8 points.
     fn one_shot_band(&self) -> f64 {
-        self.band().min(2.5)
+        let cap = if self.request.rate_preset == RateSearchPreset::Fast {
+            3.5
+        } else {
+            2.5
+        };
+        self.band().min(cap)
     }
 
     /// Whether a canonical probe is feasible inside the accept band — the
@@ -1591,11 +1601,12 @@ impl Navigator<'_, '_, '_, '_, '_> {
             return Ok(false);
         };
         let aim = aim_score_for(self.threshold(), self.budget.reserve);
-        let implied_move = (loss(first.1) / loss(aim)).ln().abs() / PRIOR_LOSS_EXPONENT;
+        let beta0 = self.prior_beta.unwrap_or(PRIOR_LOSS_EXPONENT);
+        let implied_move = (loss(first.1) / loss(aim)).ln().abs() / beta0;
         if implied_move > CORRECTED_STOP_MOVE_GATE || !self.pixel_budget_left() {
             return Ok(false);
         }
-        let second_rung = self.corrected_aim(first, PRIOR_LOSS_EXPONENT);
+        let second_rung = self.corrected_aim(first, beta0);
         if self.already_probed(second_rung) {
             return Ok(false);
         }
@@ -1934,11 +1945,26 @@ fn solve_baseline(
     let mut saturated = false;
     let mut rescued = false;
     let anchor_rung = nav.anchor_rung.unwrap_or(predicted);
-    let max_finalists = budget.exact_prices.clamp(1, 2);
     let mut ordered: Vec<usize> = (0..nav.probes.len())
         .filter(|&i| nav.probes.get(i).is_some_and(|p| p.feasible))
         .collect();
     ordered.sort_by_key(|&i| nav.probes.get(i).map_or(Rung::TOP, |p| p.rung));
+    // Skip redundant 2nd exact emission when the 2nd coarsest feasible probe is
+    // more than 2% finer in effective scale than the coarsest feasible probe
+    // (a much finer rung virtually never encodes smaller than a coarser one).
+    let max_finalists = if budget.exact_prices <= 1 {
+        1u32
+    } else if ordered.len() >= 2
+        && let (Some(p0), Some(p1)) = (
+            ordered.first().and_then(|&i| nav.probes.get(i)),
+            ordered.get(1).and_then(|&i| nav.probes.get(i)),
+        )
+        && effective_scale(p1.rung) > effective_scale(p0.rung).saturating_mul(102) / 100
+    {
+        1u32
+    } else {
+        budget.exact_prices.clamp(1, 2)
+    };
     ordered.truncate(usize::try_from(max_finalists).unwrap_or(1));
 
     let mut under_target = false;
@@ -2021,13 +2047,11 @@ fn solve_baseline(
         let (pixels, geometry) = match retained {
             Some(planned) => planned,
             None => {
-                let reuse = match (&nav.anchor, structure, nav.anchor_reuse_cfl) {
-                    (Some(anchor), StructureSource::Reused, true) => {
-                        AnchorReuse::CoverAndCfl(anchor)
-                    }
-                    (Some(anchor), StructureSource::Reused, false) => {
-                        AnchorReuse::CoverOnly(anchor)
-                    }
+                let can_reuse_anchor = structure == StructureSource::Reused
+                    || (structure == StructureSource::Fresh && rung == anchor_rung);
+                let reuse = match (&nav.anchor, can_reuse_anchor, nav.anchor_reuse_cfl) {
+                    (Some(anchor), true, true) => AnchorReuse::CoverAndCfl(anchor),
+                    (Some(anchor), true, false) => AnchorReuse::CoverOnly(anchor),
                     _ => AnchorReuse::None,
                 };
                 nav.local.work.pixel_plans = nav.local.work.pixel_plans.saturating_add(1);
@@ -2611,8 +2635,13 @@ fn search_frame_perceptual_inner(
                 let wide = p.interval_low.get() > 0
                     && (f64::from(p.interval_high.get()) / f64::from(p.interval_low.get())).ln()
                         >= SURROGATE_INTERVAL_WIDTH_GATE;
+                let seed = if preset != RateSearchPreset::Quality {
+                    p.candidate_rung
+                } else {
+                    p.median_rung
+                };
                 (
-                    p.median_rung,
+                    seed,
                     Some(p.local_loss_exponent),
                     false,
                     cfg!(feature = "surrogate-navigation")
@@ -2627,7 +2656,14 @@ fn search_frame_perceptual_inner(
             // trace the legacy ladder-ceiling start cost each 12 MP photo two
             // expansion probes the median would have skipped.
             #[cfg(feature = "flagged-median-start")]
-            Some(p) if p.large_frame_only_ood => (p.median_rung, None, false, false),
+            Some(p) if p.large_frame_only_ood => {
+                let seed = if preset != RateSearchPreset::Quality {
+                    p.candidate_rung
+                } else {
+                    p.median_rung
+                };
+                (seed, Some(p.local_loss_exponent), false, false)
+            }
             // Out of distribution: keep the legacy predictor's start, all
             // canonical.
             _ => (predicted, None, false, false),
