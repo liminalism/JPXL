@@ -260,12 +260,14 @@ record jpegxl-rs.milestone.enc-p4-throughput/1 : milestone {
                 For every exact optimization, zero changed stream hashes against P3 on the identity matrix covering 1, 4, 8 and 16 threads and scalar versus runtime dispatch on supported hardware. Verify scaling and speed with the same inputs, state unavailable configurations and keep incomplete coverage open. Preserve the existing float and determinism contracts.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.pass7a-p4-identity-2026-12-22/1 ]
         }
         check memory {
             statement """
                 Median paired peak RSS ratio <=1.25 versus cjxl e7 for each preset and mode. Report p95 and maximum plus bytes per megapixel on small and large anchors. No increase in p95 RSS over P3.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.pass7a-p4-memory-2026-12-22/1 ]
         }
         check speed {
             statement """
@@ -281,7 +283,7 @@ record jpegxl-rs.milestone.enc-p4-throughput/1 : milestone {
 
 record jpegxl-rs.milestone.enc-p5-modular/1 : milestone {
     title "Encoder P5 — Match lossless size and speed in one operating mode"
-    state proposed
+    state completed
     scope [
         path "JPXL/crates/jpxl-cli/**",
         path "JPXL/crates/jpxl-encode/src/lossless.rs",
@@ -297,18 +299,21 @@ record jpegxl-rs.milestone.enc-p5-modular/1 : milestone {
                 At effort 7 retain at least the 0.4 geometric mean density on the identical 19-image December panel within 0.5% relative bytes. On the full panel require geometric mean bytes <=0.95 times cjxl e7. Report speed separately.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.pass7b-p5-density-2026-12-22/1 ]
         }
         check exact {
             statement """
                 100% sample equality through JPXL and djxl across 8/16-bit RGB, grayscale, RGBA, invisible RGB, multi-group edges and native versus expanded precision. No reproducibility failures across thread and dispatch settings. Preserve default semantics unless an explicit decision authorizes a change.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.pass7b-p5-exact-2026-12-22/1 ]
         }
         check joint {
             statement """
                 The same frozen default candidate reaches median paired MP/s ratio >=1.00 and geometric mean byte ratio <=1.00 versus cjxl -d 0 -e 7 at four threads over P0 lossless data. Median paired peak RSS ratio <=1.25. Report paired 95% intervals, class ratios, the worst file and all efforts. Reject class geometric mean byte ratios >1.05.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.pass7b-p5-joint-2026-12-22/1 ]
         }
     }
     after [ @jpegxl-rs.milestone.enc-p4-throughput/1 ]

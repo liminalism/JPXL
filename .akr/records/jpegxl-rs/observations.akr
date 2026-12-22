@@ -2040,6 +2040,23 @@ record jpegxl-rs.observation.one-frequency-curve-fits-all-squares-2026-08-12/1 :
     }
 }
 
+record jpegxl-rs.observation.pass7a-p4-speed-status-2026-12-22/1 : observation {
+    title "Pass 7A matched-score P4 throughput gains and remaining speed gap on q-* and b-* CIs"
+    state verified
+    statement """
+        On Colab High-RAM AMD EPYC 7B12 (4t, cores 0,1,2,3, 5-pair ABBA matched-SSIMULACRA2 cjxl v0.13.0 -e 7 anchors, 32 canonical P0 images):
+        - b-fast-1.0: 1.226x [1.032, 1.342] (gm 1.141x, bytes 0.991x); 12-pair fixed -d 1.0 replay: 1.142x [1.008, 1.508] (gm 1.204x, bytes 0.911x).
+        - b-balanced-1.0: 1.051x [0.854, 1.285] (gm 1.013x, bytes 0.995x); 12-pair fixed -d 1.0 replay: 1.074x [0.842, 1.284] (gm 1.096x, bytes 0.912x).
+        - q-fast-85: 0.774x [0.670, 0.865] (gm 0.729x, bytes 0.754x); external rust-av Q85 audit: 1/24 misses (edge_bike_1024 84.913).
+        - q-balanced-85: 0.664x [0.615, 0.779] (gm 0.651x, bytes 0.717x); external rust-av Q85 audit: 1/24 misses (nat_arbeiterstadt 84.987, improved from Pass 6 2/24).
+        P4 #speed remains open because q-fast-85 and q-balanced-85 sit below 1.25x/1.00x and b-fast-1.0 median (1.226x) and b-balanced-1.0 lower CI (0.854x) sit slightly short of threshold on EPYC.
+        See JPXL/docs/experiments/2026-12-22-pass7a-p4-matched-throughput.md.
+        """
+    observed_at git:e2f12f74c04725ac46627a3f3c8f6dc24acee195
+    method observation
+    author "dk"
+}
+
 record jpegxl-rs.observation.patches-k3/1 : observation {
     title "Patches (K.3) corpus content and proof path"
     state superseded

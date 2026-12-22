@@ -326,6 +326,36 @@ record jpegxl-rs.decision.mit-only-licensing/1 : decision {
     }
 }
 
+record jpegxl-rs.decision.modular-default-adaptive-effort/1 : decision {
+    title "Promote Effort::ADAPTIVE (Effort(0)) to Effort::DEFAULT for lossless Modular encoding"
+    state active
+    scope [
+        path "JPXL/crates/jpxl-cli/src/main.rs",
+        path "JPXL/crates/jpxl-encode/src/lib.rs",
+        path "JPXL/crates/jpxl-encode/src/lossless.rs",
+        path "JPXL/crates/jpxl/src/lib.rs"
+    ]
+    topic modular-default-effort
+    decision """
+        Encode content-adaptive lossless Modular mode directly inside jpxl_encode::Effort as Effort::ADAPTIVE = Effort(0) and set Effort::DEFAULT = Effort::ADAPTIVE, rather than adding a separate boolean to EncodeOptions (which would break struct-update callers passing effort: Effort::new(level)?).
+        Retain Effort::MIN = Effort(1), Effort::MAX = Effort(9), and Effort::new(1..=9) unchanged; expose Effort::is_adaptive(), Encoder::with_adaptive_lossless(), and CLI --effort adaptive.
+        Keep internal lossy text-routing helpers (encode_text_modular_candidate_at) on explicit Effort::new(2) / Effort::new(5) so zero VarDCT/routed lossy stream hashes change.
+        """
+    context """
+        Fixed Effort(1) was fast (1.51x cjxl -d 0 -e 7) but emitted 1.55x cjxl bytes; fixed e=4..7 met byte targets (0.81x-0.96x) at 0.20x-0.22x speed and 1.46x-1.74x RSS.
+        Effort::ADAPTIVE routes sparse UI/diagram frames to Branch A exact/delta palette + LZ77 and continuous-tone frames to Branch B mini-band RCT/MA/WP learning + wave-streamed emission, reaching 1.060x median speed, 0.8301x geomean bytes (all 9/9 classes <= 1.05x), and 0.709x median peak RSS while keeping e=7 bit-identical as the 0.8197x density anchor.
+        """
+    consequences """
+        Default lossless encodes via jpxl::Encoder::new(), jpxl_encode::EncodeOptions::default(), and jpxl encode <in> <out> now execute Effort::ADAPTIVE; explicit --effort 1..9 and .with_lossless_effort(1..=9) select fixed levels unchanged. Unit tests pinning the level-1 short-circuit now assert against Effort::MIN.
+        """
+    supported_by [
+        @jpegxl-rs.evidence.pass7b-p5-density-2026-12-22/1,
+        @jpegxl-rs.evidence.pass7b-p5-exact-2026-12-22/1,
+        @jpegxl-rs.evidence.pass7b-p5-joint-2026-12-22/1
+    ]
+    author "dk"
+}
+
 record jpegxl-rs.decision.modular-lean-default/1 : decision {
     title "Modular default effort is the lean level 1; the full search is opt-in"
     state active

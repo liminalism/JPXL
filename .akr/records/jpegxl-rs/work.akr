@@ -7206,6 +7206,7 @@ record jpegxl-rs.work.enc-p5-effort/1 : work {
                 For every effort and class report geometric mean bytes, paired throughput, RSS and exactness. Compare at least one content-aware alternative to the strongest fixed setting and record choice frequency, overhead and worst regression.
                 """
             method observation
+            verified_by [ @jpegxl-rs.evidence.pass7b-p5-joint-2026-12-22/1 ]
         }
     }
     after [ @jpegxl-rs.milestone.enc-p4-throughput/1 ]

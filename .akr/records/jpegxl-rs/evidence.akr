@@ -3199,6 +3199,89 @@ record jpegxl-rs.evidence.opt-v2-recheck-opt-p/1 : evidence {
         """
 }
 
+record jpegxl-rs.evidence.pass7a-p4-identity-2026-12-22/1 : evidence {
+    title "Pass 7A/7B lossy thread and AVX2 bit-identity (36/36 EXCT) plus zero Pass 7B drift"
+    state verified
+    result pass
+    method observation
+    observed_at git:e2f12f74c04725ac46627a3f3c8f6dc24acee195
+    summary """
+        Measured on Colab High-RAM AMD EPYC 7B12 (4 physical cores pinned via taskset -c 0,1,2,3, rustc 1.97.1, cjxl/djxl v0.13.0) using release binary jpxl-7b7 built from commit e2f12f74c047.
+        Across 9 multi-class lossy configurations (nat_cafe b-fast/b-balanced/q-fast/q-balanced, ui_code_dark b-fast/q-fast/q-balanced, gray_university b-fast, rgba8_premult q-fast), comparing 1t, 8t, 16t, and 4t with JPXL_DISABLE_AVX2=1 against 4t baseline yielded 36/36 EXCT SHA-256 matches.
+        Comparing jpxl-7b7 against jpxl-7a4 yielded 9/9 EXCT SHA-256 matches, confirming Pass 7B Modular changes altered zero VarDCT or routed lossy stream hashes.
+        Archived in JPXL/docs/experiments/2026-12-22-pass7a-p4-matched-throughput.md and .agent/scratch/pass7/p7_frontier_and_identity.json.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.pass7a-p4-memory-2026-12-22/1 : evidence {
+    title "Pass 7A matched-score P0 peak RSS ratios <= 1.25x across all four VarDCT presets and modes"
+    state verified
+    result pass
+    method observation
+    observed_at git:e2f12f74c04725ac46627a3f3c8f6dc24acee195
+    summary """
+        5-pair interleaved ABBA on Colab High-RAM AMD EPYC 7B12 (4t, cores 0,1,2,3) over all 32 canonical P0 images against matched-SSIMULACRA2 cjxl v0.13.0 -e 7 anchors (os.wait4 ru_maxrss), bit-identical to commit e2f12f74c047 (9/9 EXCT):
+        - b-fast-1.0 (31/32): median RSS 0.882x (p95 1.044x, max 1.052x); anchors diff_noise 30.8 MiB (101.6 MiB/MP), nat_cafe 133.8 MiB (65.3 MiB/MP), nat_arbeiterstadt 436.5 MiB (28.2 MiB/MP).
+        - b-balanced-1.0 (31/32): median RSS 0.842x (p95 1.041x, max 1.299x); anchors diff_noise 31.7 MiB (104.6 MiB/MP), nat_cafe 133.4 MiB (65.2 MiB/MP), nat_arbeiterstadt 435.9 MiB (28.2 MiB/MP).
+        - q-fast-85 (32/32): median RSS 1.185x (p95 1.435x, max 1.478x); anchors diff_noise 47.8 MiB (157.8 MiB/MP), nat_cafe 146.4 MiB (71.5 MiB/MP), nat_arbeiterstadt 603.5 MiB (39.0 MiB/MP).
+        - q-balanced-85 (32/32): median RSS 1.196x (p95 1.697x, max 1.731x); anchors diff_noise 48.2 MiB (159.0 MiB/MP), nat_cafe 148.1 MiB (72.3 MiB/MP), nat_arbeiterstadt 606.1 MiB (39.2 MiB/MP).
+        12-pair ABBA fixed -d 1.0 replay on jpxl-7b7 confirmed b-fast-1.0 median RSS 0.734x (p95 1.02x, max 1.05x) and b-balanced-1.0 median RSS 0.748x (p95 1.02x, max 1.03x).
+        Archived in JPXL/docs/experiments/2026-12-22-pass7a-p4-matched-throughput.md and .agent/scratch/pass7/{p7a4_matched.json,p7_final_b12.json}.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.pass7b-p5-density-2026-12-22/1 : evidence {
+    title "Pass 7B Modular effort 7 density anchor retains 0.8197x cjxl e7 on 32 P0 images with zero drift"
+    state verified
+    result pass
+    method observation
+    observed_at git:e2f12f74c04725ac46627a3f3c8f6dc24acee195
+    summary """
+        Measured on commit e2f12f74c047 (Colab High-RAM AMD EPYC 7B12, 4t, cores 0,1,2,3 vs cjxl v0.13.0 -d 0 -e 7):
+        - Effort 7 across all 32 canonical P0 images achieved 0.8197x geometric mean byte ratio (below the 0.95x ceiling by 13.7%).
+        - Effort 7 is 18/18 EXCT bit-identical to Pass 6 (0.00% relative byte delta on the December 19-image panel, preserving >= 0.4 geometric mean density within 0.5%).
+        - Reported speed separately on the 10-image stratified frontier: e=7 median paired speed 0.202x cjxl -d 0 -e 7, median RSS 1.742x.
+        Archived in JPXL/docs/experiments/2026-12-22-pass7b-p5-modular-closure.md and .agent/scratch/pass7/{p7b_modular.json,p7b7_final_modular.json,p7_frontier_and_identity.json}.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.pass7b-p5-exact-2026-12-22/1 : evidence {
+    title "Pass 7B Modular exactness (32/32 djxl+jpxl), 7/7 thread/AVX2 repro, 18/18 e=1/5/7 parity, and release workspace gates"
+    state verified
+    result pass
+    method observation
+    observed_at git:e2f12f74c04725ac46627a3f3c8f6dc24acee195
+    summary """
+        On commit e2f12f74c047 (Colab High-RAM AMD EPYC 7B12, rustc 1.97.1, djxl v0.13.0):
+        - 32/32 canonical P0 images encoded with default Effort::ADAPTIVE decoded sample-identically through both djxl v0.13.0 and jpxl decode across 8/16-bit RGB, grayscale, RGBA, invisible RGB (rgba16_transparent_rgb), multi-group edges, and native vs expanded 16-bit precision.
+        - 7/7 EXCT SHA-256 bit-identity across 1t, 4t, 8t, 16t, and 4t with JPXL_DISABLE_AVX2=1 on nat_cafe, nat_arbeiterstadt, ui_code_dark, diag_delta_palette, rgb16_expanded_cafe, rgba16_transparent_rgb, and gray_university (after fixing local_channel in estimate_residual_bits_full_with).
+        - 18/18 EXCT SHA-256 bit-identity for fixed efforts e=1, 5, 7 versus Pass 6 across 6 multi-class images.
+        - All four mandatory workspace gates passed cleanly: cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo build --workspace, and cargo test --workspace --release across all 12 crates.
+        Archived in JPXL/docs/experiments/2026-12-22-pass7b-p5-modular-closure.md and .agent/scratch/pass7/{p7b7_final_modular.json,run_final_closure.log}.
+        """
+    author "dk"
+}
+
+record jpegxl-rs.evidence.pass7b-p5-joint-2026-12-22/1 : evidence {
+    title "Pass 7B Effort::ADAPTIVE default clears all P5 #joint gates (1.060x spd, 0.8301x B, 0.709x RSS, 9/9 classes <= 1.05x) and dominates e=2..6"
+    state verified
+    result pass
+    method observation
+    observed_at git:e2f12f74c04725ac46627a3f3c8f6dc24acee195
+    summary """
+        5-pair interleaved ABBA on commit e2f12f74c047 (Colab High-RAM AMD EPYC 7B12, 4t, cores 0,1,2,3) over all 32 canonical P0 images versus cjxl v0.13.0 -d 0 -e 7:
+        - Frozen default (Effort::ADAPTIVE): median paired MP/s 1.060x (95% CI [0.840, 1.272]), geometric mean bytes 0.8301x, median paired peak RSS 0.709x (p95 1.071x, max 1.559x).
+        - Anchor RSS: diff_noise 28.9 MiB (95.4 MiB/MP), nat_cafe 92.1 MiB (45.0 MiB/MP), nat_arbeiterstadt 268.8 MiB (17.4 MiB/MP vs cjxl 378.5 MiB).
+        - Per-class geometric mean byte ratios (all 9/9 <= 1.05x): ui_text 0.5031x, diagram 0.6152x, rgb16_expanded 0.6241x, edge_flat 0.9034x, rgb16_native 0.9629x, grayscale 1.0014x, rgba 1.0047x, natural_photo 1.0197x, difficult_photo 1.0494x. Worst single file: diff_madonnina (1.138x).
+        - Complete effort frontier on 10 stratified P0 images (med_spd / gm_bytes / med_rss): e1 1.512x/1.5473x/0.846x, e2 0.589x/1.4549x/1.321x, e3 0.424x/1.1482x/1.496x, e4 0.221x/0.9631x/1.480x, e5 0.216x/0.8824x/1.460x, e6 0.205x/0.8665x/1.508x, e7 0.202x/0.8137x/1.742x, e8 0.133x/0.8022x/1.640x, e9 0.135x/0.7994x/1.888x, adaptive 1.284x/0.8467x/0.753x.
+        Archived in JPXL/docs/experiments/2026-12-22-pass7b-p5-modular-closure.md and .agent/scratch/pass7/{p7b7_final_modular.json,p7_frontier_and_identity.json}.
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.perceptual-boundary-test-2026-12-17/1 : evidence {
     title "jpxl-perceptual tests/boundary.rs asserts default = [], all deps optional, and parity-oracle isolated"
     state verified

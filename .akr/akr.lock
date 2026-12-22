@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:bb046d34671e53a8158af1789bfe71f76806f4c4b9011a312d3c4d03eee4072d"
+    source_graph "sha256:cd0d916c681d202b3eb8cc1401d834626aae895920f5c13fd22e190386ffdcd1"
 }
 
 source ".akr/project.akr" {
@@ -24,23 +24,23 @@ source ".akr/records/jpegxl-rs/constraints.akr" {
 }
 
 source ".akr/records/jpegxl-rs/decisions.akr" {
-    hash "sha256:1186f29ffc109da327bd9e23a034c412dca131a1634902bd46ff2fc8757e2f7f"
-    records 37
+    hash "sha256:96e4744e2288d1f8fd023061090d0bcac2e7a74ff8b1accde3fa19b6d153a992"
+    records 38
 }
 
 source ".akr/records/jpegxl-rs/evidence.akr" {
-    hash "sha256:c7c62a6cbf5113cb6e3d90a9b55e791b8524da9fca3c50577a9e9b5482581e2d"
-    records 784
+    hash "sha256:a5f6239f03b8978d8f731c0bb3c34b1cac53ffbaaba6a2a63179aeaaeda8f321"
+    records 789
 }
 
 source ".akr/records/jpegxl-rs/milestones.akr" {
-    hash "sha256:4ab1fb70beba38079c51bc09384902d2caaabd94b45f2f797e16656b80bc5525"
+    hash "sha256:c2f8bc047e0932702f13dc3b0abfcf46c8b22c4b74cc1bb4310c096049a5056a"
     records 27
 }
 
 source ".akr/records/jpegxl-rs/observations.akr" {
-    hash "sha256:847644fe5fff165d39930dcdd046122b32324dbdaee4a145a7849f4a7c4e5485"
-    records 168
+    hash "sha256:393b78c2243ec5970a5c8424af702125970109ee2b6942a7e3707ce1200bac14"
+    records 169
 }
 
 source ".akr/records/jpegxl-rs/papercuts.akr" {
@@ -69,7 +69,7 @@ source ".akr/records/jpegxl-rs/tracks.akr" {
 }
 
 source ".akr/records/jpegxl-rs/work.akr" {
-    hash "sha256:4e00b7db9c80bd470174d02ba802257279500dcca010e32d7a2c085815100e24"
+    hash "sha256:88e7c32402a82943d65c3da1e3a5d4fb0d44d9fe1f067cc62cdce075ddf00b24"
     records 249
 }
 
@@ -5637,6 +5637,11 @@ seal @jpegxl-rs.decision.mit-only-licensing/1 {
     hash "sha256:1a87c47700b94fdfaffade59da326c4eefeaae720d91a3f9080f238fa5134969"
 }
 
+seal @jpegxl-rs.decision.modular-default-adaptive-effort/1 {
+    state active
+    hash "sha256:7a99d6dd7ea57f28c3263dc01e186f41604010f04e57c1293068d09e5b566792"
+}
+
 seal @jpegxl-rs.decision.modular-lean-default/1 {
     state active
     hash "sha256:0b4e46003458674d0b4033eaec7a7fe16ac4c7d572c4b26eedb9da50a90cafc3"
@@ -6880,6 +6885,31 @@ seal @jpegxl-rs.evidence.opt-v2-rate-probe-multiplicity/1 {
 seal @jpegxl-rs.evidence.opt-v2-recheck-opt-p/1 {
     state verified
     hash "sha256:3ac127458060a0e9fee688fe93e9e943f182986946576b969ba6bf933dd6c29e"
+}
+
+seal @jpegxl-rs.evidence.pass7a-p4-identity-2026-12-22/1 {
+    state verified
+    hash "sha256:6380cce25329390a014df7c832996e611aa4579c4e19a232b7ea693af69dc37a"
+}
+
+seal @jpegxl-rs.evidence.pass7a-p4-memory-2026-12-22/1 {
+    state verified
+    hash "sha256:238f45ddd092d899b05ddd69d19960a2b335ddba9f70860d7a290d9cc8d50df2"
+}
+
+seal @jpegxl-rs.evidence.pass7b-p5-density-2026-12-22/1 {
+    state verified
+    hash "sha256:a280f3c180e20b35e4fa071fac05d3697971491f66e0c0dd2e66bc787e461994"
+}
+
+seal @jpegxl-rs.evidence.pass7b-p5-exact-2026-12-22/1 {
+    state verified
+    hash "sha256:05bdd694918ed67534a675151f0c406a1885e8c133d5537eaf183d076ba5bd4c"
+}
+
+seal @jpegxl-rs.evidence.pass7b-p5-joint-2026-12-22/1 {
+    state verified
+    hash "sha256:a8265b92ea21f5aedabcec504e5bea85ff252315f5e00f50785fdbd7efe54c1c"
 }
 
 seal @jpegxl-rs.evidence.perceptual-boundary-test-2026-12-17/1 {
@@ -9637,6 +9667,11 @@ seal @jpegxl-rs.milestone.enc-p3-compression/1 {
     hash "sha256:99a5f0f6b9684158e3119dd9c1d46b33246c3086939bbf11edfbee732d620cdf"
 }
 
+seal @jpegxl-rs.milestone.enc-p5-modular/1 {
+    state completed
+    hash "sha256:264c2698e83062171d61903820e0dcc461951153f5c734689251f4d348c2b7c0"
+}
+
 seal @jpegxl-rs.milestone.experiments-as-observations/1 {
     state completed
     hash "sha256:746e8eead0bd4662d565fdd526da45b5d9e0552817592cb40d9d94a1940be7a3"
@@ -10180,6 +10215,11 @@ seal @jpegxl-rs.observation.noise-xorshift/2 {
 seal @jpegxl-rs.observation.one-frequency-curve-fits-all-squares-2026-08-12/1 {
     state verified
     hash "sha256:d211a88682affea7390b52ce5976c21cbf6fa3f6319f1543bdebbbb01455ea7c"
+}
+
+seal @jpegxl-rs.observation.pass7a-p4-speed-status-2026-12-22/1 {
+    state verified
+    hash "sha256:2c81b1991fd4b849b3a931edf707162f9457337beff1f2cead4d3c0eeca3ce03"
 }
 
 seal @jpegxl-rs.observation.patches-k3/1 {
