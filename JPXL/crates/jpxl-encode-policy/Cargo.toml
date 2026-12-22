@@ -33,6 +33,7 @@ default = [
     "flagged-median-start",
     "reserve-coupled-band",
     "case-predictor",
+    "s8-cover-prune",
 ]
 parallel = ["jpxl-encode/parallel"]
 # Leaf SIMD for HF quantize choose (and transitive DCT/Gaborish).

@@ -68,6 +68,22 @@ impl BitWriter {
         self.store
     }
 
+    /// Advances a counting writer by `bits` without storing payload.
+    ///
+    /// No-op when `self.stores_bytes()` is true (debug-asserted). Used by
+    /// entropy streams that can compute their exact bit length directly in a
+    /// single allocation-free pass when only sizing is needed.
+    #[inline]
+    pub fn advance_counting_bits(&mut self, bits: u64) {
+        debug_assert!(
+            !self.store,
+            "advance_counting_bits requires a counting writer"
+        );
+        if !self.store {
+            self.bit_len = self.bit_len.saturating_add(bits);
+        }
+    }
+
     /// Creates an empty writer with room for at least `bit_capacity` bits.
     #[must_use]
     pub fn with_capacity_bits(bit_capacity: u64) -> Self {

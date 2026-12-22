@@ -695,7 +695,7 @@ fn build_pixel_plan(
     let transform_frame: &PreparedFrame = if let Some(tf) = transform_override {
         tf
     } else if request.restoration.gaborish {
-        precond_frame = prepare_gaborish_frame(frame)?;
+        precond_frame = prepare_gaborish_frame_with(frame, executor)?;
         &precond_frame
     } else {
         frame
@@ -2859,16 +2859,20 @@ impl HfQuantizers {
 ///
 /// Analysis stays on the caller's `frame`; this clone is only for DCT,
 /// cover search, CfL, and quantization.
-pub(crate) fn prepare_gaborish_frame(frame: &PreparedFrame) -> Result<PreparedFrame> {
+pub(crate) fn prepare_gaborish_frame_with(
+    frame: &PreparedFrame,
+    executor: Option<&jpxl_encode::EncodeExecutor>,
+) -> Result<PreparedFrame> {
     let width = usize::try_from(frame.width()).unwrap_or(0);
     let height = usize::try_from(frame.height()).unwrap_or(0);
     // API order is (Y, X, B); PreparedFrame stores X, Y, B.
-    let (y, x, b) = jpxl_encode::vardct::gaborish::precondition_xyb_planes(
+    let (y, x, b) = jpxl_encode::vardct::gaborish::precondition_xyb_planes_with(
         frame.xyb().y.samples(),
         frame.xyb().x.samples(),
         frame.xyb().b.samples(),
         width,
         height,
+        executor,
     );
     frame.replace_xyb(x, y, b)
 }
@@ -3706,14 +3710,14 @@ pub fn transform_feature_summary(
     frame: &PreparedFrame,
     request: &EncodeRequest,
 ) -> Result<quality_features::TransformFeatureSummary> {
+    let executor = request.resources.executor();
     let transform_owned = if request.restoration.gaborish {
-        Some(prepare_gaborish_frame(frame)?)
+        Some(prepare_gaborish_frame_with(frame, Some(&executor))?)
     } else {
         None
     };
     let transform_frame = transform_owned.as_ref().unwrap_or(frame);
     let mut cache = CandidateForwardCache::new();
-    let executor = request.resources.executor();
     quality_transform_summary(transform_frame, request, &mut cache, Some(&executor))
 }
 

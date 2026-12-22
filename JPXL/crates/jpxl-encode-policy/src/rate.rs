@@ -1060,7 +1060,7 @@ pub fn sweep_frame_rate(
     executor: &jpxl_encode::EncodeExecutor,
 ) -> Result<Vec<RateLadderPoint>> {
     let transform_owned = if request.restoration.gaborish {
-        Some(crate::prepare_gaborish_frame(frame)?)
+        Some(crate::prepare_gaborish_frame_with(frame, Some(executor))?)
     } else {
         None
     };
@@ -1179,7 +1179,7 @@ pub fn search_frame_with_executor(
     // request boundary so every anchored probe and its bounded rescue share
     // the same transform frame instead of paying twice.
     let transform_owned = if request.restoration.gaborish {
-        Some(crate::prepare_gaborish_frame(frame)?)
+        Some(crate::prepare_gaborish_frame_with(frame, Some(executor))?)
     } else {
         None
     };
@@ -2012,7 +2012,32 @@ fn search_frame_two_anchor(
         let mut previous = (finalist_quantizer.rung, finalist_bytes);
         let mut last: Option<(Rung, u64)> = None;
         let mut selected = None;
-        for attempt in 0..MAX_ANCHOR_CORRECTIONS {
+        // Allow one extra cheap reused-anchor polish step when attempt 0
+        // already landed within ±15% of target (e.g. barely overshooting by a
+        // few hundred bytes on `nat_cafe` or `diff_noise`), avoiding an
+        // unnecessary fresh cover+CfL structural rebuild while keeping
+        // far-away stale anchors on the fresh-rescue path.
+        let max_trace_prices = MAX_BOUNDED_EXACT_PRICES.min(
+            usize::try_from(request.budget.rate.max_prices)
+                .unwrap_or(MAX_BOUNDED_EXACT_PRICES)
+                .max(1),
+        );
+        let max_attempts = MAX_ANCHOR_CORRECTIONS.saturating_add(1);
+        for attempt in 0..max_attempts {
+            if attempt >= MAX_ANCHOR_CORRECTIONS {
+                let close_to_target = previous.1.abs_diff(target_bytes).saturating_mul(100)
+                    <= target_bytes.saturating_mul(15);
+                let has_exact_bracket = last.is_some_and(|(_, lb)| {
+                    (lb <= target_bytes) != (previous.1 <= target_bytes)
+                        && lb.abs_diff(target_bytes).saturating_mul(100)
+                            <= target_bytes.saturating_mul(40)
+                });
+                if !(close_to_target || has_exact_bracket)
+                    || trace.len().saturating_add(1) >= max_trace_prices
+                {
+                    break;
+                }
+            }
             let correction_rung = match last {
                 None => {
                     // Prefer the local secant slope between `previous` (the
@@ -2060,7 +2085,7 @@ fn search_frame_two_anchor(
                     })
                 }
                 Some(exact) => {
-                    two_anchor_correction_rung(exact, previous, exact, correction_target)
+                    two_anchor_correction_rung(exact, previous, previous, correction_target)
                 }
             };
             let Some(correction_rung) = correction_rung else {
@@ -2073,11 +2098,12 @@ fn search_frame_two_anchor(
                 break;
             }
             let correction_quantizer = QuantizerChoice::at(correction_rung, request.quant_lf)?;
-            let correction_entropy = if reuse_entropy_model || refresh_bounded_entropy {
-                EntropySearch::Reuse
-            } else {
-                finalist_entropy
-            };
+            let correction_entropy =
+                if reuse_entropy_model || refresh_bounded_entropy || attempt >= 1 {
+                    EntropySearch::Reuse
+                } else {
+                    finalist_entropy
+                };
             let correction_plan = prepared.plan_anchor(
                 correction_quantizer,
                 true,

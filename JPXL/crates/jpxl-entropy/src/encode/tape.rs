@@ -20,7 +20,7 @@
 
 use jpxl_bitstream::BitWriter;
 
-use super::ans::{AnsSymbol, encode_symbols_with};
+use super::ans::{AnsSymbol, count_symbols_bits, encode_symbols_sparse};
 use super::hybrid::TokenSplit;
 use super::stream::{ClusterCodes, EncoderPlan, EntropyTables};
 use crate::error::{Result, encode_error};
@@ -178,26 +178,52 @@ impl TokenTape {
                 Ok(())
             }
             ClusterCodes::Ans { tables, .. } => {
-                let payload = encode_symbols_with(tables, self.len(), |index| AnsSymbol {
-                    cluster: self
+                if !w.stores_bytes() {
+                    let ans_bits = count_symbols_bits(tables, self.len(), |index| AnsSymbol {
+                        cluster: self
+                            .base
+                            .get(index)
+                            .copied()
+                            .map_or(usize::MAX, PackedToken::cluster),
+                        token: self
+                            .base
+                            .get(index)
+                            .copied()
+                            .map_or(u32::MAX, PackedToken::token),
+                    })?;
+                    let extra_bits_total: u64 = self
                         .base
-                        .get(index)
-                        .copied()
-                        .map_or(usize::MAX, PackedToken::cluster),
-                    token: self
-                        .base
-                        .get(index)
-                        .copied()
-                        .map_or(u32::MAX, PackedToken::token),
-                })?;
+                        .iter()
+                        .map(|&packed| u64::from(packed.extra_bits()))
+                        .sum();
+                    w.advance_counting_bits(ans_bits.saturating_add(extra_bits_total));
+                    return Ok(());
+                }
+                let (initial_state, mut renorms) =
+                    encode_symbols_sparse(tables, self.len(), |index| AnsSymbol {
+                        cluster: self
+                            .base
+                            .get(index)
+                            .copied()
+                            .map_or(usize::MAX, PackedToken::cluster),
+                        token: self
+                            .base
+                            .get(index)
+                            .copied()
+                            .map_or(u32::MAX, PackedToken::token),
+                    })?;
                 // C.3.2 seeds the state from a u(32) at the start of the stream.
-                w.write_bits(32, payload.initial_state())?;
+                w.write_bits(32, initial_state)?;
                 let mut extra_cursor = 0usize;
+                let mut next_renorm = renorms.pop();
                 for (index, &packed) in self.base.iter().enumerate() {
                     // The decoder renormalizes inside the symbol's decode step,
                     // before it reads that symbol's raw extra bits.
-                    if let Some(word) = payload.renormalization(index) {
+                    if let Some((renorm_idx, word)) = next_renorm
+                        && renorm_idx == index
+                    {
                         w.write_bits(16, u32::from(word))?;
+                        next_renorm = renorms.pop();
                     }
                     // `write_bits(0, 0)` is a no-op; most tokens carry no extra
                     // bits, so skip the call rather than pay for it.
@@ -210,6 +236,7 @@ impl TokenTape {
                         w.write_bits(extra_bits, extra)?;
                     }
                 }
+                debug_assert!(next_renorm.is_none());
                 debug_assert_eq!(extra_cursor, self.extras.len());
                 Ok(())
             }

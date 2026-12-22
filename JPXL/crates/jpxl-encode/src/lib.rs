@@ -510,6 +510,7 @@ pub fn encode_codestream_with_plan_options(
     let source = if let Some(ref palette) = plan.palette {
         ModularSource::from_palette(palette.clone(), plan.tree.clone(), true)
             .with_fast_lz77(fast_lz77)
+            .with_skip_global_store(options.palette_fast && options.effort.level() <= 2)
     } else if plan.squeeze {
         ModularSource::with_default_squeeze_rct(
             width,

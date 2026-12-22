@@ -399,7 +399,7 @@ impl QualityBudget {
                 exact_prices: 1,
                 structural_builds: 2,
                 policy_trials: 0,
-                reserve: 0.085,
+                reserve: 0.115,
                 reducer: None,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -408,7 +408,7 @@ impl QualityBudget {
                 exact_prices: 3,
                 structural_builds: 2,
                 policy_trials: BALANCED_DEFAULT_POLICY_TRIALS,
-                reserve: 0.03,
+                reserve: 0.075,
                 reducer: BALANCED_DEFAULT_REDUCER,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -2408,7 +2408,7 @@ pub fn sweep_frame_perceptual(
     let preset = request.rate_preset;
     let (enable_cfl, structure_tier, finalist_entropy) = planning_tiers(preset);
     let transform_owned = if request.restoration.gaborish {
-        Some(crate::prepare_gaborish_frame(frame)?)
+        Some(crate::prepare_gaborish_frame_with(frame, Some(executor))?)
     } else {
         None
     };
@@ -2547,7 +2547,7 @@ pub fn search_frame_perceptual_with_budget(
     // Gaborish preconditioning depends only on the transform frame, which no
     // bank axis changes, so build it once and share it across every policy.
     let transform_owned = if request.restoration.gaborish {
-        Some(crate::prepare_gaborish_frame(frame)?)
+        Some(crate::prepare_gaborish_frame_with(frame, Some(executor))?)
     } else {
         None
     };
@@ -2751,31 +2751,33 @@ fn search_frame_perceptual_inner(
                         (None, false)
                     };
                 let trial_request = policy.apply(request);
-                let trial_ctx: &mut CandidateSearchContext<'_> =
-                    if policy.gaborish == base_request.restoration.gaborish {
-                        &mut ctx
-                    } else {
-                        if alt_ctx_opt.is_none() {
-                            let alt_tf_frame: &PreparedFrame =
-                                if alt_base_request.restoration.gaborish {
-                                    if alt_gaborish_cell.get().is_none() {
-                                        let prepared = crate::prepare_gaborish_frame(frame)?;
-                                        let _ = alt_gaborish_cell.set(prepared);
-                                    }
-                                    alt_gaborish_cell.get().unwrap_or(frame)
-                                } else {
-                                    frame
-                                };
-                            alt_ctx_opt = Some(CandidateSearchContext::new(
-                                frame,
-                                alt_tf_frame,
-                                atlas,
-                                &alt_base_request,
-                                executor,
-                            ));
-                        }
-                        alt_ctx_opt.as_mut().unwrap_or(&mut ctx)
-                    };
+                let trial_ctx: &mut CandidateSearchContext<'_> = if policy.gaborish
+                    == base_request.restoration.gaborish
+                {
+                    &mut ctx
+                } else {
+                    if alt_ctx_opt.is_none() {
+                        let alt_tf_frame: &PreparedFrame = if alt_base_request.restoration.gaborish
+                        {
+                            if alt_gaborish_cell.get().is_none() {
+                                let prepared =
+                                    crate::prepare_gaborish_frame_with(frame, Some(executor))?;
+                                let _ = alt_gaborish_cell.set(prepared);
+                            }
+                            alt_gaborish_cell.get().unwrap_or(frame)
+                        } else {
+                            frame
+                        };
+                        alt_ctx_opt = Some(CandidateSearchContext::new(
+                            frame,
+                            alt_tf_frame,
+                            atlas,
+                            &alt_base_request,
+                            executor,
+                        ));
+                    }
+                    alt_ctx_opt.as_mut().unwrap_or(&mut ctx)
+                };
                 let (trial_finalist, trial_stats, trial_anchor) = solve_trial(
                     trial_ctx,
                     &trial_request,

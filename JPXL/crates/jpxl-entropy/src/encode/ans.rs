@@ -406,6 +406,132 @@ pub fn encode_symbols_with(
     })
 }
 
+/// Sparse backward rANS pass: records only `(symbol_index, word)` pairs where
+/// renormalization occurred (in reverse decode order — pop from the end when
+/// emitting forward), avoiding a full `vec![None; count]` allocation.
+pub(crate) fn encode_symbols_sparse(
+    tables: &[AnsEncodeTable],
+    count: usize,
+    symbol_at: impl Fn(usize) -> AnsSymbol,
+) -> Result<(u32, Vec<(usize, u16)>)> {
+    let mut renorms: Vec<(usize, u16)> = Vec::with_capacity(count / 8);
+    let mut state = u64::from(FINAL_ANS_STATE);
+
+    for index in (0..count).rev() {
+        let symbol = symbol_at(index);
+        let table = tables.get(symbol.cluster).ok_or_else(|| {
+            encode_error!("C.2.1: cluster {} has no distribution", symbol.cluster)
+        })?;
+        let p = u64::from(table.probability(symbol.token));
+        if p == 0 {
+            return Err(encode_error!(
+                "C.3.2: token {} has no probability mass in cluster {}",
+                symbol.token,
+                symbol.cluster
+            ));
+        }
+
+        if p == u64::from(SLOT_COUNT) && table.slots.is_empty() {
+            continue;
+        }
+
+        if state >= (p << 20) {
+            let word = u16::try_from(state & 0xFFFF)
+                .map_err(|_| encode_error!("C.3.2: renormalization word out of range"))?;
+            renorms.push((index, word));
+            state >>= 16;
+        }
+
+        let recip = table.recip_prevalidated(symbol.token);
+        let quotient = if recip != 0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "state < 2^32 and recip <= 2^45, so (state * recip) >> 45 < 2^32"
+            )]
+            let q = ((u128::from(state) * u128::from(recip)) >> RECIP_SHIFT) as u64;
+            debug_assert_eq!(q, state / p);
+            q
+        } else {
+            state / p
+        };
+        let offset = state - quotient * p;
+        let slot = u64::from(table.slot_prevalidated(symbol.token, offset));
+        state = (quotient << 12) | slot;
+        if state >= 1 << 32 {
+            return Err(encode_error!(
+                "C.3.2: ANS state {state} leaves the 32-bit range"
+            ));
+        }
+    }
+
+    let initial_state = u32::try_from(state)
+        .map_err(|_| encode_error!("C.3.2: initial ANS state {state} leaves the 32-bit range"))?;
+    Ok((initial_state, renorms))
+}
+
+/// Allocation-free backward rANS bit counter: returns the exact number of ANS
+/// bits (`32 + 16 * renorm_words`) that [`encode_symbols_with`] would emit.
+pub(crate) fn count_symbols_bits(
+    tables: &[AnsEncodeTable],
+    count: usize,
+    symbol_at: impl Fn(usize) -> AnsSymbol,
+) -> Result<u64> {
+    let mut renorm_words = 0u64;
+    let mut state = u64::from(FINAL_ANS_STATE);
+
+    for index in (0..count).rev() {
+        let symbol = symbol_at(index);
+        let table = tables.get(symbol.cluster).ok_or_else(|| {
+            encode_error!("C.2.1: cluster {} has no distribution", symbol.cluster)
+        })?;
+        let p = u64::from(table.probability(symbol.token));
+        if p == 0 {
+            return Err(encode_error!(
+                "C.3.2: token {} has no probability mass in cluster {}",
+                symbol.token,
+                symbol.cluster
+            ));
+        }
+
+        if p == u64::from(SLOT_COUNT) && table.slots.is_empty() {
+            continue;
+        }
+
+        if state >= (p << 20) {
+            renorm_words += 1;
+            state >>= 16;
+        }
+
+        let recip = table.recip_prevalidated(symbol.token);
+        let quotient = if recip != 0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "state < 2^32 and recip <= 2^45, so (state * recip) >> 45 < 2^32"
+            )]
+            let q = ((u128::from(state) * u128::from(recip)) >> RECIP_SHIFT) as u64;
+            debug_assert_eq!(q, state / p);
+            q
+        } else {
+            state / p
+        };
+        let offset = state - quotient * p;
+        let slot = u64::from(table.slot_prevalidated(symbol.token, offset));
+        state = (quotient << 12) | slot;
+        if state >= 1 << 32 {
+            return Err(encode_error!(
+                "C.3.2: ANS state {state} leaves the 32-bit range"
+            ));
+        }
+    }
+
+    if state >= 1 << 32 {
+        return Err(encode_error!(
+            "C.3.2: initial ANS state {state} leaves the 32-bit range"
+        ));
+    }
+    Ok(32 + renorm_words * 16)
+}
+
 #[cfg(test)]
 // Test code: an out-of-range index is a failed assertion rather than an attack
 // surface, and the casts are on values these tests chose themselves.

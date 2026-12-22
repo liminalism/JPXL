@@ -342,12 +342,17 @@ fn write_residual_payload(
             }
             Ok((tape, counts))
         };
+    let store_bytes = w.stores_bytes();
     let emit_recorded = |plan: &EncoderPlan,
                          tape: &jpxl_entropy::encode::TokenTape,
                          counts: Vec<Vec<u64>>|
      -> Result<BitWriter> {
         let tables = EntropyTables::build_from_token_counts(plan, counts)?;
-        let mut scratch = BitWriter::new();
+        let mut scratch = if store_bytes {
+            BitWriter::new()
+        } else {
+            BitWriter::counting()
+        };
         tables.write_bundle(&mut scratch)?;
         tape.write_stream(&tables, &mut scratch)?;
         Ok(scratch)
@@ -375,11 +380,8 @@ fn write_residual_payload(
             lz77: None,
         };
         if cluster_is_identity {
-            if let Ok(cand) = emit_recorded(&clustered_ans, &id_tape, id_counts.clone())
-                && cand.bit_len() < best.bit_len()
-            {
-                best = cand;
-            }
+            // `clustered_ans` with an identity map and identical configs emits
+            // the same stream as `ans_identity` (`best` already holds it).
             if try_prefix {
                 let clustered_prefix = EncoderPlan {
                     mode: CodingMode::Prefix,
@@ -438,10 +440,14 @@ fn write_residual_payload(
             .fold(0u32, u32::saturating_add);
         if usize::try_from(zero_count).unwrap_or(0).saturating_mul(10) >= total.saturating_mul(6) {
             let dist_multiplier = coded.iter().map(|c| c.width).max().unwrap_or(0);
-            let mut events = Vec::with_capacity(total);
+            let mut events: Vec<(u16, u32)> = Vec::with_capacity(total);
             for (channel, ctxs) in coded.iter().zip(contexts) {
                 for (&value, &ctx) in channel.packed.iter().zip(ctxs) {
-                    events.push((ctx as usize, value));
+                    let ctx_u16 = u16::try_from(ctx).map_err(|_| EncodeError::ValueOutOfRange {
+                        what: "modular control context",
+                        value: i64::from(ctx),
+                    })?;
+                    events.push((ctx_u16, value));
                 }
             }
             if let Ok(lz_w) = encode_ans_stream_lz77_with_census(
@@ -457,7 +463,11 @@ fn write_residual_payload(
         }
     }
 
-    w.append_writer(&best)?;
+    if store_bytes {
+        w.append_writer(&best)?;
+    } else {
+        w.advance_counting_bits(best.bit_len());
+    }
     Ok(())
 }
 

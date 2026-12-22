@@ -563,11 +563,25 @@ pub fn precondition_xyb_planes(
     width: usize,
     height: usize,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    precondition_xyb_planes_with(y, x, b, width, height, None)
+}
+
+/// [`precondition_xyb_planes`] spreading independent 64-row bands across
+/// `executor`. Bit-identical to [`precondition_xyb_planes`] at any worker count.
+#[must_use]
+pub fn precondition_xyb_planes_with(
+    y: &[f32],
+    x: &[f32],
+    b: &[f32],
+    width: usize,
+    height: usize,
+    executor: Option<&crate::EncodeExecutor>,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let k = GaborKernel::default_j1();
     (
-        gaborish_precondition_plane(y, width, height, k),
-        gaborish_precondition_plane(x, width, height, k),
-        gaborish_precondition_plane(b, width, height, k),
+        gaborish_precondition_plane_with(y, width, height, k, executor),
+        gaborish_precondition_plane_with(x, width, height, k, executor),
+        gaborish_precondition_plane_with(b, width, height, k, executor),
     )
 }
 

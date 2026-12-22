@@ -51,7 +51,7 @@ use jpxl_bitstream::BitWriter;
 use crate::error::{Result, encode_error};
 use crate::hybrid::{HybridUintConfig, bit_width};
 
-use super::ans::{AnsEncodeTable, AnsSymbol, encode_symbols};
+use super::ans::{AnsEncodeTable, AnsSymbol};
 use super::cluster::{ContextMap, ContextMapForm};
 use super::histogram::Histogram;
 use super::lz77::Lz77EncodeParams;
@@ -865,13 +865,34 @@ impl EntropyTables {
     }
 }
 
-/// One recorded token and the raw bits that follow it.
+/// One recorded token packed into a single 32-bit word (`cluster: u8`,
+/// `token: u16`, `extra_bits: u8`), matching [`super::tape::TokenTape`]'s
+/// layout. Extra-bit payloads live in a sparse sidecar vector because most
+/// tokens carry zero extra bits.
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Event {
-    cluster: usize,
-    token: u32,
-    extra_bits: u32,
-    extra: u32,
+struct CompactEvent(u32);
+
+impl CompactEvent {
+    #[inline]
+    fn new(cluster: u8, token: u16, extra_bits: u8) -> Self {
+        Self((u32::from(cluster) << 24) | (u32::from(token) << 8) | u32::from(extra_bits))
+    }
+
+    #[inline]
+    fn cluster(self) -> usize {
+        usize::from((self.0 >> 24) as u8)
+    }
+
+    #[inline]
+    fn token(self) -> u32 {
+        (self.0 >> 8) & 0xffff
+    }
+
+    #[inline]
+    fn extra_bits(self) -> u32 {
+        self.0 & 0xff
+    }
 }
 
 /// The replay pass: records tokens, then emits the entropy-coded stream.
@@ -881,7 +902,8 @@ struct Event {
 #[derive(Debug, Clone)]
 pub struct SymbolEncoder<'a> {
     tables: &'a EntropyTables,
-    events: Vec<Event>,
+    events: Vec<CompactEvent>,
+    extras: Vec<u32>,
 }
 
 impl<'a> SymbolEncoder<'a> {
@@ -891,6 +913,7 @@ impl<'a> SymbolEncoder<'a> {
         Self {
             tables,
             events: Vec::new(),
+            extras: Vec::new(),
         }
     }
 
@@ -1023,12 +1046,17 @@ impl<'a> SymbolEncoder<'a> {
                 }
             }
         }
-        self.events.push(Event {
-            cluster,
-            token,
-            extra_bits,
-            extra,
-        });
+        let cluster_u8 = u8::try_from(cluster)
+            .map_err(|_| encode_error!("C.2.2: cluster {cluster} exceeds u8"))?;
+        let token_u16 =
+            u16::try_from(token).map_err(|_| encode_error!("C.2.1: token {token} exceeds u16"))?;
+        let extra_bits_u8 = u8::try_from(extra_bits)
+            .map_err(|_| encode_error!("C.3.3: extra_bits {extra_bits} exceeds u8"))?;
+        self.events
+            .push(CompactEvent::new(cluster_u8, token_u16, extra_bits_u8));
+        if extra_bits_u8 != 0 {
+            self.extras.push(extra);
+        }
         Ok(())
     }
 
@@ -1053,35 +1081,75 @@ impl<'a> SymbolEncoder<'a> {
     pub fn write_stream(&self, w: &mut BitWriter) -> Result<()> {
         match &self.tables.codes {
             ClusterCodes::Prefix(codes) => {
-                for event in &self.events {
-                    let code = codes.get(event.cluster).ok_or_else(|| {
-                        encode_error!("C.2.1: cluster {} has no prefix code", event.cluster)
+                let mut extra_cursor = 0usize;
+                for &event in &self.events {
+                    let cluster = event.cluster();
+                    let code = codes.get(cluster).ok_or_else(|| {
+                        encode_error!("C.2.1: cluster {cluster} has no prefix code")
                     })?;
-                    code.write_symbol(w, event.token)?;
-                    w.write_bits(event.extra_bits, event.extra)?;
+                    code.write_symbol(w, event.token())?;
+                    let extra_bits = event.extra_bits();
+                    if extra_bits != 0 {
+                        let extra = self.extras.get(extra_cursor).copied().ok_or_else(|| {
+                            encode_error!("C.3.3: symbol encoder sparse extras ended early")
+                        })?;
+                        extra_cursor = extra_cursor.saturating_add(1);
+                        w.write_bits(extra_bits, extra)?;
+                    }
                 }
+                debug_assert_eq!(extra_cursor, self.extras.len());
                 Ok(())
             }
             ClusterCodes::Ans { tables, .. } => {
-                let symbols: Vec<AnsSymbol> = self
-                    .events
-                    .iter()
-                    .map(|event| AnsSymbol {
-                        cluster: event.cluster,
-                        token: event.token,
-                    })
-                    .collect();
-                let payload = encode_symbols(tables, &symbols)?;
+                if !w.stores_bytes() {
+                    let ans_bits =
+                        super::ans::count_symbols_bits(tables, self.events.len(), |i| {
+                            let ev = self.events.get(i).copied();
+                            AnsSymbol {
+                                cluster: ev.map_or(usize::MAX, CompactEvent::cluster),
+                                token: ev.map_or(u32::MAX, CompactEvent::token),
+                            }
+                        })?;
+                    let extra_bits_total: u64 = self
+                        .events
+                        .iter()
+                        .map(|&ev| u64::from(ev.extra_bits()))
+                        .sum();
+                    w.advance_counting_bits(ans_bits.saturating_add(extra_bits_total));
+                    return Ok(());
+                }
+                let (initial_state, mut renorms) =
+                    super::ans::encode_symbols_sparse(tables, self.events.len(), |i| {
+                        let ev = self.events.get(i).copied();
+                        AnsSymbol {
+                            cluster: ev.map_or(usize::MAX, CompactEvent::cluster),
+                            token: ev.map_or(u32::MAX, CompactEvent::token),
+                        }
+                    })?;
                 // C.3.2 seeds the state from a u(32) at the start of the stream.
-                w.write_bits(32, payload.initial_state())?;
-                for (index, event) in self.events.iter().enumerate() {
+                w.write_bits(32, initial_state)?;
+                let mut extra_cursor = 0usize;
+                let mut next_renorm = renorms.pop();
+                for (index, &event) in self.events.iter().enumerate() {
                     // The decoder renormalizes inside the symbol's decode step,
                     // before it reads that symbol's raw extra bits.
-                    if let Some(word) = payload.renormalization(index) {
+                    if let Some((renorm_idx, word)) = next_renorm
+                        && renorm_idx == index
+                    {
                         w.write_bits(16, u32::from(word))?;
+                        next_renorm = renorms.pop();
                     }
-                    w.write_bits(event.extra_bits, event.extra)?;
+                    let extra_bits = event.extra_bits();
+                    if extra_bits != 0 {
+                        let extra = self.extras.get(extra_cursor).copied().ok_or_else(|| {
+                            encode_error!("C.3.3: symbol encoder sparse extras ended early")
+                        })?;
+                        extra_cursor = extra_cursor.saturating_add(1);
+                        w.write_bits(extra_bits, extra)?;
+                    }
                 }
+                debug_assert!(next_renorm.is_none());
+                debug_assert_eq!(extra_cursor, self.extras.len());
                 Ok(())
             }
         }

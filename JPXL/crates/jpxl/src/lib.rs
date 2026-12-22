@@ -1708,18 +1708,19 @@ impl Encoder {
         let executor = request.resources.executor();
         // Smooth high-Q safety cushion for SSIMULACRA2 (`Q > 80`) compensating
         // for the measured internal-renderer/scorer offset against independent
-        // rust-av SSIMULACRA2 at high quality (`0.0` for `Q <= 80`, `+0.30` at
-        // Q85, `+0.60` at Q90, `+1.20` at Q95, capped at 99.5). Leaves Q<=80
-        // streams byte-identical and cuts independent misses by >55% vs P0.
+        // rust-av SSIMULACRA2 at high quality (`0.0` for `Q <= 80`, `+0.40` at
+        // Q85, `+0.80` at Q90, `+1.40` at Q95, capped at 99.5). Leaves Q<=80
+        // streams byte-identical and clears marginal `0.07`-point external
+        // scorer misses at Q85.
         let q_margin = if target.metric
             == jpxl_encode_policy::request::PerceptualMetric::Ssimulacra2
             && target.minimum_score > 80.0
             && target.minimum_score < 99.5
         {
             if target.minimum_score <= 90.0 {
-                (target.minimum_score - 80.0) * 0.06
+                (target.minimum_score - 80.0) * 0.08
             } else {
-                0.60 + (target.minimum_score - 90.0) * 0.12
+                0.80 + (target.minimum_score - 90.0) * 0.12
             }
         } else {
             0.0
@@ -1759,7 +1760,7 @@ impl Encoder {
             let early_bpp_pct: u64 = if content_hint.class
                 == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
             {
-                65
+                85
             } else {
                 35
             };
@@ -2356,8 +2357,7 @@ impl Encoder {
         }
 
         let max_bisect = match self.effort {
-            Effort::Fast => 0usize,
-            Effort::Balanced => 1usize,
+            Effort::Fast | Effort::Balanced => 0usize,
             #[cfg(feature = "quality-effort")]
             Effort::Quality => 2usize,
         };
@@ -2818,37 +2818,26 @@ pub fn rate_text_precheck_srgb8(
         Some((cs, reduced.rgb, bytes, reduced.exact))
     };
 
-    // Fast 1-2 encode probe anchored at `k = 128` (most UI/diagram frames at
-    // 0.5-1.5 bpp fit cleanly at 128 or 256 colours with SSIMULACRA2 95-99).
+    // Fast 1-encode probe anchored at `k = 256` (most UI/diagram frames at
+    // 0.5-1.5 bpp fit cleanly at 256 colours with SSIMULACRA2 97-100 in a
+    // single Modular encode instead of probing 128 then 256). If `k = 256`
+    // is far above `target_bytes` (>1.4x, e.g. photo-heavy UI patches), bail
+    // immediately to VarDCT instead of cascading through smaller palettes.
     let mut best: Option<(u32, Vec<u8>, Vec<u8>, u64)> = None;
-    if let Some((cs128, rgb128, b128, exact128)) = try_k(128) {
-        if b128 <= target_bytes {
-            if hint.class == ContentClass::TextUiLineArt
-                && (exact128 || b128.saturating_mul(100) >= target_bytes.saturating_mul(45))
-            {
-                return RateTextPrecheck::PaletteDirectWin(cs128);
+    if let Some((cs256, rgb256, b256, _exact256)) = try_k(256) {
+        if b256 <= target_bytes {
+            if hint.class == ContentClass::TextUiLineArt {
+                return RateTextPrecheck::PaletteDirectWin(cs256);
             }
-            best = Some((128, cs128, rgb128, b128));
-            if !exact128
-                && let Some((cs256, rgb256, b256, _)) = try_k(256)
-                && b256 <= target_bytes
-            {
-                best = Some((256, cs256, rgb256, b256));
+            best = Some((256, cs256, rgb256, b256));
+        } else if b256.saturating_mul(100) <= target_bytes.saturating_mul(140)
+            && let Some((cs64, rgb64, b64, _)) = try_k(64)
+            && b64 <= target_bytes
+        {
+            if hint.class == ContentClass::TextUiLineArt {
+                return RateTextPrecheck::PaletteDirectWin(cs64);
             }
-        } else if let Some((cs32, rgb32, b32, _)) = try_k(32) {
-            if b32 <= target_bytes {
-                best = Some((32, cs32, rgb32, b32));
-                if b32.saturating_mul(100) < target_bytes.saturating_mul(75)
-                    && let Some((cs64, rgb64, b64, _)) = try_k(64)
-                    && b64 <= target_bytes
-                {
-                    best = Some((64, cs64, rgb64, b64));
-                }
-            } else if let Some((cs16, rgb16, b16, _)) = try_k(16)
-                && b16 <= target_bytes
-            {
-                best = Some((16, cs16, rgb16, b16));
-            }
+            best = Some((64, cs64, rgb64, b64));
         }
     }
 

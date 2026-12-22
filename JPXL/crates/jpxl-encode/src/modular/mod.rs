@@ -1370,6 +1370,10 @@ pub struct ModularSource {
     /// trees via `TREE_CODE` directly. Defaults to `false` so Efforts 2–9 and
     /// direct callers keep full density.
     pub fast_lz77: bool,
+    /// When true (routed text/UI palette fast path), emits `local_store`
+    /// directly without running the second global-tree LZ77/ANS pass.
+    /// Standalone lossless encodes leave this `false` and stay bit-identical.
+    pub skip_global_store: bool,
 }
 
 impl ModularSource {
@@ -1384,6 +1388,13 @@ impl ModularSource {
     #[must_use]
     pub const fn with_fast_lz77(mut self, fast_lz77: bool) -> Self {
         self.fast_lz77 = fast_lz77;
+        self
+    }
+
+    /// Skips the global-tree second pass on multi-section encodes (`palette_fast`).
+    #[must_use]
+    pub const fn with_skip_global_store(mut self, skip_global_store: bool) -> Self {
+        self.skip_global_store = skip_global_store;
         self
     }
     /// Direct planes (optional RCT already applied to samples).
@@ -1479,6 +1490,7 @@ impl ModularSource {
             allow_lz77,
             allow_lossy: false,
             fast_lz77: false,
+            skip_global_store: false,
         }
     }
 
@@ -1500,6 +1512,7 @@ impl ModularSource {
             allow_lz77,
             allow_lossy: false,
             fast_lz77: false,
+            skip_global_store: false,
         }
     }
 
@@ -1557,6 +1570,7 @@ impl ModularSource {
             allow_lz77,
             allow_lossy: false,
             fast_lz77: false,
+            skip_global_store: false,
         })
     }
 
@@ -1998,6 +2012,10 @@ pub(crate) fn build_multi_section_stores_cached(
         }
     }
 
+    if source.skip_global_store {
+        return Ok((local_store, None, 0));
+    }
+
     // 2. Build global model from borrowed references to cached events (zero deep-clone).
     //    Only run the global LZ77 pass when at least one section adopted LZ77 locally.
     let model_started = crate::lossless::plan_diagnostics_enabled().then(std::time::Instant::now);
@@ -2347,8 +2365,10 @@ where
 }
 
 /// One residual stream's `(context, value)` sequence plus its distance multiplier.
+/// Contexts are compact `u16` indices (8 B per event instead of 16 B on 64-bit
+/// hosts), halving Modular peak residual RSS bit-identically.
 struct SectionResiduals {
-    events: Vec<(usize, u32)>,
+    events: Vec<(u16, u32)>,
     dist_multiplier: u32,
 }
 
@@ -2443,7 +2463,7 @@ fn literal_census(
     let mut any = false;
     for sec in sections {
         for &(ctx, value) in &sec.events {
-            census.record(ctx, value)?;
+            census.record(usize::from(ctx), value)?;
             any = true;
         }
     }
@@ -2734,12 +2754,13 @@ fn tables_from_lz77_events(
             );
             for ev in &coded {
                 match *ev {
-                    LzEvent::Lit { ctx, value } => census.record(ctx, value)?,
+                    LzEvent::Lit { ctx, value } => census.record(usize::from(ctx), value)?,
                     LzEvent::Copy {
                         ctx,
                         length,
                         raw_distance,
                     } => {
+                        let ctx = usize::from(ctx);
                         any_copy = true;
                         let length_tok = lz77.tokenize_length(length)?;
                         census.record_token(ctx, length_tok.token)?;
@@ -2927,7 +2948,7 @@ fn tables_bundle_bit_len(tables: &EntropyTables) -> u64 {
 
 fn stream_bit_len(
     tables: &EntropyTables,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     use_lz77: bool,
     fast_lz77: bool,
@@ -2953,12 +2974,12 @@ fn stream_bit_len_coded(tables: &EntropyTables, coded: &[LzEvent]) -> u64 {
     let mut encoder = SymbolEncoder::new(tables);
     for ev in coded {
         let res = match *ev {
-            LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value),
+            LzEvent::Lit { ctx, value } => encoder.push_uint(usize::from(ctx), value),
             LzEvent::Copy {
                 ctx,
                 length,
                 raw_distance,
-            } => encoder.push_copy(ctx, length, raw_distance),
+            } => encoder.push_copy(usize::from(ctx), length, raw_distance),
         };
         if res.is_err() {
             return u64::MAX / 4;
@@ -3343,7 +3364,7 @@ pub(crate) fn estimate_residual_bits_sampled_with(
 /// confuse pooled marginal entropy with multi-context conditional entropy or
 /// split small regions for zero net table gain.
 fn hybrid_estimate_from_events(
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     num_contexts: usize,
     scanned: u64,
     total: u64,
@@ -3351,7 +3372,7 @@ fn hybrid_estimate_from_events(
     let num_contexts = num_contexts.max(1);
     let mut census = TokenCensus::new(num_contexts)?;
     for &(ctx, value) in events {
-        census.record(ctx, value)?;
+        census.record(usize::from(ctx), value)?;
     }
     seed_empty_contexts(&mut census, num_contexts, events.is_empty());
     let config = best_hybrid_config(&census, num_contexts, None)?;
@@ -3452,7 +3473,7 @@ fn write_empty_residual_stream(w: &mut BitWriter, num_contexts: usize) -> Result
 fn write_residual_stream_with_tables_dist_mode(
     w: &mut BitWriter,
     tables: &EntropyTables,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     fast_lz77: bool,
 ) -> Result<()> {
@@ -3463,7 +3484,7 @@ fn write_residual_stream_with_tables_dist_mode(
 fn write_residual_stream_with_tables_inner(
     w: &mut BitWriter,
     tables: &EntropyTables,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     use_lz77: bool,
     fast_lz77: bool,
@@ -3487,21 +3508,25 @@ fn write_residual_stream_with_tables_inner(
         };
         for ev in coded {
             match ev {
-                LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value).map_err(|_| {
-                    EncodeError::unsupported("LZ77 literal under shared tables", "C.3.3")
-                })?,
+                LzEvent::Lit { ctx, value } => {
+                    encoder.push_uint(usize::from(ctx), value).map_err(|_| {
+                        EncodeError::unsupported("LZ77 literal under shared tables", "C.3.3")
+                    })?
+                }
                 LzEvent::Copy {
                     ctx,
                     length,
                     raw_distance,
-                } => encoder.push_copy(ctx, length, raw_distance).map_err(|_| {
-                    EncodeError::unsupported("LZ77 copy under shared tables", "C.3.3")
-                })?,
+                } => encoder
+                    .push_copy(usize::from(ctx), length, raw_distance)
+                    .map_err(|_| {
+                        EncodeError::unsupported("LZ77 copy under shared tables", "C.3.3")
+                    })?,
             }
         }
     } else {
         for &(ctx, value) in events {
-            encoder.push_uint(ctx, value).map_err(|_| {
+            encoder.push_uint(usize::from(ctx), value).map_err(|_| {
                 EncodeError::unsupported("residual token under shared tables", "C.3.3")
             })?;
         }
@@ -3520,7 +3545,7 @@ fn write_residual_stream_with_tables_inner(
 fn write_ans_stream(
     w: &mut BitWriter,
     num_contexts: usize,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     allow_lz77: bool,
 ) -> Result<()> {
@@ -3537,7 +3562,7 @@ fn write_ans_stream(
 /// 2M, M-1, M+1`) or within a 4096-entry recent 4-tuple table. Continuous-tone
 /// photographic noise fails both checks in < 0.3 ms instead of spending
 /// ~150 ms per section on 64-step hash chains + 32 special-distance probes.
-fn lz77_worth_trying(events: &[(usize, u32)], dist_multiplier: u32, plain_bits: u64) -> bool {
+fn lz77_worth_trying(events: &[(u16, u32)], dist_multiplier: u32, plain_bits: u64) -> bool {
     let n = events.len();
     if n <= 8192 {
         return true;
@@ -3627,7 +3652,7 @@ fn lz77_worth_trying(events: &[(usize, u32)], dist_multiplier: u32, plain_bits: 
 fn write_ans_stream_mode(
     w: &mut BitWriter,
     num_contexts: usize,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     allow_lz77: bool,
     fast_lz77: bool,
@@ -3651,11 +3676,11 @@ fn write_ans_stream_mode(
 
 /// Literal-only ANS/Prefix residual stream (LZ77 flag false), trying both
 /// identity and JS-clustered `ContextMap`s plus `Prefix` codes on short streams.
-fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Result<BitWriter> {
+fn encode_ans_stream_plain(num_contexts: usize, events: &[(u16, u32)]) -> Result<BitWriter> {
     let num_contexts = num_contexts.max(1);
     let mut census = TokenCensus::new(num_contexts)?;
     for &(ctx, value) in events {
-        census.record(ctx, value)?;
+        census.record(usize::from(ctx), value)?;
     }
     seed_empty_contexts(&mut census, num_contexts, events.is_empty());
     let config = best_hybrid_config(&census, num_contexts, None)?;
@@ -3665,7 +3690,7 @@ fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Resu
         tables.write_bundle(&mut w)?;
         let mut encoder = SymbolEncoder::new(&tables);
         for &(ctx, value) in events {
-            encoder.push_uint(ctx, value)?;
+            encoder.push_uint(usize::from(ctx), value)?;
         }
         encoder.write_stream(&mut w)?;
         Ok(w)
@@ -3738,7 +3763,7 @@ fn encode_ans_stream_plain(num_contexts: usize, events: &[(usize, u32)]) -> Resu
 #[cfg(test)]
 pub(crate) fn encode_ans_stream_lz77(
     num_contexts: usize,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
 ) -> Result<BitWriter> {
     encode_ans_stream_lz77_inner(num_contexts, events, dist_multiplier, false, None, None)
@@ -3751,7 +3776,7 @@ pub(crate) fn encode_ans_stream_lz77(
 /// [`encode_ans_stream_lz77`].
 pub(crate) fn encode_ans_stream_lz77_with_census(
     num_contexts: usize,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     lit_census: &TokenCensus,
     config: HybridUintConfig,
@@ -3768,7 +3793,7 @@ pub(crate) fn encode_ans_stream_lz77_with_census(
 
 fn encode_ans_stream_lz77_mode(
     num_contexts: usize,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     fast_lz77: bool,
     plain_bit_cap: Option<u64>,
@@ -3785,7 +3810,7 @@ fn encode_ans_stream_lz77_mode(
 
 fn encode_ans_stream_lz77_inner(
     num_contexts: usize,
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     dist_multiplier: u32,
     fast_lz77: bool,
     plain_bit_cap: Option<u64>,
@@ -3807,7 +3832,7 @@ fn encode_ans_stream_lz77_inner(
     } else {
         let mut lit_census = TokenCensus::new(num_contexts)?;
         for &(ctx, value) in events {
-            lit_census.record(ctx, value)?;
+            lit_census.record(usize::from(ctx), value)?;
         }
         seed_empty_contexts(&mut lit_census, num_contexts, false);
         let config = best_hybrid_config(&lit_census, num_contexts, None)?;
@@ -3849,12 +3874,13 @@ fn encode_ans_stream_lz77_inner(
     let mut len_extra_bits = 0u64;
     for ev in &coded {
         match *ev {
-            LzEvent::Lit { ctx, value } => census.record(ctx, value)?,
+            LzEvent::Lit { ctx, value } => census.record(usize::from(ctx), value)?,
             LzEvent::Copy {
                 ctx,
                 length,
                 raw_distance,
             } => {
+                let ctx = usize::from(ctx);
                 if track_len_counts {
                     let length_tok = lz77.tokenize_length(length)?;
                     census.record_token(ctx, length_tok.token)?;
@@ -3890,12 +3916,12 @@ fn encode_ans_stream_lz77_inner(
         let mut encoder = SymbolEncoder::new(tables);
         for ev in &coded {
             match *ev {
-                LzEvent::Lit { ctx, value } => encoder.push_uint(ctx, value)?,
+                LzEvent::Lit { ctx, value } => encoder.push_uint(usize::from(ctx), value)?,
                 LzEvent::Copy {
                     ctx,
                     length,
                     raw_distance,
-                } => encoder.push_copy(ctx, length, raw_distance)?,
+                } => encoder.push_copy(usize::from(ctx), length, raw_distance)?,
             }
         }
         encoder.write_stream(&mut w)?;
@@ -4052,15 +4078,16 @@ fn max_token_in_census(
     Ok(max_token)
 }
 
-/// One residual-stream event after match finding.
+/// One residual-stream event after match finding (`u16` context keeps `LzEvent`
+/// compact at 12 B instead of 24 B on 64-bit hosts).
 #[derive(Debug, Clone, Copy)]
 enum LzEvent {
     Lit {
-        ctx: usize,
+        ctx: u16,
         value: u32,
     },
     Copy {
-        ctx: usize,
+        ctx: u16,
         length: u32,
         raw_distance: u32,
     },
@@ -4077,7 +4104,7 @@ enum LzEvent {
 /// linear scan.
 #[cfg(test)]
 fn greedy_lz77_events(
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     min_length: u32,
     max_length: u32,
     dist_multiplier: u32,
@@ -4086,7 +4113,7 @@ fn greedy_lz77_events(
 }
 
 fn greedy_lz77_events_mode(
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     min_length: u32,
     max_length: u32,
     dist_multiplier: u32,
@@ -4103,7 +4130,7 @@ fn greedy_lz77_events_mode(
 /// hash/ring table (zero heap allocation for chain links), no 32-special-distance
 /// per-pixel probe, and no 1-step lazy lookahead.
 fn greedy_lz77_events_fast(
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     min_length: u32,
     max_length: u32,
     dist_multiplier: u32,
@@ -4237,7 +4264,7 @@ fn greedy_lz77_events_fast(
 /// 1-step lazy match lookahead so long vertical/2D copies are never missed even
 /// when constant-zero runs saturate a hash bucket.
 fn greedy_lz77_events_lookback(
-    events: &[(usize, u32)],
+    events: &[(u16, u32)],
     min_length: u32,
     max_length: u32,
     dist_multiplier: u32,
@@ -4436,7 +4463,7 @@ fn greedy_lz77_events_lookback(
 }
 
 /// 3-symbol residual hash for the LZ77 chain (bucketed by `mask = 2^k - 1`).
-fn residual_lz77_hash3(events: &[(usize, u32)], i: usize, mask: usize) -> usize {
+fn residual_lz77_hash3(events: &[(u16, u32)], i: usize, mask: usize) -> usize {
     let a = events.get(i).map_or(0, |e| e.1);
     let b = events.get(i + 1).map_or(0, |e| e.1);
     let c = events.get(i + 2).map_or(0, |e| e.1);
@@ -4448,7 +4475,7 @@ fn residual_lz77_hash3(events: &[(usize, u32)], i: usize, mask: usize) -> usize 
     (h as usize) & mask
 }
 
-fn insert_lz77_chain(events: &[(usize, u32)], pos: usize, head: &mut [u32], prev: &mut [u32]) {
+fn insert_lz77_chain(events: &[(u16, u32)], pos: usize, head: &mut [u32], prev: &mut [u32]) {
     // Sentinel matching `greedy_lz77_events_lookback`'s chain terminator.
     const NONE: u32 = u32::MAX;
     if pos + 2 >= events.len() || head.is_empty() {
@@ -4823,7 +4850,7 @@ fn collect_residuals_indices(
     source: &ModularSource,
     indices: &[usize],
     rect: Option<Rect>,
-) -> Result<Vec<(usize, u32)>> {
+) -> Result<Vec<(u16, u32)>> {
     collect_residuals_indices_stream(source, indices, rect, 0)
 }
 
@@ -4832,7 +4859,7 @@ fn collect_residuals_indices_stream(
     indices: &[usize],
     rect: Option<Rect>,
     stream_index: u32,
-) -> Result<Vec<(usize, u32)>> {
+) -> Result<Vec<(u16, u32)>> {
     let mut out = Vec::new();
     for (local_idx, &i) in indices.iter().enumerate() {
         let Some(ch) = source.channels.get(i) else {
@@ -5026,7 +5053,7 @@ fn collect_plane_residuals(
     tree: &MaTree,
     local_channel: u32,
     stream_index: u32,
-    out: &mut Vec<(usize, u32)>,
+    out: &mut Vec<(u16, u32)>,
 ) -> Result<()> {
     if tree.uses_weighted_state() {
         return collect_plane_residuals_weighted(
@@ -5096,7 +5123,11 @@ fn collect_plane_residuals(
             let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
             let prediction = predict_at(&at, x, y, rect.width, predictor);
             let packed = pack_scaled_residual(at(x, y), prediction, offset, multiplier)?;
-            out.push((ctx, packed));
+            let ctx_u16 = u16::try_from(ctx).map_err(|_| EncodeError::ValueOutOfRange {
+                what: "modular context",
+                value: i64::try_from(ctx).unwrap_or(i64::MAX),
+            })?;
+            out.push((ctx_u16, packed));
         }
     }
     Ok(())
@@ -5111,7 +5142,7 @@ fn collect_plane_residuals_weighted(
     tree: &MaTree,
     local_channel: u32,
     stream_index: u32,
-    out: &mut Vec<(usize, u32)>,
+    out: &mut Vec<(u16, u32)>,
 ) -> Result<()> {
     use jpxl_core::limits::{AllocGuard, Limits};
     use jpxl_core::modular_weighted::WeightedState;
@@ -5158,7 +5189,11 @@ fn collect_plane_residuals_weighted(
                 value: sample,
             })?;
             wp_state.update(x, &wp, sample_i32);
-            out.push((ctx, packed));
+            let ctx_u16 = u16::try_from(ctx).map_err(|_| EncodeError::ValueOutOfRange {
+                what: "modular context",
+                value: i64::try_from(ctx).unwrap_or(i64::MAX),
+            })?;
+            out.push((ctx_u16, packed));
         }
         wp_state.advance_row();
     }
@@ -5179,7 +5214,7 @@ fn collect_plane_residuals_lossy(
     tree: &MaTree,
     local_channel: u32,
     stream_index: u32,
-    out: &mut Vec<(usize, u32)>,
+    out: &mut Vec<(u16, u32)>,
 ) -> Result<()> {
     use jpxl_core::limits::{AllocGuard, Limits};
     use jpxl_core::modular_weighted::WeightedState;
@@ -5269,7 +5304,11 @@ fn collect_plane_residuals_lossy(
             if let (Some(wp_s), Some(wp)) = (wp_state.as_mut(), wp_pred.as_ref()) {
                 wp_s.update(x, wp, rec_sample);
             }
-            out.push((ctx, pack_signed(q_i32)));
+            let ctx_u16 = u16::try_from(ctx).map_err(|_| EncodeError::ValueOutOfRange {
+                what: "modular context",
+                value: i64::try_from(ctx).unwrap_or(i64::MAX),
+            })?;
+            out.push((ctx_u16, pack_signed(q_i32)));
         }
         if let Some(ref mut wp_s) = wp_state {
             wp_s.advance_row();
@@ -5635,7 +5674,7 @@ mod tests {
 
     #[test]
     fn greedy_lz77_collapses_a_long_run() {
-        let events: Vec<(usize, u32)> = (0..40).map(|_| (0usize, 0u32)).collect();
+        let events: Vec<(u16, u32)> = (0..40).map(|_| (0u16, 0u32)).collect();
         // dist_multiplier 0: raw = distance - 1.
         let coded = greedy_lz77_events(&events, 3, 34, 0);
         assert!(
@@ -5679,7 +5718,7 @@ mod tests {
             h ^= h >> 16;
             h = h.wrapping_mul(0x7feb_352d);
             h ^= h >> 15;
-            events.push((0usize, h | 1));
+            events.push((0u16, h | 1));
         }
         for x in 0..width {
             events.push(events[x]);
@@ -5721,11 +5760,11 @@ mod tests {
         let mut events = Vec::new();
         for _ in 0..8 {
             for v in 0..64u32 {
-                events.push((0usize, v));
+                events.push((0u16, v));
             }
         }
         for _ in 0..100 {
-            events.push((0usize, 7));
+            events.push((0u16, 7));
         }
         let width = 64u32;
         let lookback = residual_lz77_lookback(width);
@@ -5779,7 +5818,7 @@ mod tests {
     fn residual_lz77_is_not_forced_when_plain_wins() {
         // Single-symbol residual streams are already near-free under ANS; LZ77
         // must not be forced when it is larger (adopt-if-cheaper).
-        let events: Vec<(usize, u32)> = vec![(0, 0); 256];
+        let events: Vec<(u16, u32)> = vec![(0, 0); 256];
         let plain = encode_ans_stream_plain(1, &events).expect("plain");
         let mut w = BitWriter::new();
         write_ans_stream(&mut w, 1, &events, 16, true).expect("write");
@@ -5797,7 +5836,7 @@ mod tests {
         let mut events = Vec::with_capacity(32 * 40);
         for _ in 0..40 {
             for v in 0..32u32 {
-                events.push((0usize, v));
+                events.push((0u16, v));
             }
         }
         let plain = encode_ans_stream_plain(1, &events).expect("plain");
@@ -5820,7 +5859,7 @@ mod tests {
             h ^= h >> 16;
             h = h.wrapping_mul(0x7feb_352d);
             h ^= h >> 15;
-            events.push((0usize, h | 1));
+            events.push((0u16, h | 1));
         }
         // Repeat the 320-wide row (distance 320 > 256 lookback).
         for x in 0..width {
@@ -5829,7 +5868,7 @@ mod tests {
         // Plus a near-repeating 16-symbol period (distance 16 <= 256 lookback).
         for _ in 0..8 {
             for v in 1..=16u32 {
-                events.push((0usize, v));
+                events.push((0u16, v));
             }
         }
         let coded = greedy_lz77_events_fast(&events, 3, 200, width as u32);

@@ -107,6 +107,37 @@ pub(crate) struct TrainedModel {
     pub hybrid_uint: Vec<HybridUintPlan>,
 }
 
+/// Precomputed `n * log2(n)` for `0..=8192` (64 KiB, L1/L2 resident).
+/// Removes divisions and per-bin `f64::log2` calls from `price_merged`, which
+/// evaluates tens of thousands of candidate cluster merges per entropy training.
+fn n_log2_n_table() -> &'static [f64] {
+    static TABLE: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v = Vec::with_capacity(8193);
+        v.push(0.0);
+        for n in 1u32..=8192 {
+            let nf = f64::from(n);
+            v.push(nf * nf.log2());
+        }
+        v
+    })
+}
+
+#[inline]
+fn n_log2_n(c: u64, lut: &[f64]) -> f64 {
+    if let Ok(idx) = usize::try_from(c)
+        && let Some(&val) = lut.get(idx)
+    {
+        return val;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "counts stay far inside f64's exact range"
+    )]
+    let cf = c as f64;
+    cf * cf.log2()
+}
+
 /// Per-config pre-tokenized histogram for exact, allocation-free edge pricing.
 ///
 /// Every field is strictly additive across disjoint merges:
@@ -126,12 +157,20 @@ impl CachedTokens {
         config: (u32, u32, u32),
         table: &[(u8, u8)],
     ) -> Option<Self> {
+        Self::from_iter(values.iter().copied(), config, table)
+    }
+
+    fn from_iter(
+        values: impl IntoIterator<Item = (u32, u64)>,
+        config: (u32, u32, u32),
+        table: &[(u8, u8)],
+    ) -> Option<Self> {
         let config = HybridUintConfig::new(config.0, config.1, config.2).ok()?;
         let mut counts = [0u64; 256];
         let mut len = 0usize;
         let mut total = 0u64;
         let mut raw_bits = 0.0f64;
-        for &(value, count) in values {
+        for (value, count) in values {
             let (index, bits) =
                 if let Some(&(token, bits)) = table.get(usize::try_from(value).ok()?) {
                     (usize::from(token), u32::from(bits))
@@ -162,30 +201,32 @@ impl CachedTokens {
         if total == 0 {
             return 0.0;
         }
-        let len = a.counts.len().max(b.counts.len());
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "counts stay far inside f64's exact range"
-        )]
-        let total_f = total as f64;
-        let mut shannon = 0.0f64;
-        for i in 0..len {
-            let c = a.counts.get(i).copied().unwrap_or(0) + b.counts.get(i).copied().unwrap_or(0);
-            if c != 0 {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "counts stay far inside f64's exact range"
-                )]
-                let cf = c as f64;
-                let p = cf / total_f;
-                shannon += -cf * p.log2();
+        let lut = n_log2_n_table();
+        let (short, long) = if a.counts.len() <= b.counts.len() {
+            (a.counts.as_slice(), b.counts.as_slice())
+        } else {
+            (b.counts.as_slice(), a.counts.as_slice())
+        };
+        let mut sum_c_log2_c = 0.0f64;
+        for (&ca, &cb) in short.iter().zip(long.iter()) {
+            let c = ca + cb;
+            if c > 1 {
+                sum_c_log2_c += n_log2_n(c, lut);
             }
         }
+        if let Some(tail) = long.get(short.len()..) {
+            for &c in tail {
+                if c > 1 {
+                    sum_c_log2_c += n_log2_n(c, lut);
+                }
+            }
+        }
+        let shannon = (n_log2_n(total, lut) - sum_c_log2_c).max(0.0);
         #[allow(
             clippy::cast_precision_loss,
             reason = "alphabet sizes stay small; tokens are logarithmic in value"
         )]
-        let signal = HISTOGRAM_FIXED_BITS + HISTOGRAM_PER_SYMBOL_BITS * len.max(1) as f64;
+        let signal = HISTOGRAM_FIXED_BITS + HISTOGRAM_PER_SYMBOL_BITS * long.len().max(1) as f64;
         shannon + (a.raw_bits + b.raw_bits) + signal
     }
 
@@ -381,19 +422,14 @@ fn price_tokens(values: &[(u32, u64)], config: (u32, u32, u32), table: &[(u8, u8
     if total == 0 {
         return Some(0.0);
     }
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "counts stay far inside f64's exact range"
-    )]
-    let shannon: f64 = token_counts
-        .iter()
-        .copied()
-        .filter(|&c| c != 0)
-        .map(|c| {
-            let p = c as f64 / total as f64;
-            -(c as f64) * p.log2()
-        })
-        .sum();
+    let lut = n_log2_n_table();
+    let mut sum_c_log2_c = 0.0f64;
+    for &c in token_counts {
+        if c > 1 {
+            sum_c_log2_c += n_log2_n(c, lut);
+        }
+    }
+    let shannon = (n_log2_n(total, lut) - sum_c_log2_c).max(0.0);
     // Alphabet size for the signaling estimate: tokens up to the largest.
     let alphabet = token_counts
         .iter()
@@ -837,7 +873,9 @@ pub(crate) fn train_bounded_with_executor(
 
 #[cfg(feature = "g5-bounded-entropy")]
 fn bounded_candidate_configs(census: &CensusSink) -> Vec<(u32, u32, u32)> {
-    let mut aggregate = std::collections::BTreeMap::<u32, u64>::new();
+    const DENSE_LEN: usize = 2048;
+    let mut dense = [0u64; DENSE_LEN];
+    let mut overflow = std::collections::BTreeMap::<u32, u64>::new();
     for index in 0..census.len() {
         let Some(histogram) = census.histogram(jpxl_encode::vardct::ids::PreContextId::new(
             u32::try_from(index).unwrap_or(u32::MAX),
@@ -845,11 +883,25 @@ fn bounded_candidate_configs(census: &CensusSink) -> Vec<(u32, u32, u32)> {
             continue;
         };
         for (value, count) in histogram.iter() {
-            let slot = aggregate.entry(value).or_default();
-            *slot = slot.saturating_add(u64::from(count));
+            if let Ok(idx) = usize::try_from(value)
+                && let Some(slot) = dense.get_mut(idx)
+            {
+                *slot = slot.saturating_add(u64::from(count));
+            } else {
+                let slot = overflow.entry(value).or_default();
+                *slot = slot.saturating_add(u64::from(count));
+            }
         }
     }
-    let values: Vec<(u32, u64)> = aggregate.into_iter().collect();
+    let mut values: Vec<(u32, u64)> = Vec::with_capacity(256 + overflow.len());
+    for (idx, &count) in dense.iter().enumerate() {
+        if count != 0
+            && let Ok(v) = u32::try_from(idx)
+        {
+            values.push((v, count));
+        }
+    }
+    values.extend(overflow);
     let Some(&legacy) = FAST_CANDIDATE_CONFIGS.first() else {
         return Vec::new();
     };
@@ -1035,24 +1087,64 @@ fn train_with_configs(
     // `(fingerprint, cluster_id)` order in O(log N) per merge.
     let order: Vec<usize> = live_set.iter().map(|&(_, i)| i).collect();
 
-    // (saving_key, a, b, gen_a, gen_b) — BinaryHeap on f64 via sortable bits.
-    let mut queue: std::collections::BinaryHeap<(i64, usize, usize, u32, u32)> =
-        std::collections::BinaryHeap::new();
+    #[derive(Clone, Copy)]
+    struct MergeEdge {
+        saving_key: i64,
+        a: usize,
+        b: usize,
+        gen_a: u32,
+        gen_b: u32,
+        merged_cost: f64,
+        merged_config: (u32, u32, u32),
+    }
+    impl PartialEq for MergeEdge {
+        fn eq(&self, other: &Self) -> bool {
+            (self.saving_key, self.a, self.b, self.gen_a, self.gen_b)
+                == (other.saving_key, other.a, other.b, other.gen_a, other.gen_b)
+        }
+    }
+    impl Eq for MergeEdge {}
+    impl PartialOrd for MergeEdge {
+        fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for MergeEdge {
+        fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+            (self.saving_key, self.a, self.b, self.gen_a, self.gen_b).cmp(&(
+                other.saving_key,
+                other.a,
+                other.b,
+                other.gen_a,
+                other.gen_b,
+            ))
+        }
+    }
+
+    let mut queue: std::collections::BinaryHeap<MergeEdge> = std::collections::BinaryHeap::new();
     #[allow(
         clippy::cast_possible_truncation,
         reason = "savings are bounded by total census bits, far inside i64 scaled by 256"
     )]
-    let push_edge = |queue: &mut std::collections::BinaryHeap<(i64, usize, usize, u32, u32)>,
+    let push_edge = |queue: &mut std::collections::BinaryHeap<MergeEdge>,
                      clusters: &[Cluster],
                      a: usize,
                      b: usize| {
         let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
             return;
         };
-        let (merged_cost, _) = best_config_merged(ca, cb, candidates);
+        let (merged_cost, merged_config) = best_config_merged(ca, cb, candidates);
         let saving = ca.cost + cb.cost + CLUSTER_OVERHEAD_BITS - merged_cost;
         if saving > 0.0 {
-            queue.push(((saving * 256.0) as i64, a, b, ca.generation, cb.generation));
+            queue.push(MergeEdge {
+                saving_key: (saving * 256.0) as i64,
+                a,
+                b,
+                gen_a: ca.generation,
+                gen_b: cb.generation,
+                merged_cost,
+                merged_config,
+            });
         }
     };
     // The initial window edges are all evaluated up front, in parallel when an
@@ -1069,21 +1161,29 @@ fn train_with_configs(
         let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
             return None;
         };
-        Some(best_config_merged(ca, cb, candidates).0)
+        Some(best_config_merged(ca, cb, candidates))
     });
     #[allow(
         clippy::cast_possible_truncation,
         reason = "savings are bounded by total census bits, far inside i64 scaled by 256"
     )]
-    for (&(a, b), merged_cost) in initial_edges.iter().zip(initial_costs) {
-        let (Some(merged_cost), Some(ca), Some(cb)) =
-            (merged_cost, clusters.get(a), clusters.get(b))
+    for (&(a, b), merged) in initial_edges.iter().zip(initial_costs) {
+        let (Some((merged_cost, merged_config)), Some(ca), Some(cb)) =
+            (merged, clusters.get(a), clusters.get(b))
         else {
             continue;
         };
         let saving = ca.cost + cb.cost + CLUSTER_OVERHEAD_BITS - merged_cost;
         if saving > 0.0 {
-            queue.push(((saving * 256.0) as i64, a, b, ca.generation, cb.generation));
+            queue.push(MergeEdge {
+                saving_key: (saving * 256.0) as i64,
+                a,
+                b,
+                gen_a: ca.generation,
+                gen_b: cb.generation,
+                merged_cost,
+                merged_config,
+            });
         }
     }
 
@@ -1091,17 +1191,15 @@ fn train_with_configs(
     // cluster, so the loop runs at most `n - 1` times; stale entries are
     // dropped by their generation stamps.
     let mut live = clusters.len();
-    while let Some((_, a, b, gen_a, gen_b)) = queue.pop() {
+    while let Some(edge) = queue.pop() {
+        let (a, b, gen_a, gen_b) = (edge.a, edge.b, edge.gen_a, edge.gen_b);
         let (Some(ca), Some(cb)) = (clusters.get(a), clusters.get(b)) else {
             continue;
         };
         if ca.generation != gen_a || cb.generation != gen_b || ca.contexts.is_empty() {
             continue;
         }
-        let (merged_cost, merged_config) = best_config_merged(ca, cb, candidates);
-        if ca.cost + cb.cost + CLUSTER_OVERHEAD_BITS - merged_cost <= 0.0 {
-            continue;
-        }
+        let (merged_cost, merged_config) = (edge.merged_cost, edge.merged_config);
         // Merge b into a.
         let old_fp_a = ca.fp;
         let old_fp_b = cb.fp;
