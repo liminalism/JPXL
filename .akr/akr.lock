@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:2ea0bd69d5a31a6adad03fc2e25d3c3e440ac6c71e7618073117905d705115d1"
+    source_graph "sha256:bb046d34671e53a8158af1789bfe71f76806f4c4b9011a312d3c4d03eee4072d"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/jpegxl-rs/decisions.akr" {
 }
 
 source ".akr/records/jpegxl-rs/evidence.akr" {
-    hash "sha256:71e069959d4fcae9fef76d0a513a1621aeadc4dbf3e0b0f379b1dba6bc8ce0d3"
-    records 783
+    hash "sha256:c7c62a6cbf5113cb6e3d90a9b55e791b8524da9fca3c50577a9e9b5482581e2d"
+    records 784
 }
 
 source ".akr/records/jpegxl-rs/milestones.akr" {
@@ -39,8 +39,8 @@ source ".akr/records/jpegxl-rs/milestones.akr" {
 }
 
 source ".akr/records/jpegxl-rs/observations.akr" {
-    hash "sha256:f4c98940d90928cbffe79b0badbfbf8b1d6684acea9a24367595a91138ff2290"
-    records 167
+    hash "sha256:847644fe5fff165d39930dcdd046122b32324dbdaee4a145a7849f4a7c4e5485"
+    records 168
 }
 
 source ".akr/records/jpegxl-rs/papercuts.akr" {
@@ -6372,6 +6372,11 @@ seal @jpegxl-rs.evidence.enc-p4-pass5-identity-memory-2026-12-22/1 {
     hash "sha256:766193e79ccc2161c982590d82ade08bbd7dfe10e628b650a1079565ff4972b1"
 }
 
+seal @jpegxl-rs.evidence.enc-p4-pass6-verification-2026-12-22/1 {
+    state verified
+    hash "sha256:b87f2c2037cc9a91055208fdc1a7514608ef9c44a71e617c8693b2f3c1d94503"
+}
+
 seal @jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 {
     state verified
     hash "sha256:0622b27d4902023689fb9c67b8607b091af6335807f09836a354f0c8729e49cb"
@@ -9900,6 +9905,11 @@ seal @jpegxl-rs.observation.enc-p3-pass6-dev-full-and-qguard/1 {
 seal @jpegxl-rs.observation.enc-p4-pass5-closure-2026-12-22/1 {
     state verified
     hash "sha256:b6295e7f7636b27cf81c75e652d194398ab58e9a617cc96cacfb0ebdd6b26b61"
+}
+
+seal @jpegxl-rs.observation.enc-p4-pass6-local-closure-2026-12-22/1 {
+    state verified
+    hash "sha256:d974959fde094008b4fcb83831a59996477b7af463b9f3e45893f9bb9b499dc9"
 }
 
 seal @jpegxl-rs.observation.enc-p5-large-image-exact-speed/1 {

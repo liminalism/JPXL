@@ -843,6 +843,39 @@ record jpegxl-rs.observation.enc-p4-pass5-closure-2026-12-22/1 : observation {
     author "dk"
 }
 
+record jpegxl-rs.observation.enc-p4-pass6-local-closure-2026-12-22/1 : observation {
+    title "Pass 6 local 32-image P0 benchmark, qpv2 retrain, SSIM2 audit, and P5 Modular sweep"
+    state verified
+    statement """
+        Pass 6 (commit 53377260b60cb70c125daed685791cdb9946d429) was measured locally on Windows x86_64 (20 logical CPUs, AVX2, rustc 1.97.1) across all 32 canonical P0 images at 4 threads using paired 2-repeat HIGH_PRIORITY_CLASS runs against local oracle cjxl v0.13.0 (196a43d9) -e 7. Raw logs live under .agent/scratch/enc-p4/ and .agent/scratch/retrain_qpv2/; frozen report: JPXL/docs/experiments/2026-12-22-pass6-local-closure-and-retrain.md.
+
+        P0 32-image paired speedup and RSS (vs local baseline 0b8de129):
+        - b-fast-1.0 (31/32, rgba16_transparent_rgb TargetUnreachable below 162 KB lossless 16-bit alpha floor): median 1.247x [1.193..1.309] (gm 1.217x, up from 1.208x), med RSS 0.691x (down from 0.753x), gm bytes 0.913x.
+        - b-balanced-1.0 (31/32): median 1.144x [0.998..1.281] (gm 1.116x, up from 1.033x), med RSS 0.715x (down from 0.752x), gm bytes 0.914x.
+        - q-fast-85 (32/32): median 0.856x [0.794..0.979] (gm 0.915x, +12.6% over 0.760x), med RSS 1.032x (down from 1.142x), gm bytes 0.703x.
+        - q-balanced-85 (32/32): median 0.805x [0.736..0.853] (gm 0.827x, +27.4% over 0.632x), med RSS 1.033x (down from 1.174x), gm bytes 0.657x.
+
+        Local 20-core crossing predictor retraining (1,116 rows across 124 non-P0/non-holdout images, 104 cases, k=3; ext-holdout 100% blind):
+        - Blind ext-holdout (180 rows): median |ln error| 0.1179 -> 0.1048 (-11.1%), p90 0.4760 -> 0.4538, within-10% 45.6% -> 49.4%, edge_flat 0.1317 -> 0.0427 (3.1x), ui_text 0.4760 -> 0.3717 (-22%), log2_pixels domain 2.07 MP -> 14.5 MP.
+        - Independent rust-av SSIMULACRA2 audit (all 24 RGB8 P0 images decoded via djxl): q-fast-85 0/24 in-tree misses (min 85.47) and 1/24 external miss (edge_bike_1024 = 84.931, down from 3/24); q-balanced-85 0/24 in-tree misses (min 85.50) and 2/24 external misses (nat_bike = 84.612, diff_girl_road = 84.889, down from 7/24).
+
+        P5 Modular lossless sweep (10 stratified P0 images, 4t vs cjxl -d 0 -e 7): e1 1.783x speed / 1.429x bytes / 1.479x RSS; e3 0.444x / 1.107x / 1.694x; e5 0.228x / 0.885x / 1.706x (meets <=0.95x P5 byte bar); e7 0.200x / 0.845x / 1.708x. Default lossless kept at e=1.
+
+        Milestone @jpegxl-rs.milestone.enc-p4-throughput/1 standing: #identity and #memory remain closed with stronger margins (0.691x-1.033x RSS, 16/16 EXCT across 1/4/8/16t + scalar); #speed remains OPEN on q-* (0.856x / 0.805x vs 1.25x / 1.00x targets), where remaining gap is dominated by canonical perceptual probe cost (from_srgb8_arc + surrogate scoring + 2-probe renders).
+        """
+    observed_at git:53377260b60cb70c125daed685791cdb9946d429
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-bitstream/src/writer.rs",
+        "JPXL/crates/jpxl-entropy/src/encode/**",
+        "JPXL/crates/jpxl-encode/src/modular/mod.rs",
+        "JPXL/crates/jpxl-encode/src/vardct/**",
+        "JPXL/crates/jpxl-encode-policy/src/**",
+        "JPXL/crates/jpxl/src/lib.rs"
+    ]
+    author "dk"
+}
+
 record jpegxl-rs.observation.enc-p5-large-image-exact-speed/1 : observation {
     title "Pass 5 bit-exact AVX2 forward DCT, masked parallel AnalysisAtlas, and vb_comp fast paths cut large-image wall by 4.3-9.8%"
     state verified

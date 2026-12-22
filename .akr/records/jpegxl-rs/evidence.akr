@@ -1854,6 +1854,19 @@ record jpegxl-rs.evidence.enc-p4-pass5-identity-memory-2026-12-22/1 : evidence {
     author "dk"
 }
 
+record jpegxl-rs.evidence.enc-p4-pass6-verification-2026-12-22/1 : evidence {
+    title "Pass 6 release gates, 16/16 bit-identity, 9/9 lossless djxl roundtrip, and local P0/SSIM2 verification"
+    state verified
+    result pass
+    method command
+    observed_at git:53377260b60cb70c125daed685791cdb9946d429
+    command "cargo build/clippy -D warnings/test --release/fmt --check + local P0 32-image paired bench + 16-cell identity + 9-cell djxl lossless + 24-image rust-av SSIM2 audit"
+    summary """
+        Commit 53377260b60cb70c125daed685791cdb9946d429 passed all four workspace release gates (cargo build, clippy -D warnings, test --release, fmt --check), 16/16 EXCT thread+AVX2 bit-identity (1/4/8/16t + JPXL_DISABLE_AVX2=1), 9/9 EXACT djxl lossless roundtrip (e=1,5,7), 24-image independent rust-av SSIMULACRA2 floor audit (0/24 in-tree misses; external misses cut 3->1 on q-fast-85 and 7->2 on q-balanced-85), and 32-image paired P0 benchmark vs cjxl v0.13.0 -e 7 (b-fast 1.247x / 0.691x RSS, b-balanced 1.144x / 0.715x RSS, q-fast 0.856x / 1.032x RSS, q-balanced 0.805x / 1.033x RSS; #speed remains open on q-*).
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 : evidence {
     title "Wave 8 multi-group Patches, Splines, Noise, Upsampling, 2-pass Progressive, Near-Lossless, DeltaPalette, Lossy Squeeze, and RGBA8/16 pass all three decoders"
     state verified
