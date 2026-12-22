@@ -984,6 +984,14 @@ impl Encoder {
         Ok(self)
     }
 
+    /// Select the content-adaptive default lossless Modular planner
+    /// (`jpxl_encode::Effort::ADAPTIVE`).
+    #[must_use]
+    pub const fn with_adaptive_lossless(mut self) -> Self {
+        self.lossless_effort = jpxl_encode::Effort::ADAPTIVE;
+        self
+    }
+
     /// Limit section-parallel work to `threads` workers. One is serial.
     pub fn with_threads(mut self, threads: usize) -> Result<Self> {
         if threads == 0 {
@@ -2207,7 +2215,9 @@ impl Encoder {
         byte_cap: Option<usize>,
         evaluator: &mut jpxl_perceptual::PlanRenderEvaluator<'_>,
     ) -> Option<TextCompetition> {
-        use jpxl_encode_policy::colour_reduce::{ColourHistogram, reduce_with_histogram};
+        use jpxl_encode_policy::colour_reduce::{
+            ColourHistogram, PaletteMapping, build_palette_mapping, materialize_reduced_rgb_with,
+        };
         use jpxl_encode_policy::content_class::ROUTE_MAX_COLOURS;
 
         let (width, height, bits) = source.dimensions();
@@ -2230,31 +2240,41 @@ impl Encoder {
             | PerceptualSource::Gray8 { .. }
             | PerceptualSource::Gray16 { .. } => return None,
         };
-        let histogram = ColourHistogram::build(&rgb8, ROUTE_MAX_COLOURS)?;
+        let executor = self.resources.executor();
+        let histogram = ColourHistogram::build_with(&rgb8, ROUTE_MAX_COLOURS, Some(&executor))?;
         let over_cap = |bytes: usize| byte_cap.is_some_and(|cap| bytes >= cap);
 
         // Surrogate-guided binary search over `LADDER` (`~4x` faster half-res
-        // probes to locate the crossing rung), followed by mandatory canonical
-        // verification (`score_srgb8_candidate`) with upward step-correction if
-        // needed so the emitted candidate always holds `floor` canonically.
-        const LADDER: [u32; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
+        // probes mapped directly into Scale-1 without allocating a full-res
+        // reduced RGB buffer), followed by mandatory canonical verification
+        // (`score_srgb8_candidate`) with upward step-correction if needed so
+        // the emitted candidate always holds `floor` canonically.
+        const LADDER_ALL: [u32; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
+        const LADDER_HI_Q: [u32; 6] = [16, 32, 64, 128, 256, 512];
+        let ladder: &[u32] = if floor >= 80.0 {
+            &LADDER_HI_Q
+        } else {
+            &LADDER_ALL
+        };
         let mut attempts = Vec::new();
         let use_surrogate = width >= 32 && height >= 32;
         let mut lo_idx = 0usize;
-        let mut hi_idx = LADDER.len();
+        let mut hi_idx = ladder.len();
         let mut est_pass_idx: Option<usize> = None;
-        let mut est_reduced: Option<jpxl_encode_policy::colour_reduce::ReducedFrame> = None;
+        let mut est_mapping: Option<PaletteMapping> = None;
         if use_surrogate {
             while lo_idx < hi_idx {
                 let mid = lo_idx + (hi_idx - lo_idx) / 2;
-                let Some(&k) = LADDER.get(mid) else {
+                let Some(&k) = ladder.get(mid) else {
                     break;
                 };
-                let reduced = reduce_with_histogram(&rgb8, &histogram, k);
-                let s_score = if reduced.exact {
+                let mapping = build_palette_mapping(&histogram, k);
+                let s_score = if mapping.exact() {
                     100.0
                 } else {
-                    match evaluator.score_srgb8_surrogate(width, height, &reduced.rgb) {
+                    match evaluator.score_mapped_srgb8_surrogate(width, height, &rgb8, &|px| {
+                        mapping.map_pixel(px)
+                    }) {
                         Ok(s) => s,
                         Err(_) => {
                             lo_idx = mid + 1;
@@ -2264,7 +2284,7 @@ impl Encoder {
                 };
                 if s_score >= floor {
                     est_pass_idx = Some(mid);
-                    est_reduced = Some(reduced);
+                    est_mapping = Some(mapping);
                     hi_idx = mid;
                 } else {
                     lo_idx = mid + 1;
@@ -2280,12 +2300,13 @@ impl Encoder {
             // Canonically verify `start_idx`, stepping up the ladder if the
             // half-res surrogate overestimated the canonical score.
             let mut idx = start_idx;
-            let mut cached = est_reduced.take();
-            while let Some(&k) = LADDER.get(idx) {
+            let mut cached = est_mapping.take();
+            while let Some(&k) = ladder.get(idx) {
                 let start = std::time::Instant::now();
-                let reduced = cached
+                let mapping = cached
                     .take()
-                    .unwrap_or_else(|| reduce_with_histogram(&rgb8, &histogram, k));
+                    .unwrap_or_else(|| build_palette_mapping(&histogram, k));
+                let reduced = materialize_reduced_rgb_with(&rgb8, &mapping, Some(&executor));
                 let reduce_us = start.elapsed().as_micros();
                 let (score, score_us) = if reduced.exact {
                     (100.0, 0u128)
@@ -2308,7 +2329,7 @@ impl Encoder {
                     hit_exact = reduced.exact;
                     best_pass = Some((k, reduced, score));
                     if idx > 0 {
-                        lo_fail_k = LADDER.get(idx - 1).copied().unwrap_or(0);
+                        lo_fail_k = ladder.get(idx - 1).copied().unwrap_or(0);
                     }
                     break;
                 }
@@ -2319,14 +2340,15 @@ impl Encoder {
             // Fallback canonical binary search when frame is too small for
             // surrogate or no surrogate rung reached `floor`.
             let mut c_lo = 0usize;
-            let mut c_hi = LADDER.len();
+            let mut c_hi = ladder.len();
             while c_lo < c_hi {
                 let mid = c_lo + (c_hi - c_lo) / 2;
-                let Some(&k) = LADDER.get(mid) else {
+                let Some(&k) = ladder.get(mid) else {
                     break;
                 };
                 let start = std::time::Instant::now();
-                let reduced = reduce_with_histogram(&rgb8, &histogram, k);
+                let mapping = build_palette_mapping(&histogram, k);
+                let reduced = materialize_reduced_rgb_with(&rgb8, &mapping, Some(&executor));
                 let reduce_us = start.elapsed().as_micros();
                 let (score, score_us) = if reduced.exact {
                     (100.0, 0u128)
@@ -2375,7 +2397,8 @@ impl Encoder {
                         break;
                     }
                     let start = std::time::Instant::now();
-                    let reduced = reduce_with_histogram(&rgb8, &histogram, mid_k);
+                    let mapping = build_palette_mapping(&histogram, mid_k);
+                    let reduced = materialize_reduced_rgb_with(&rgb8, &mapping, Some(&executor));
                     let reduce_us = start.elapsed().as_micros();
                     let (score, score_us) = if reduced.exact {
                         (100.0, 0u128)
@@ -2588,7 +2611,7 @@ impl Encoder {
             premultiplied_alpha: self.premultiplied_alpha,
             ..jpxl_encode::EncodeOptions::default()
         };
-        Ok(self.finish(jpxl_encode::encode(&image, &options)?, bits_per_sample))
+        Ok(self.finish(jpxl_encode::encode_owned(image, &options)?, bits_per_sample))
     }
 
     fn apply_lossy_options(&self, request: &mut jpxl_encode_policy::EncodeRequest) {
@@ -2771,7 +2794,9 @@ pub fn rate_text_precheck_srgb8(
     resources: jpxl_encode::EncodeResources,
     colour_space: ColourSpace,
 ) -> RateTextPrecheck {
-    use jpxl_encode_policy::colour_reduce::{ColourHistogram, reduce_with_histogram};
+    use jpxl_encode_policy::colour_reduce::{
+        ColourHistogram, build_palette_mapping, materialize_reduced_rgb_with,
+    };
     use jpxl_encode_policy::content_class::{ContentClass, ROUTE_MAX_COLOURS, classify_srgb8};
 
     let hint = classify_srgb8(width, height, rgb);
@@ -2800,11 +2825,14 @@ pub fn rate_text_precheck_srgb8(
         return RateTextPrecheck::LosslessFits(cs);
     }
 
-    let Some(histogram) = ColourHistogram::build(rgb, ROUTE_MAX_COLOURS) else {
+    let executor = resources.executor();
+    let Some(histogram) = ColourHistogram::build_with(rgb, ROUTE_MAX_COLOURS, Some(&executor))
+    else {
         return RateTextPrecheck::Skip;
     };
     let try_k = |k: u32| -> Option<(Vec<u8>, Vec<u8>, u64, bool)> {
-        let reduced = reduce_with_histogram(rgb, &histogram, k);
+        let mapping = build_palette_mapping(&histogram, k);
+        let reduced = materialize_reduced_rgb_with(rgb, &mapping, Some(&executor));
         let cs = encode_text_modular_candidate_at(
             width,
             height,

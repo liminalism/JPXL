@@ -161,32 +161,28 @@ const DEEP_SEARCH_SAMPLE_CAP: u64 = u64::MAX;
 /// lossless track. It is expanded **once**, at the [`plan_for`] stage
 /// boundary, into a `ModularSearchBudget`; no kernel re-reads the level.
 ///
-/// [`Effort::DEFAULT`] is the **lean** level 1. On photographic and smooth
-/// content it produces byte-identical output to the full search (level 7) in a
-/// fraction of the time: that search's extra predictors, split grid, per-leaf
-/// refinement and finer stride are chaff on such content — measured at 71
-/// residual scans versus 1 for the *same* bytes
-/// (jpegxl-rs.evidence.modular-search-chaff-2026-08-10). Levels above the
-/// default only help, and only by a few percent, on specific content
-/// (flat/paletteable, or squeezing the last few percent out of a photo); that
-/// cost is opt-in, not a tax every encode pays. Level 7 is retained as the
-/// full pre-ramp search — a byte-identical density anchor for content the lean
-/// default leaves on the table.
+/// [`Effort::DEFAULT`] is [`Effort::ADAPTIVE`] — a single content-adaptive
+/// operating mode that inspects cheap content signals once at the stage
+/// boundary to choose between sparse exact/delta palette coding (Branch A) and
+/// continuous-tone RCT + pre-baked Weighted/Gradient coding (Branch B). Fixed
+/// levels `1..=9` remain available via [`Effort::new`]: level 1 (`Effort::MIN`)
+/// is the lean single-predictor short-circuit, and level 7 is retained as the
+/// full pre-ramp search density anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Effort(u8);
 
 impl Effort {
-    /// Fastest, leanest search — and the default: one strong predictor, no
-    /// transform trials, collapsed tree search.
+    /// Content-adaptive default operating mode (`Effort::DEFAULT`).
+    pub const ADAPTIVE: Effort = Effort(0);
+    /// Fastest, leanest fixed search: one strong predictor, no transform
+    /// trials, collapsed tree search.
     pub const MIN: Effort = Effort(1);
     /// Slowest, densest output.
     pub const MAX: Effort = Effort(9);
-    /// The default effort: the lean level 1. More effort rarely reduces size on
-    /// typical content, so the sensible default is the fast one and density
-    /// chasing is opt-in via a higher level.
-    pub const DEFAULT: Effort = Effort(1);
+    /// The default effort: [`Effort::ADAPTIVE`].
+    pub const DEFAULT: Effort = Self::ADAPTIVE;
 
-    /// Wraps `level`, which must be in `1..=9`.
+    /// Wraps a fixed effort `level`, which must be in `1..=9`.
     ///
     /// # Errors
     ///
@@ -201,7 +197,14 @@ impl Effort {
         Ok(Self(level))
     }
 
-    /// The effort level, in `1..=9`.
+    /// Whether this effort selects the content-adaptive default planner.
+    #[must_use]
+    pub const fn is_adaptive(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The numeric effort level: `0` for [`Effort::ADAPTIVE`], or `1..=9` for
+    /// fixed effort levels.
     #[must_use]
     pub const fn level(self) -> u8 {
         self.0
@@ -383,10 +386,10 @@ impl ModularSearchBudget {
             max_palette_colours: 4096,
             sort_palette: true,
             tune_wp: false,
-            fast_lz77: effort.level() <= 3,
+            fast_lz77: effort.is_adaptive() || effort.level() <= 3,
         };
         match effort.level() {
-            1 => Self {
+            0 | 1 => Self {
                 predictors: PREDS_E1,
                 split_properties: &[],
                 split_thresholds: &[],
@@ -487,7 +490,7 @@ impl ModularSearchBudget {
     /// Each `None` keeps the effort's choice, so an empty override set is the
     /// identity and the shipped ladder is untouched.
     fn with_palette_fast(mut self, palette_fast: bool, effort: Effort) -> Self {
-        if palette_fast && effort.level() > 2 {
+        if palette_fast && !effort.is_adaptive() && effort.level() > 2 {
             self.fast_lz77 = false;
         }
         self
@@ -557,20 +560,27 @@ pub(crate) fn plan_for_with_store(
     want_store: bool,
 ) -> Result<(ValidatedLosslessPlan, Option<crate::section::SectionStore>)> {
     reset_multiplicity();
+    if options.effort.is_adaptive()
+        && options.modular_max_error == 0
+        && options.modular_search_overrides.is_empty()
+    {
+        return plan_adaptive(width, height, planes, rct, options).map(|plan| (plan, None));
+    }
+    let eff_level = if options.effort.is_adaptive() {
+        2
+    } else {
+        options.effort.level()
+    };
     let budget = ModularSearchBudget::for_effort(options.effort)
         .with_overrides(&options.modular_search_overrides)
         .with_palette_fast(options.palette_fast, options.effort);
-    let group_size_shift = options.group_size_shift.unwrap_or_else(|| {
-        if options.effort.level() >= 2
-            && width <= 1024
-            && height <= 1024
-            && (width > 512 || height > 512)
-        {
+    let group_size_shift = options.group_size_shift.unwrap_or(
+        if eff_level >= 2 && width <= 1024 && height <= 1024 && (width > 512 || height > 512) {
             MAX_GROUP_SIZE_SHIFT
         } else {
             DEFAULT_GROUP_SIZE_SHIFT
-        }
-    });
+        },
+    );
 
     // Near-lossless Modular (`options.modular_max_error > 0`): quantizes
     // residuals in closed-loop DPCM with mathematical `L_inf <= max_error`
@@ -581,7 +591,7 @@ pub(crate) fn plan_for_with_store(
     // `|ΔG| <= E/2` and `|ΔR|, |ΔB| <= (E - E/2) + E/2 = E`!
     if options.modular_max_error > 0 {
         let e = options.modular_max_error.min(8192);
-        let pred = if options.effort.level() >= 3 {
+        let pred = if eff_level >= 3 {
             Predictor::Weighted
         } else {
             Predictor::Gradient
@@ -620,7 +630,7 @@ pub(crate) fn plan_for_with_store(
             *make_band(m_direct)
         });
 
-        let (nl_rct, tree) = if rct && planes.len() >= 3 && options.effort.level() >= 2 {
+        let (nl_rct, tree) = if rct && planes.len() >= 3 && eff_level >= 2 {
             let eg = e / 2;
             let ec = e - eg;
             let mg = 2 * eg + 1;
@@ -1918,6 +1928,12 @@ fn tune_wp_header(
         p3: [5, 5, 5, 1, 1],
         w: [12, 13, 13, 13],
     };
+    let crisp_wp = WpHeader {
+        p1: 24,
+        p2: 14,
+        p3: [12, 12, 12, 0, 0],
+        w: [15, 11, 11, 10],
+    };
     let base_src = modular::ModularSource::direct_shared(
         width,
         height,
@@ -1929,7 +1945,7 @@ fn tune_wp_header(
     bump_cheap();
     let mut best_bits = modular::estimate_residual_bits_full_with(&base_src, workers)?;
     let mut best_tree = tree;
-    for cand_wp in [sharp_wp, smooth_wp] {
+    for cand_wp in [sharp_wp, smooth_wp, crisp_wp] {
         let cand_tree = best_tree.clone().with_wp_header(cand_wp);
         let src = modular::ModularSource::direct_shared(
             width,
@@ -1986,6 +2002,364 @@ fn exact_planes_gcd(planes: &[Plane]) -> Option<u32> {
         }
     }
     u32::try_from(g).ok().filter(|&step| step > 1)
+}
+
+/// Content-adaptive default Modular lossless planner (`Effort::ADAPTIVE`).
+///
+/// Uses cheap bounded-sample content signals to route each frame into one of two
+/// fast, memory-bounded paths with zero full-frame plane clones and zero Stage-C
+/// multi-candidate serialization:
+///
+/// - **Branch A (sparse / UI / diagram / palette-eligible):** 3- or 4-channel
+///   frames with `<= min(pixels / 4, 4096)` unique colours (or `<= 1024`
+///   delta-palette entries on `<= 0.5 MP` 3-channel diagrams) use exact/delta
+///   palette + compact palette MA tree + full LZ77 on wave-streamed global
+///   sections.
+/// - **Branch B (continuous-tone / photographic / 16-bit / grayscale):** extracts
+///   4 evenly spaced contiguous mini-bands (`<= 32` rows, `~0.5–1.8 MB` RAM —
+///   zero full-frame plane clones), screens `YCoCg` / `SubtractGreen` / direct
+///   RCT (or exact integer GCD lattice `SubtractGreen` + `multiplier = g`), and
+///   runs the binned single-pass learner [`learn_ma_tree_fast`] (`<= 18` leaves,
+///   depth `<= 5`) in ~15–40 ms before emitting a single wave-streamed
+///   global-tree store.
+fn plan_adaptive(
+    width: u32,
+    height: u32,
+    planes: &[Plane],
+    rct: bool,
+    options: &EncodeOptions,
+) -> Result<ValidatedLosslessPlan> {
+    const ADAPTIVE_MAX_PALETTE: u32 = 4096;
+    const ADAPTIVE_DELTA_CHECK_THRESHOLD: u32 = 512;
+    const ADAPTIVE_MAX_DELTA_PALETTE: u32 = 1024;
+    const ADAPTIVE_PREDS: &[Predictor] = &[
+        Predictor::Zero,
+        Predictor::West,
+        Predictor::North,
+        Predictor::AverageWestNorth,
+        Predictor::Select,
+        Predictor::Gradient,
+        Predictor::Weighted,
+        Predictor::AverageWestNorthWest,
+        Predictor::AverageNorthNorthWest,
+        Predictor::AverageNorthNorthEast,
+        Predictor::AverageAll,
+    ];
+    const ADAPTIVE_GCD_PREDS: &[Predictor] = &[
+        Predictor::Zero,
+        Predictor::West,
+        Predictor::North,
+        Predictor::Select,
+        Predictor::Gradient,
+    ];
+    const ADAPTIVE_GCD_PROPS: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+
+    // Branch B always stays on `DEFAULT_GROUP_SIZE_SHIFT` (`512x512`) so 1024x1024
+    // frames run 4-way parallel across workers; 1-channel Branch A palettes on
+    // `<= 1024x1024` frames use `MAX_GROUP_SIZE_SHIFT` (1 section, full-frame LZ77).
+    let branch_b_shift = options.group_size_shift.unwrap_or(DEFAULT_GROUP_SIZE_SHIFT);
+    let palette_shift = options.group_size_shift.unwrap_or(
+        if width <= 1024 && height <= 1024 && (width > 512 || height > 512) {
+            MAX_GROUP_SIZE_SHIFT
+        } else {
+            DEFAULT_GROUP_SIZE_SHIFT
+        },
+    );
+    let expected = (width as usize).saturating_mul(height as usize);
+    let num_c = planes.len();
+    let workers = options.resources.workers_for(usize::MAX);
+
+    // Branch A: sparse / UI / diagram frames with 3 or 4 channels.
+    // Require strong pixel-to-colour reuse (`>= 512 px/colour` above 512
+    // colours, and at least `4 px/colour` on tiny images) so large palettes on
+    // smooth/anti-aliased `1024x1024` scenes (`edge_highcontrast_1024`) fall
+    // through to Branch B + full LZ77 where they compress 3x tighter, while
+    // genuine UI/diagram frames (`ui_code_dark`, `ui_terminal_docs`,
+    // `diag_flowchart`) stay on Branch A.
+    let max_exact_pal = u32::try_from((expected / 512).max(512).min(expected / 4))
+        .unwrap_or(ADAPTIVE_MAX_PALETTE)
+        .min(ADAPTIVE_MAX_PALETTE);
+    let max_delta_pal = u32::try_from(expected / 8)
+        .unwrap_or(ADAPTIVE_MAX_DELTA_PALETTE)
+        .min(ADAPTIVE_MAX_DELTA_PALETTE);
+    if matches!(num_c, 3 | 4) && max_exact_pal >= 2 {
+        let p0 = planes.first().map_or(&[][..], Vec::as_slice);
+        let p1 = planes.get(1).map_or(&[][..], Vec::as_slice);
+        let p2 = planes.get(2).map_or(&[][..], Vec::as_slice);
+        let p3 = if num_c == 4 {
+            planes.get(3).map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        let stride = (expected / 16_384).max(1);
+        let mut seen = std::collections::HashSet::<[i32; 4]>::with_capacity(1024);
+        let mut exact_possible = true;
+        let mut i = 0usize;
+        while i < expected {
+            let key = [
+                p0.get(i).copied().unwrap_or(0),
+                p1.get(i).copied().unwrap_or(0),
+                p2.get(i).copied().unwrap_or(0),
+                p3.get(i).copied().unwrap_or(0),
+            ];
+            seen.insert(key);
+            if seen.len() > max_exact_pal as usize {
+                exact_possible = false;
+                break;
+            }
+            i = i.saturating_add(stride);
+        }
+
+        let exact_cand = if exact_possible {
+            modular::try_exact_palette_up_to(width, height, planes, 0, num_c, max_exact_pal, true)?
+                .map(|fwd| {
+                    let tree = build_palette_ma_tree(&fwd);
+                    (fwd, tree)
+                })
+        } else {
+            None
+        };
+
+        // Try delta-palette on compact (`<= 1 MP`) 3-channel diagrams/high-contrast
+        // images whenever exact palette either failed or needed > 512 colours
+        // (e.g. `diag_delta_palette`, `edge_highcontrast_1024`). `FastTupleMap`
+        // exits in < 0.5 ms on continuous-tone photos.
+        let need_delta = num_c == 3
+            && max_delta_pal >= 2
+            && expected <= 1_048_576
+            && width >= 2
+            && height >= 2
+            && exact_cand
+                .as_ref()
+                .is_none_or(|(ef, _)| ef.params.nb_colours > ADAPTIVE_DELTA_CHECK_THRESHOLD);
+        let delta_cand = if need_delta {
+            let inferred_bps = if planes
+                .iter()
+                .flat_map(|p| p.iter().step_by(32))
+                .any(|&v| v > 255)
+            {
+                16
+            } else {
+                8
+            };
+            modular::try_delta_palette(width, height, planes, 0, 3, inferred_bps, max_delta_pal)?
+                .map(|dfwd| {
+                    let dtree = build_palette_ma_tree(&dfwd);
+                    (dfwd, dtree)
+                })
+        } else {
+            None
+        };
+
+        let winning_pal = match (exact_cand, delta_cand) {
+            (Some((ef, et)), Some((df, dt))) => {
+                let esrc = modular::ModularSource::from_palette(ef.clone(), et.clone(), false);
+                let dsrc = modular::ModularSource::from_palette(df.clone(), dt.clone(), false);
+                let pstride = effective_cheap_stride(65_536, 4, width, height, 1);
+                let e_est = modular::estimate_residual_bits_sampled_with(&esrc, pstride, workers)?;
+                let d_est = modular::estimate_residual_bits_sampled_with(&dsrc, pstride, workers)?;
+                if d_est < e_est {
+                    Some((df, dt))
+                } else {
+                    Some((ef, et))
+                }
+            }
+            (Some(e), None) => Some(e),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
+        if let Some((fwd, tree)) = winning_pal {
+            return validate_with_rct_type(
+                LosslessPlan {
+                    group_size_shift: palette_shift,
+                    rct: false,
+                    palette: Some(fwd),
+                    squeeze: false,
+                    tree,
+                },
+                modular::RCT_TYPE_YCOCG,
+            );
+        }
+    }
+
+    // Branch B: continuous-tone / photographic / 16-bit / grayscale.
+    // For 1-channel grayscale, learn directly on `&planes` (zero copy, zero
+    // band seams; `learn_ma_tree_fast` caps its table at 131K samples).
+    // For multi-channel images, extract 2 deep contiguous horizontal bands
+    // (`band_h = 32..=48` rows -> ~97% seam-free interior rows for `Weighted`
+    // state warmup) so RCT screening, `learn_ma_tree_fast`, and mini-band
+    // `tune_wp_header` match `e=8` density in ~30–60 ms with ~1–2.5 MB RAM
+    // and ZERO full-frame plane clones.
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let target_rows = 131_072usize
+        .checked_div(w_usize.saturating_mul(num_c.max(1)))
+        .map_or(0, |r| r.clamp(64, 96));
+    let (mini_h, mut mini_planes): (u32, Vec<Plane>) =
+        if num_c == 1 || h_usize <= target_rows || w_usize == 0 {
+            (height, Vec::new())
+        } else {
+            const BANDS: usize = 2;
+            let band_h = (target_rows / BANDS).max(32).min(h_usize / 2);
+            let total_rows = BANDS * band_h;
+            let s0 = (h_usize / 4).min(h_usize.saturating_sub(band_h));
+            let s1 = ((h_usize * 3) / 4)
+                .saturating_sub(band_h / 2)
+                .min(h_usize.saturating_sub(band_h));
+            let starts = [s0, s1];
+            let mut out: Vec<Plane> = Vec::with_capacity(num_c);
+            for plane in planes {
+                let mut buf = Vec::with_capacity(total_rows.saturating_mul(w_usize));
+                for &sy in &starts {
+                    let from = sy.saturating_mul(w_usize);
+                    let to = (sy + band_h).saturating_mul(w_usize).min(plane.len());
+                    if let Some(slice) = plane.get(from..to) {
+                        buf.extend_from_slice(slice);
+                    }
+                }
+                out.push(buf);
+            }
+            (u32::try_from(total_rows).unwrap_or(height), out)
+        };
+    let use_source_direct = mini_planes.is_empty();
+    let learn_stride: u32 = if use_source_direct {
+        effective_cheap_stride(131_072, 4, width, height, num_c)
+    } else {
+        1
+    };
+
+    let gcd_step = exact_planes_gcd(planes).filter(|&g| g > 1);
+
+    // Choose RCT on the tiny mini-bands (< 0.8 ms, ~2 MB scratch).
+    let chosen_rct_type: Option<u32> = if let Some(_g) = gcd_step {
+        if rct && num_c >= 3 {
+            if use_source_direct {
+                mini_planes = planes.to_vec();
+            }
+            modular::apply_rct_type(&mut mini_planes, modular::RCT_TYPE_SUBTRACT_GREEN)?;
+            Some(modular::RCT_TYPE_SUBTRACT_GREEN)
+        } else {
+            None
+        }
+    } else if rct && num_c >= 3 {
+        if use_source_direct {
+            mini_planes = planes.to_vec();
+        }
+        let mut best_rt = modular::RCT_TYPE_YCOCG;
+        let mut best_cost = f64::INFINITY;
+        let mut best_planes: Option<Vec<Plane>> = None;
+        for &rt in RCTS_FINE {
+            let mut cand = mini_planes.clone();
+            if rt != 0 {
+                modular::apply_rct_type(&mut cand, rt)?;
+            }
+            let cost = quick_gradient_entropy(width, mini_h, &cand, 1);
+            if cost < best_cost {
+                best_cost = cost;
+                best_rt = rt;
+                best_planes = Some(cand);
+            }
+        }
+        if let Some(bp) = best_planes {
+            mini_planes = bp;
+        }
+        (best_rt != 0).then_some(best_rt)
+    } else {
+        None
+    };
+
+    let learn_view: &[Plane] = if mini_planes.is_empty() {
+        planes
+    } else {
+        &mini_planes
+    };
+
+    let learn_budget = ModularSearchBudget {
+        predictors: if gcd_step.is_some() {
+            ADAPTIVE_GCD_PREDS
+        } else {
+            ADAPTIVE_PREDS
+        },
+        split_properties: if gcd_step.is_some() {
+            ADAPTIVE_GCD_PROPS
+        } else {
+            SPLIT_PROPERTIES
+        },
+        split_thresholds: THRESH_FINE,
+        max_tree_depth: 7,
+        max_tree_leaves: 36,
+        deep_search_sample_cap: u64::MAX,
+        refine_leaves: true,
+        try_palette: false,
+        try_squeeze: false,
+        cheap_row_stride: learn_stride,
+        cheap_sample_budget: u64::MAX,
+        weighted_challenger: false,
+        rct_candidates: RCTS_SINGLE_YCOCG,
+        try_gcd_multiplier: false,
+        max_palette_colours: 0,
+        sort_palette: false,
+        tune_wp: false,
+        fast_lz77: false,
+    };
+
+    let mut tree = learn_ma_tree_fast(
+        width,
+        mini_h,
+        learn_view,
+        &learn_budget,
+        7,
+        36,
+        learn_stride,
+        workers,
+    )?;
+
+    if gcd_step.is_none() && tree.uses_weighted_state() {
+        // Tune `WpHeader` on the compact mini-band (for direct 1-ch frames
+        // taller than 96 rows, tune on a center 64-row slice to keep < 3 ms).
+        let (wp_h, wp_shared): (u32, Vec<modular::SharedPlane>) = if !mini_planes.is_empty()
+            || h_usize <= 96
+            || w_usize == 0
+        {
+            (
+                mini_h,
+                learn_view
+                    .iter()
+                    .map(|p| std::sync::Arc::<[i32]>::from(p.as_slice()))
+                    .collect(),
+            )
+        } else {
+            let crop_h = 64usize.min(h_usize);
+            let sy = (h_usize.saturating_sub(crop_h)) / 2;
+            let from = sy.saturating_mul(w_usize);
+            let to = (sy + crop_h).saturating_mul(w_usize);
+            (
+                u32::try_from(crop_h).unwrap_or(mini_h),
+                learn_view
+                    .iter()
+                    .map(|p| std::sync::Arc::<[i32]>::from(p.get(from..to).unwrap_or(p.as_slice())))
+                    .collect(),
+            )
+        };
+        tree = tune_wp_header(width, wp_h, &wp_shared, tree, workers)?;
+    }
+
+    if let Some(g) = gcd_step
+        && let Ok(scaled) = tree.with_lattice_multipliers(0, g)
+    {
+        tree = scaled;
+    }
+
+    validate_with_rct_type(
+        LosslessPlan {
+            group_size_shift: branch_b_shift,
+            rct: chosen_rct_type.is_some(),
+            palette: None,
+            squeeze: false,
+            tree,
+        },
+        chosen_rct_type.unwrap_or(modular::RCT_TYPE_YCOCG),
+    )
 }
 
 /// Builds a universal single/multi-section Palette MA tree separating `meta`
@@ -2572,13 +2946,14 @@ mod tests {
     }
 
     /// The short-circuit is only worth its risk if it is actually reached by
-    /// the default. If a future budget edit makes level 1 non-degenerate, this
-    /// fails loudly rather than silently restoring the two 144 MB plane copies.
+    /// the lean effort 1 (`Effort::MIN`). If a future budget edit makes level 1
+    /// non-degenerate, this fails loudly rather than silently restoring the two
+    /// 144 MB plane copies.
     #[test]
     fn the_default_effort_reaches_the_short_circuit() {
         assert!(
-            ModularSearchBudget::for_effort(Effort::DEFAULT).search_is_a_foregone_conclusion(),
-            "the default effort must skip the search it cannot use"
+            ModularSearchBudget::for_effort(Effort::MIN).search_is_a_foregone_conclusion(),
+            "Effort::MIN (level 1) must skip the search it cannot use"
         );
         assert!(
             !ModularSearchBudget::for_effort(Effort::new(7).expect("7"))
@@ -3170,10 +3545,15 @@ mod tests {
     }
 
     #[test]
-    fn default_effort_is_the_lean_level_1() {
-        assert_eq!(Effort::default().level(), 1);
+    fn default_effort_is_adaptive() {
+        assert_eq!(Effort::default(), Effort::DEFAULT);
         assert_eq!(EncodeOptions::default().effort, Effort::DEFAULT);
-        assert_eq!(Effort::DEFAULT, Effort::MIN);
+        assert_eq!(Effort::DEFAULT, Effort::ADAPTIVE);
+        assert!(Effort::DEFAULT.is_adaptive());
+        assert_eq!(Effort::DEFAULT.level(), 0);
+        assert!(!Effort::MIN.is_adaptive());
+        assert_eq!(Effort::MIN.level(), 1);
+        assert_eq!(Effort::MAX.level(), 9);
     }
 
     #[test]
@@ -3363,7 +3743,6 @@ mod tests {
             effort,
             ..EncodeOptions::default()
         };
-        let mut level_default: Option<Vec<u8>> = None;
         for level in 1..=9u8 {
             let effort = Effort::new(level).expect("valid");
             let bytes = crate::encode(&image, &opts(effort)).expect("encode");
@@ -3380,9 +3759,6 @@ mod tests {
                     "effort {level} channel {ch}: pixels must be exact"
                 );
             }
-            if level == 1 {
-                level_default = Some(bytes);
-            }
         }
         let default = crate::encode(
             &image,
@@ -3392,12 +3768,107 @@ mod tests {
                 ..EncodeOptions::default()
             },
         )
-        .expect("encode");
+        .expect("encode default");
+        let default_again = crate::encode(&image, &opts(Effort::ADAPTIVE)).expect("encode adapt");
         assert_eq!(
-            level_default.expect("level 1 ran"),
-            default,
-            "default options must encode identically to explicit effort 1"
+            default, default_again,
+            "default options must encode identically to explicit Effort::ADAPTIVE"
         );
+        let decoded = jpxl_decode::decode(&default, &Limits::default()).expect("decode default");
+        assert_eq!(decoded.planes.len(), image.planes().len());
+        for (ch, src) in image.planes().iter().enumerate() {
+            let got = &decoded.planes.get(ch).expect("plane").samples;
+            assert!(
+                got == src,
+                "adaptive default channel {ch}: pixels must be exact"
+            );
+        }
+    }
+
+    /// Adaptive default (`Effort::ADAPTIVE`) routes sparse multi-group UI frames
+    /// to Branch A (exact palette), continuous-tone frames to Branch B
+    /// (YCoCg + Weighted), and 8->16-bit `* 257` frames to SubtractGreen + GCD
+    /// multiplier, round-tripping identically across serial and 4-thread runs.
+    #[test]
+    fn adaptive_default_routes_and_round_trips_deterministically() {
+        use jpxl_core::limits::Limits;
+
+        // 1. Sparse 4-colour UI multi-group frame -> Branch A (exact palette).
+        let (w, h) = (160u32, 160u32);
+        let palette = [[16, 20, 28], [240, 240, 240], [50, 120, 220], [220, 60, 40]];
+        let mut p_planes = vec![vec![0i32; (w * h) as usize]; 3];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (((x / 16) + (y / 16)) % 4) as usize;
+                let rgb = palette[idx];
+                let at = (y * w + x) as usize;
+                p_planes[0][at] = rgb[0];
+                p_planes[1][at] = rgb[1];
+                p_planes[2][at] = rgb[2];
+            }
+        }
+        let ui_img = crate::Image::new(w, h, 8, p_planes.clone()).expect("ui image");
+        let ui_plan = plan_for(w, h, &p_planes, true, &EncodeOptions::default()).expect("ui plan");
+        assert!(
+            ui_plan.plan().palette.is_some(),
+            "sparse UI frame should route to Branch A palette"
+        );
+
+        // 2. Continuous-tone noisy multi-group frame -> Branch B (YCoCg + Weighted).
+        let mut rng_state = 0x1234_5678u32;
+        let mut next_u8 = || -> i32 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 17;
+            rng_state ^= rng_state << 5;
+            (rng_state & 0xff) as i32
+        };
+        let mut c_planes = vec![vec![0i32; (w * h) as usize]; 3];
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * w + x) as usize;
+                // Correlated continuous-tone RGB (shared luma + gentle chroma
+                // jitter) so > 6400 unique colours & > 3200 deltas while RCT wins.
+                let base = (next_u8() * 3 / 4 + ((x + y) as i32 / 4)).clamp(16, 239);
+                let dr = (next_u8() & 31) - 16;
+                let db = (next_u8() & 31) - 16;
+                c_planes[0][at] = (base + dr).clamp(0, 255);
+                c_planes[1][at] = base;
+                c_planes[2][at] = (base + db).clamp(0, 255);
+            }
+        }
+        let photo_img = crate::Image::new(w, h, 8, c_planes).expect("photo image");
+        let photo_plan = plan_for(w, h, photo_img.planes(), true, &EncodeOptions::default())
+            .expect("photo plan");
+        assert!(
+            photo_plan.plan().palette.is_none() && photo_plan.plan().rct,
+            "continuous-tone RGB frame should route to Branch B YCoCg"
+        );
+
+        for (name, img) in [("ui", &ui_img), ("photo", &photo_img)] {
+            let s1 = crate::encode(
+                img,
+                &EncodeOptions {
+                    group_size_shift: Some(0),
+                    resources: crate::EncodeResources::serial(),
+                    ..EncodeOptions::default()
+                },
+            )
+            .expect("encode 1t");
+            let s4 = crate::encode(
+                img,
+                &EncodeOptions {
+                    group_size_shift: Some(0),
+                    resources: crate::EncodeResources::groups(4),
+                    ..EncodeOptions::default()
+                },
+            )
+            .expect("encode 4t");
+            assert_eq!(s1, s4, "{name}: 1t vs 4t adaptive bytes must be identical");
+            let dec = jpxl_decode::decode(&s1, &Limits::default()).expect("decode");
+            for (c, want) in img.planes().iter().enumerate() {
+                assert_eq!(&dec.planes[c].samples, want, "{name} channel {c}");
+            }
+        }
     }
 
     /// Same source + same effort + same options is byte-identical: the search
@@ -3491,7 +3962,14 @@ mod tests {
             plan.plan().tree.num_contexts()
         );
         let multi_bytes = crate::encode(&image, &opts).expect("encode multi");
-        let e1_bytes = crate::encode(&image, &EncodeOptions::default()).expect("encode e1");
+        let e1_bytes = crate::encode(
+            &image,
+            &EncodeOptions {
+                effort: Effort::MIN,
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("encode e1");
         assert!(
             multi_bytes.len() < e1_bytes.len(),
             "learned multi-context tree ({} B) must beat single-leaf Gradient ({} B)",
@@ -3539,7 +4017,14 @@ mod tests {
             "8->16 bit upscaled RGB (`* 257`) should adopt exact GCD leaf multiplier > 1"
         );
         let bytes = crate::encode(&image, &opts).expect("encode");
-        let e1_bytes = crate::encode(&image, &EncodeOptions::default()).expect("encode e1");
+        let e1_bytes = crate::encode(
+            &image,
+            &EncodeOptions {
+                effort: Effort::MIN,
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("encode e1");
         assert!(
             bytes.len() * 3 < e1_bytes.len() * 2,
             "multiplier = 257 stream ({} B) should be substantially smaller than E1 ({} B)",

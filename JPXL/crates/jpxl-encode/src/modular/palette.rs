@@ -8,6 +8,107 @@ use std::collections::HashMap;
 use super::Plane;
 use crate::error::{EncodeError, Result};
 
+/// Zero-allocation open-addressed map for fixed `1..=4`-channel `[i32; 4]`
+/// colour tuples (eliminating 2–4M per-pixel `Vec` heap allocations and
+/// SipHash calls on 1080p+ frames while preserving exact first-encounter
+/// palette order).
+struct FastTupleMap {
+    keys: Vec<[i32; 4]>,
+    vals: Vec<u32>,
+    len: usize,
+    mask: usize,
+}
+
+const EMPTY_VAL: u32 = u32::MAX;
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size [i32; 4] key indexed by constant 0..4"
+)]
+impl FastTupleMap {
+    fn with_capacity(cap: usize) -> Self {
+        let slots = cap.saturating_mul(2).max(64).next_power_of_two();
+        Self {
+            keys: vec![[0; 4]; slots],
+            vals: vec![EMPTY_VAL; slots],
+            len: 0,
+            mask: slots - 1,
+        }
+    }
+
+    #[inline]
+    fn hash(k: [i32; 4]) -> usize {
+        let h0 = (k[0] as u32).wrapping_mul(0x9E37_79B9);
+        let h1 = (k[1] as u32).wrapping_mul(0x85EB_CA6B);
+        let h2 = (k[2] as u32).wrapping_mul(0xC2B2_AE35);
+        let h3 = (k[3] as u32).wrapping_mul(0x27D4_EB2F);
+        let mut h = h0 ^ h1.rotate_left(7) ^ h2.rotate_left(13) ^ h3.rotate_left(19);
+        h ^= h >> 16;
+        h.wrapping_mul(0x85EB_CA6B) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_slots = self.keys.len() * 2;
+        let old_keys = std::mem::replace(&mut self.keys, vec![[0; 4]; new_slots]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![EMPTY_VAL; new_slots]);
+        self.mask = new_slots - 1;
+        for (k, v) in old_keys.into_iter().zip(old_vals) {
+            if v != EMPTY_VAL {
+                let mut i = Self::hash(k) & self.mask;
+                while self.vals.get(i).copied().unwrap_or(EMPTY_VAL) != EMPTY_VAL {
+                    i = (i + 1) & self.mask;
+                }
+                if let (Some(ks), Some(vs)) = (self.keys.get_mut(i), self.vals.get_mut(i)) {
+                    *ks = k;
+                    *vs = v;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: [i32; 4]) -> Option<u32> {
+        let mut i = Self::hash(key) & self.mask;
+        loop {
+            let v = self.vals.get(i).copied().unwrap_or(EMPTY_VAL);
+            if v == EMPTY_VAL {
+                return None;
+            }
+            if self.keys.get(i).copied() == Some(key) {
+                return Some(v);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: [i32; 4], val: u32) {
+        debug_assert!(val != EMPTY_VAL);
+        if (self.len + 1) * 10 >= self.keys.len() * 7 {
+            self.grow();
+        }
+        let mut i = Self::hash(key) & self.mask;
+        loop {
+            let v = self.vals.get(i).copied().unwrap_or(EMPTY_VAL);
+            if v == EMPTY_VAL {
+                if let (Some(ks), Some(vs)) = (self.keys.get_mut(i), self.vals.get_mut(i)) {
+                    *ks = key;
+                    *vs = val;
+                    self.len += 1;
+                }
+                return;
+            }
+            if self.keys.get(i).copied() == Some(key) {
+                if let Some(vs) = self.vals.get_mut(i) {
+                    *vs = val;
+                }
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+}
+
 /// Historical default cap on explicit palette size for [`try_exact_palette`]
 /// (fits `U32(u(8), …)` first arm).
 pub const MAX_PALETTE_COLOURS: u32 = 256;
@@ -117,31 +218,75 @@ pub fn try_exact_palette_up_to(
     }
 
     let mut colours: Vec<Vec<i32>> = Vec::new();
-    let mut lookup: HashMap<Vec<i32>, u32> = HashMap::new();
     let mut index = vec![0i32; expected];
 
-    for pix in 0..expected {
-        let mut tuple = Vec::with_capacity(num_c);
-        for c in 0..num_c {
-            let sample = planes
-                .get(begin_c + c)
-                .and_then(|p| p.get(pix))
-                .copied()
-                .unwrap_or(0);
-            tuple.push(sample);
-        }
-        let colour_id = if let Some(&id) = lookup.get(&tuple) {
-            id
+    if num_c <= 4 {
+        let mut lookup =
+            FastTupleMap::with_capacity(usize::try_from(max_colours.min(4096)).unwrap_or(4096));
+        let p0 = planes.get(begin_c).map_or(&[][..], Vec::as_slice);
+        let p1 = if num_c > 1 {
+            planes.get(begin_c + 1).map_or(&[][..], Vec::as_slice)
         } else {
-            let next_id = u32::try_from(colours.len()).unwrap_or(u32::MAX);
-            if next_id >= max_colours {
-                return Ok(None);
-            }
-            lookup.insert(tuple.clone(), next_id);
-            colours.push(tuple);
-            next_id
+            &[]
         };
-        if let Some(slot) = index.get_mut(pix) {
+        let p2 = if num_c > 2 {
+            planes.get(begin_c + 2).map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        let p3 = if num_c > 3 {
+            planes.get(begin_c + 3).map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        let mut colours_fixed: Vec<[i32; 4]> = Vec::new();
+        for (pix, slot) in index.iter_mut().enumerate() {
+            let key = [
+                p0.get(pix).copied().unwrap_or(0),
+                p1.get(pix).copied().unwrap_or(0),
+                p2.get(pix).copied().unwrap_or(0),
+                p3.get(pix).copied().unwrap_or(0),
+            ];
+            let colour_id = if let Some(id) = lookup.get(key) {
+                id
+            } else {
+                let next_id = u32::try_from(colours_fixed.len()).unwrap_or(u32::MAX);
+                if next_id >= max_colours {
+                    return Ok(None);
+                }
+                lookup.insert(key, next_id);
+                colours_fixed.push(key);
+                next_id
+            };
+            *slot = i32::try_from(colour_id).unwrap_or(0);
+        }
+        colours = colours_fixed
+            .into_iter()
+            .map(|k| k.get(..num_c).unwrap_or(&[]).to_vec())
+            .collect();
+    } else {
+        let mut lookup: HashMap<Vec<i32>, u32> = HashMap::new();
+        for (pix, slot) in index.iter_mut().enumerate() {
+            let mut tuple = Vec::with_capacity(num_c);
+            for c in 0..num_c {
+                let sample = planes
+                    .get(begin_c + c)
+                    .and_then(|p| p.get(pix))
+                    .copied()
+                    .unwrap_or(0);
+                tuple.push(sample);
+            }
+            let colour_id = if let Some(&id) = lookup.get(&tuple) {
+                id
+            } else {
+                let next_id = u32::try_from(colours.len()).unwrap_or(u32::MAX);
+                if next_id >= max_colours {
+                    return Ok(None);
+                }
+                lookup.insert(tuple.clone(), next_id);
+                colours.push(tuple);
+                next_id
+            };
             *slot = i32::try_from(colour_id).unwrap_or(0);
         }
     }
@@ -322,6 +467,10 @@ pub const DELTA_PALETTE_72: [[i32; 3]; 72] = [
 /// # Errors
 ///
 /// As [`try_exact_palette`].
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size [T; 4] arrays indexed by c < num_c <= 4"
+)]
 pub fn try_delta_palette(
     width: u32,
     height: u32,
@@ -385,59 +534,146 @@ pub fn try_delta_palette(
     }
 
     let mut colours: Vec<Vec<i32>> = Vec::new();
-    let mut colour_lookup: HashMap<Vec<i32>, i32> = HashMap::new();
     let mut index = vec![0i32; expected];
     let mut any_delta = false;
 
-    for y in 0..height {
-        let yu = y as usize;
-        for x in 0..width {
-            let xu = x as usize;
-            let pix = yu * w_usize + xu;
-            let mut sample_tuple = Vec::with_capacity(num_c);
-            let mut delta_tuple = Vec::with_capacity(num_c);
-            for c in 0..num_c {
-                let Some(plane) = planes.get(begin_c + c) else {
-                    continue;
-                };
-                let cur_val = plane.get(pix).copied().unwrap_or(0);
-                sample_tuple.push(cur_val);
-                let at = |px: u32, py: u32| -> i64 {
-                    plane
-                        .get((py as usize) * w_usize + (px as usize))
-                        .map_or(0, |&v| i64::from(v))
-                };
-                let pred = super::predict_at(&at, x, y, width, super::Predictor::Gradient);
-                let diff = i64::from(cur_val) - pred;
-                let diff_i32 = i32::try_from(diff).map_err(|_| EncodeError::ValueOutOfRange {
-                    what: "delta palette residual",
-                    value: diff,
-                })?;
-                delta_tuple.push(diff_i32);
+    if num_c <= 4 {
+        let mut builtin_fast = FastTupleMap::with_capacity(256);
+        for (&k, &neg_id) in &builtin_lookup {
+            // Store `-neg_id` as positive `u32` (never collides with `EMPTY_VAL`).
+            if let Ok(pos) = u32::try_from(-neg_id) {
+                builtin_fast.insert([k[0], k[1], k[2], 0], pos);
             }
-
-            let idx_val = if delta_tuple.iter().all(|&d| d == 0) {
-                any_delta = true;
-                -1
-            } else if let &[d0, d1, d2] = delta_tuple.as_slice()
-                && let Some(&neg_id) = builtin_lookup.get(&[d0, d1, d2])
-            {
-                any_delta = true;
-                neg_id
-            } else if let Some(&id) = colour_lookup.get(&sample_tuple) {
-                id
+        }
+        let mut colour_lookup =
+            FastTupleMap::with_capacity(usize::try_from(max_colours.min(4096)).unwrap_or(4096));
+        let mut colours_fixed: Vec<[i32; 4]> = Vec::new();
+        let ch_planes: [&[i32]; 4] = core::array::from_fn(|c| {
+            if c < num_c {
+                planes.get(begin_c + c).map_or(&[][..], Vec::as_slice)
             } else {
-                let next_id = u32::try_from(colours.len()).unwrap_or(u32::MAX);
-                if next_id >= max_colours {
-                    return Ok(None);
+                &[]
+            }
+        });
+        for y in 0..height {
+            let yu = y as usize;
+            let row_base = yu * w_usize;
+            for x in 0..width {
+                let xu = x as usize;
+                let pix = row_base + xu;
+                let mut sample_key = [0i32; 4];
+                let mut delta_key = [0i32; 4];
+                let mut all_zero = true;
+                for c in 0..num_c {
+                    let plane = ch_planes[c];
+                    let cur_val = plane.get(pix).copied().unwrap_or(0);
+                    sample_key[c] = cur_val;
+                    let pred: i64 = if x == 0 && y == 0 {
+                        0
+                    } else if y == 0 {
+                        i64::from(plane.get(pix - 1).copied().unwrap_or(0))
+                    } else if x == 0 {
+                        i64::from(plane.get(pix - w_usize).copied().unwrap_or(0))
+                    } else {
+                        let w_val = i64::from(plane.get(pix - 1).copied().unwrap_or(0));
+                        let n_val = i64::from(plane.get(pix - w_usize).copied().unwrap_or(0));
+                        let nw_val = i64::from(plane.get(pix - w_usize - 1).copied().unwrap_or(0));
+                        (w_val + n_val - nw_val).clamp(w_val.min(n_val), w_val.max(n_val))
+                    };
+                    let diff = i64::from(cur_val) - pred;
+                    let diff_i32 =
+                        i32::try_from(diff).map_err(|_| EncodeError::ValueOutOfRange {
+                            what: "delta palette residual",
+                            value: diff,
+                        })?;
+                    delta_key[c] = diff_i32;
+                    if diff_i32 != 0 {
+                        all_zero = false;
+                    }
                 }
-                let id_i32 = i32::try_from(next_id).unwrap_or(0);
-                colour_lookup.insert(sample_tuple.clone(), id_i32);
-                colours.push(sample_tuple);
-                id_i32
-            };
-            if let Some(slot) = index.get_mut(pix) {
-                *slot = idx_val;
+
+                let idx_val = if all_zero {
+                    any_delta = true;
+                    -1
+                } else if num_c == 3
+                    && let Some(pos) =
+                        builtin_fast.get([delta_key[0], delta_key[1], delta_key[2], 0])
+                {
+                    any_delta = true;
+                    -i32::try_from(pos).unwrap_or(0)
+                } else if let Some(id) = colour_lookup.get(sample_key) {
+                    i32::try_from(id).unwrap_or(0)
+                } else {
+                    let next_id = u32::try_from(colours_fixed.len()).unwrap_or(u32::MAX);
+                    if next_id >= max_colours {
+                        return Ok(None);
+                    }
+                    colour_lookup.insert(sample_key, next_id);
+                    colours_fixed.push(sample_key);
+                    i32::try_from(next_id).unwrap_or(0)
+                };
+                if let Some(slot) = index.get_mut(pix) {
+                    *slot = idx_val;
+                }
+            }
+        }
+        colours = colours_fixed
+            .into_iter()
+            .map(|k| k.get(..num_c).unwrap_or(&[]).to_vec())
+            .collect();
+    } else {
+        let mut colour_lookup: HashMap<Vec<i32>, i32> = HashMap::new();
+        for y in 0..height {
+            let yu = y as usize;
+            for x in 0..width {
+                let xu = x as usize;
+                let pix = yu * w_usize + xu;
+                let mut sample_tuple = Vec::with_capacity(num_c);
+                let mut delta_tuple = Vec::with_capacity(num_c);
+                for c in 0..num_c {
+                    let Some(plane) = planes.get(begin_c + c) else {
+                        continue;
+                    };
+                    let cur_val = plane.get(pix).copied().unwrap_or(0);
+                    sample_tuple.push(cur_val);
+                    let at = |px: u32, py: u32| -> i64 {
+                        plane
+                            .get((py as usize) * w_usize + (px as usize))
+                            .map_or(0, |&v| i64::from(v))
+                    };
+                    let pred = super::predict_at(&at, x, y, width, super::Predictor::Gradient);
+                    let diff = i64::from(cur_val) - pred;
+                    let diff_i32 =
+                        i32::try_from(diff).map_err(|_| EncodeError::ValueOutOfRange {
+                            what: "delta palette residual",
+                            value: diff,
+                        })?;
+                    delta_tuple.push(diff_i32);
+                }
+
+                let idx_val = if delta_tuple.iter().all(|&d| d == 0) {
+                    any_delta = true;
+                    -1
+                } else if let &[d0, d1, d2] = delta_tuple.as_slice()
+                    && let Some(&neg_id) = builtin_lookup.get(&[d0, d1, d2])
+                {
+                    any_delta = true;
+                    neg_id
+                } else if let Some(&id) = colour_lookup.get(&sample_tuple) {
+                    id
+                } else {
+                    let next_id = u32::try_from(colours.len()).unwrap_or(u32::MAX);
+                    if next_id >= max_colours {
+                        return Ok(None);
+                    }
+                    let id_i32 = i32::try_from(next_id).unwrap_or(0);
+                    colour_lookup.insert(sample_tuple.clone(), id_i32);
+                    colours.push(sample_tuple);
+                    id_i32
+                };
+                if let Some(slot) = index.get_mut(pix) {
+                    *slot = idx_val;
+                }
             }
         }
     }

@@ -778,7 +778,7 @@ fn build_pixel_plan(
     .with_zero_token_bits(request.zero_token_bits)
     .with_rate_model(request.cover_rate_model);
     let low_mem_cache = u64::from(frame.width()).saturating_mul(u64::from(frame.height()))
-        >= LOW_MEMORY_FWD_CACHE_PIXELS;
+        >= cache.low_mem_pixel_cap();
     let prealloc_families = if cover_mode == CoverMode::FixedDct8x8 {
         &FAST_TRANSFORMS[..]
     } else if !extended_cover {
@@ -3294,14 +3294,31 @@ const LOW_MEMORY_FWD_CACHE_PIXELS: u64 = 2_000_000;
 /// Built lazily: cover search and post-cover CfL/quantize all hit the same
 /// group-local banks. The rate loop keeps one cache across quantizer probes so
 /// a given (origin, transform) is transformed at most once per request.
-#[derive(Default)]
 pub(crate) struct CandidateForwardCache {
     groups: Vec<std::sync::RwLock<CandidateGroupBank>>,
+    low_mem_pixel_cap: u64,
+}
+
+impl Default for CandidateForwardCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CandidateForwardCache {
     fn new() -> Self {
-        Self::default()
+        Self::with_pixel_cap(LOW_MEMORY_FWD_CACHE_PIXELS)
+    }
+
+    pub(crate) fn with_pixel_cap(low_mem_pixel_cap: u64) -> Self {
+        Self {
+            groups: Vec::new(),
+            low_mem_pixel_cap,
+        }
+    }
+
+    pub(crate) const fn low_mem_pixel_cap(&self) -> u64 {
+        self.low_mem_pixel_cap
     }
 
     pub(crate) fn is_empty(&self) -> bool {

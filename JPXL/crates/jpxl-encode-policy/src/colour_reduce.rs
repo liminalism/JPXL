@@ -133,8 +133,9 @@ pub struct ReducedFrame {
 /// that scales with the frame, so paying it per rung doubles the ladder's
 /// fixed cost for nothing).
 pub struct ColourHistogram {
-    /// Unique colours with their pixel counts, sorted by packed RGB key.
-    colours: Vec<([u8; 3], u64)>,
+    /// Unique colours with their precomputed perceptual fixed-point XYB coords
+    /// and pixel counts, sorted by packed RGB key.
+    colours: Vec<([u8; 3], [i32; 3], u64)>,
 }
 
 impl ColourHistogram {
@@ -144,20 +145,92 @@ impl ColourHistogram {
     /// degrades to "no candidate", never to a slow one.
     #[must_use]
     pub fn build(rgb: &[u8], colour_cap: u32) -> Option<Self> {
-        let mut histogram: FastU32Map<u64> =
-            FastU32Map::with_capacity(usize::try_from(colour_cap.min(65_536)).unwrap_or(65_536));
-        for px in rgb.chunks_exact(3) {
-            let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
-            *histogram.entry_mut(key) += 1;
-            if histogram.len > colour_cap as usize {
-                return None;
+        Self::build_with(rgb, colour_cap, None)
+    }
+
+    /// Parallel-capable variant of [`Self::build`]: partitions large frames
+    /// across worker stripes with local [`FastU32Map`] tables and merges in
+    /// stripe order. Bit-identical to [`Self::build`].
+    #[must_use]
+    pub fn build_with(
+        rgb: &[u8],
+        colour_cap: u32,
+        executor: Option<&jpxl_encode::EncodeExecutor>,
+    ) -> Option<Self> {
+        let cap = colour_cap as usize;
+        let pixels = rgb.len() / 3;
+        let workers = executor
+            .filter(|e| e.resources().parallel_groups())
+            .map_or(1, |e| e.resources().threads.max(1));
+        if workers <= 1 || pixels < 65_536 {
+            let mut histogram: FastU32Map<u64> = FastU32Map::with_capacity(
+                usize::try_from(colour_cap.min(65_536)).unwrap_or(65_536),
+            );
+            for px in rgb.chunks_exact(3) {
+                let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+                *histogram.entry_mut(key) += 1;
+                if histogram.len > cap {
+                    return None;
+                }
+            }
+            let mut colours: Vec<([u8; 3], [i32; 3], u64)> = histogram
+                .iter()
+                .map(|(key, w)| {
+                    let c = [(key >> 16) as u8, (key >> 8) as u8, key as u8];
+                    (c, srgb8_to_perceptual_xyb_fp(c), w)
+                })
+                .collect();
+            colours.sort_unstable_by_key(|(c, _, _)| (c[0], c[1], c[2]));
+            return Some(Self { colours });
+        }
+
+        let exec = executor?;
+        let stripes = workers.min(8);
+        let stripe_px = pixels.div_ceil(stripes);
+        let parts: Vec<Option<FastU32Map<u64>>> = exec
+            .map_ordered(stripes, |si| {
+                let lo = si.saturating_mul(stripe_px).min(pixels).saturating_mul(3);
+                let hi = (si + 1)
+                    .saturating_mul(stripe_px)
+                    .min(pixels)
+                    .saturating_mul(3);
+                let mut local: FastU32Map<u64> = FastU32Map::with_capacity(
+                    usize::try_from(colour_cap.min(16_384)).unwrap_or(16_384),
+                );
+                for px in rgb[lo..hi].chunks_exact(3) {
+                    let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+                    *local.entry_mut(key) += 1;
+                    if local.len > cap {
+                        return Ok::<_, ()>(None);
+                    }
+                }
+                Ok(Some(local))
+            })
+            .ok()?;
+
+        let mut merged: Option<FastU32Map<u64>> = None;
+        for part in parts {
+            let local = part?;
+            if let Some(ref mut acc) = merged {
+                for (k, w) in local.iter() {
+                    *acc.entry_mut(k) += w;
+                    if acc.len > cap {
+                        return None;
+                    }
+                }
+            } else {
+                merged = Some(local);
             }
         }
-        let mut colours: Vec<([u8; 3], u64)> = histogram
+        let histogram = merged.unwrap_or_else(|| FastU32Map::with_capacity(64));
+        let mut colours: Vec<([u8; 3], [i32; 3], u64)> = histogram
             .iter()
-            .map(|(key, w)| ([(key >> 16) as u8, (key >> 8) as u8, key as u8], w))
+            .map(|(key, w)| {
+                let c = [(key >> 16) as u8, (key >> 8) as u8, key as u8];
+                (c, srgb8_to_perceptual_xyb_fp(c), w)
+            })
             .collect();
-        colours.sort_unstable_by_key(|(c, _)| (c[0], c[1], c[2]));
+        colours.sort_unstable_by_key(|(c, _, _)| (c[0], c[1], c[2]));
         Some(Self { colours })
     }
 
@@ -380,29 +453,58 @@ pub fn reduce_to_k_colours(rgb: &[u8], k: u32, colour_cap: u32) -> Option<Reduce
     Some(reduce_with_histogram(rgb, &histogram, k))
 }
 
-/// Reduces a frame to at most `k` colours over a prebuilt histogram.
+/// Precomputed deterministic colour-to-palette lookup table built from a
+/// [`ColourHistogram`] without allocating or writing a full-resolution frame.
 ///
-/// Uses deterministic 3D Ward/Wu variance-minimizing splits over perceptual
-/// fixed-point XYB, followed by [`LLOYD_ITERS`] deterministic weighted Lloyd
-/// refinement steps and dominant-mode snapping so flat UI backgrounds and solid
-/// glyph cores remain bit-exact.
+/// Surrogate probes can map and box-downscale directly through
+/// [`Self::map_pixel`] with zero full-frame allocation; only the winning rung
+/// calls [`materialize_reduced_rgb_with`] to build [`ReducedFrame::rgb`].
+pub struct PaletteMapping {
+    mapping: FastU32Map<[u8; 3]>,
+    palette_len: u32,
+    exact: bool,
+}
+
+impl PaletteMapping {
+    /// Palette size actually used (min of `k` and the unique-colour count).
+    #[must_use]
+    pub const fn palette_len(&self) -> u32 {
+        self.palette_len
+    }
+
+    /// True when the source already fit inside `k` colours unchanged.
+    #[must_use]
+    pub const fn exact(&self) -> bool {
+        self.exact
+    }
+
+    /// Maps one 8-bit sRGB pixel to its deterministic nearest palette entry.
+    #[inline]
+    #[must_use]
+    pub fn map_pixel(&self, px: [u8; 3]) -> [u8; 3] {
+        if self.exact {
+            return px;
+        }
+        let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+        self.mapping.get(key).unwrap_or(px)
+    }
+}
+
+/// Builds the deterministic `k`-colour palette lookup table over `histogram`
+/// without allocating or rewriting any pixel buffer.
 #[must_use]
-pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) -> ReducedFrame {
+pub fn build_palette_mapping(histogram: &ColourHistogram, k: u32) -> PaletteMapping {
     let k = k.max(2);
     if histogram.colours.len() <= k as usize {
-        return ReducedFrame {
-            rgb: rgb.to_vec(),
+        return PaletteMapping {
+            mapping: FastU32Map::with_capacity(0),
             palette_len: histogram.colours.len() as u32,
             exact: true,
         };
     }
 
-    // Attach perceptual fixed-point XYB coordinates once per unique colour.
-    let mut colours: Vec<([u8; 3], [i32; 3], u64)> = histogram
-        .colours
-        .iter()
-        .map(|&(c, w)| (c, srgb8_to_perceptual_xyb_fp(c), w))
-        .collect();
+    // Reuse precomputed perceptual fixed-point XYB coordinates from the histogram.
+    let mut colours: Vec<([u8; 3], [i32; 3], u64)> = histogram.colours.clone();
     let frame_total_pixels: u64 = colours.iter().map(|&(_, _, w)| w).sum::<u64>().max(1);
 
     // 1. 3D Ward/Wu variance-minimizing splits: always split the box whose
@@ -547,17 +649,81 @@ pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) ->
         mapping.insert(key, palette.get(best).map_or([0; 3], |(rgb_p, _)| *rgb_p));
     }
 
-    let mut out = Vec::with_capacity(rgb.len());
-    for px in rgb.chunks_exact(3) {
-        let key = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
-        let mapped = mapping.get(key).unwrap_or([px[0], px[1], px[2]]);
-        out.extend_from_slice(&mapped);
-    }
-    ReducedFrame {
-        rgb: out,
+    PaletteMapping {
+        mapping,
         palette_len: palette.len() as u32,
         exact: false,
     }
+}
+
+/// Materializes an interleaved 8-bit sRGB [`ReducedFrame`] by applying
+/// `mapping` across `rgb` in parallel stripes when an executor is supplied.
+/// Bit-identical to serial remapping.
+#[must_use]
+pub fn materialize_reduced_rgb_with(
+    rgb: &[u8],
+    mapping: &PaletteMapping,
+    executor: Option<&jpxl_encode::EncodeExecutor>,
+) -> ReducedFrame {
+    if mapping.exact {
+        return ReducedFrame {
+            rgb: rgb.to_vec(),
+            palette_len: mapping.palette_len,
+            exact: true,
+        };
+    }
+    let pixels = rgb.len() / 3;
+    let workers = executor
+        .filter(|e| e.resources().parallel_groups())
+        .map_or(1, |e| e.resources().threads.max(1));
+    if workers <= 1 || pixels < 65_536 {
+        let mut out = Vec::with_capacity(rgb.len());
+        for px in rgb.chunks_exact(3) {
+            let mapped = mapping.map_pixel([px[0], px[1], px[2]]);
+            out.extend_from_slice(&mapped);
+        }
+        return ReducedFrame {
+            rgb: out,
+            palette_len: mapping.palette_len,
+            exact: false,
+        };
+    }
+
+    let mut out = vec![0u8; pixels * 3];
+    let stripes = workers.min(8);
+    let stripe_bytes = pixels.div_ceil(stripes) * 3;
+    std::thread::scope(|scope| {
+        for (si, dst_chunk) in out.chunks_mut(stripe_bytes).enumerate() {
+            let lo = si * stripe_bytes;
+            let src_chunk = &rgb[lo..lo + dst_chunk.len()];
+            scope.spawn(move || {
+                for (src_px, dst_px) in src_chunk.chunks_exact(3).zip(dst_chunk.chunks_exact_mut(3))
+                {
+                    let mapped = mapping.map_pixel([src_px[0], src_px[1], src_px[2]]);
+                    dst_px[0] = mapped[0];
+                    dst_px[1] = mapped[1];
+                    dst_px[2] = mapped[2];
+                }
+            });
+        }
+    });
+    ReducedFrame {
+        rgb: out,
+        palette_len: mapping.palette_len,
+        exact: false,
+    }
+}
+
+/// Reduces a frame to at most `k` colours over a prebuilt histogram.
+///
+/// Uses deterministic 3D Ward/Wu variance-minimizing splits over perceptual
+/// fixed-point XYB, followed by [`LLOYD_ITERS`] deterministic weighted Lloyd
+/// refinement steps and dominant-mode snapping so flat UI backgrounds and solid
+/// glyph cores remain bit-exact.
+#[must_use]
+pub fn reduce_with_histogram(rgb: &[u8], histogram: &ColourHistogram, k: u32) -> ReducedFrame {
+    let mapping = build_palette_mapping(histogram, k);
+    materialize_reduced_rgb_with(rgb, &mapping, None)
 }
 
 #[cfg(test)]

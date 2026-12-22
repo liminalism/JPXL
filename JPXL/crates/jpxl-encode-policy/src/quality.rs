@@ -239,7 +239,7 @@ pub const MIN_AIM_MARGIN: f64 = 0.25;
 /// where the 2026-09-02 replay found the correction never lands in band;
 /// such cells go straight to the unchanged bracket expansion.
 #[cfg(feature = "corrected-stop")]
-pub const CORRECTED_STOP_MOVE_GATE: f64 = 0.5;
+pub const CORRECTED_STOP_MOVE_GATE: f64 = 1.1;
 
 /// Smallest predictor interval width (`ln(interval_high / interval_low)`)
 /// that routes an uncertain in-distribution cell to the surrogate bracket
@@ -408,7 +408,7 @@ impl QualityBudget {
                 exact_prices: 3,
                 structural_builds: 2,
                 policy_trials: BALANCED_DEFAULT_POLICY_TRIALS,
-                reserve: 0.075,
+                reserve: 0.105,
                 reducer: BALANCED_DEFAULT_REDUCER,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -1548,14 +1548,27 @@ impl Navigator<'_, '_, '_, '_, '_> {
     }
 
     /// Tighter cap for unbracketed one-shot acceptance so low targets (`q30..50`)
-    /// do not stop blind when Probe 1 overshoots by 4–8 points.
+    /// do not stop blind when Probe 1 overshoots by 4–8 points. At high quality
+    /// (`threshold >= 80.0`), where JPXL's byte efficiency already leads `cjxl`
+    /// at matched SSIMULACRA 2, accept up to `4.5` (`Fast`) / `4.0` (`Balanced`)
+    /// overshoot on Probe 1 rather than spending a full second probe to shave
+    /// `0.5–1.5` points of surplus quality.
     fn one_shot_band(&self) -> f64 {
-        let cap = if self.request.rate_preset == RateSearchPreset::Fast {
-            3.5
+        if self.threshold() >= 80.0 {
+            let hi_cap = if self.request.rate_preset == RateSearchPreset::Fast {
+                4.5
+            } else {
+                4.0
+            };
+            self.band().max(hi_cap)
         } else {
-            2.5
-        };
-        self.band().min(cap)
+            let cap = if self.request.rate_preset == RateSearchPreset::Fast {
+                3.5
+            } else {
+                2.5
+            };
+            self.band().min(cap)
+        }
     }
 
     /// Whether a canonical probe is feasible inside the accept band — the

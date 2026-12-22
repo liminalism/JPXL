@@ -453,48 +453,10 @@ impl<'e> PlanRenderEvaluator<'e> {
                     found: (rgb.len() / 3) as u64,
                 });
             }
-            let band_rows = crate::bands::BAND_ROWS;
-            let max_px = w.saturating_mul(band_rows);
-            let mut br = vec![0.0f32; max_px];
-            let mut bg = vec![0.0f32; max_px];
-            let mut bb = vec![0.0f32; max_px];
             let executor = self.executor;
-            let s0_out = self.metric.score_streamed_scale0(
-                &self.reference,
-                executor,
-                |on_batch| -> Result<(), MetricError> {
-                    let mut y0 = 0usize;
-                    while y0 < h {
-                        let rows = h.saturating_sub(y0).min(band_rows);
-                        let px = w.saturating_mul(rows);
-                        let s0 = y0.saturating_mul(w).saturating_mul(3);
-                        let s1 = s0.saturating_add(px.saturating_mul(3));
-                        if let (Some(src), Some(r_sl), Some(g_sl), Some(b_sl)) = (
-                            rgb.get(s0..s1),
-                            br.get_mut(..px),
-                            bg.get_mut(..px),
-                            bb.get_mut(..px),
-                        ) {
-                            for (((p, rv), gv), bv) in src
-                                .chunks_exact(3)
-                                .zip(r_sl.iter_mut())
-                                .zip(g_sl.iter_mut())
-                                .zip(b_sl.iter_mut())
-                            {
-                                if let [cr, cg, cb] = *p {
-                                    *rv = lut.get(usize::from(cr)).copied().unwrap_or(0.0);
-                                    *gv = lut.get(usize::from(cg)).copied().unwrap_or(0.0);
-                                    *bv = lut.get(usize::from(cb)).copied().unwrap_or(0.0);
-                                }
-                            }
-                            on_batch(y0, [r_sl, g_sl, b_sl])?;
-                        }
-                        y0 = y0.saturating_add(rows);
-                    }
-                    Ok(())
-                },
-            )??;
-            let (s0_terms, scale1_rgb) = s0_out;
+            let (s0_terms, scale1_rgb) =
+                self.metric
+                    .score_streamed_srgb8_scale0(&self.reference, rgb, &lut, executor)?;
             let result =
                 self.metric
                     .finish_from_scale1(&self.reference, s0_terms, scale1_rgb, executor)?;
@@ -546,6 +508,54 @@ impl<'e> PlanRenderEvaluator<'e> {
         let lut: [f32; 256] =
             core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
         let s1 = crate::reference::downscale_srgb8_to_scale1(rgb, &lut, w, h, self.executor);
+        let w1 = u32::try_from(crate::pyramid::half(w)).unwrap_or(u32::MAX);
+        let h1 = u32::try_from(crate::pyramid::half(h)).unwrap_or(u32::MAX);
+        let [r, g, b] = &s1;
+        let view = LinearRgbView::new(w1, h1, r, g, b)?;
+        let res = self
+            .metric
+            .score_surrogate_prescaled(&self.reference, view, self.executor)?;
+        if self.low_memory {
+            self.metric.release_scratch();
+        }
+        Ok(res.score)
+    }
+
+    /// Fast half-resolution surrogate SSIMULACRA2 score of an 8-bit sRGB frame
+    /// transformed pixel-wise by `map_px` without allocating a full-resolution
+    /// mapped RGB buffer (`~4x` faster than canonical scoring and zero `6.2 MB`
+    /// 1080p intermediate allocation). Bit-identical to materialising the mapped
+    /// RGB frame and calling [`Self::score_srgb8_surrogate`].
+    ///
+    /// # Errors
+    ///
+    /// [`MetricError`] if dimensions do not match or the frame is too small for
+    /// a half-resolution scale.
+    pub fn score_mapped_srgb8_surrogate(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+        map_px: &(impl Fn([u8; 3]) -> [u8; 3] + Sync),
+    ) -> Result<f64, MetricError> {
+        if width != self.reference.width() || height != self.reference.height() {
+            return Err(MetricError::DimensionMismatch {
+                reference: (self.reference.width(), self.reference.height()),
+                candidate: (width, height),
+            });
+        }
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let lut: [f32; 256] =
+            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        let s1 = crate::reference::downscale_mapped_srgb8_to_scale1(
+            rgb,
+            &lut,
+            w,
+            h,
+            self.executor,
+            map_px,
+        );
         let w1 = u32::try_from(crate::pyramid::half(w)).unwrap_or(u32::MAX);
         let h1 = u32::try_from(crate::pyramid::half(h)).unwrap_or(u32::MAX);
         let [r, g, b] = &s1;
@@ -676,14 +686,20 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
         // straight into scale-0's 32-row moment rings and scale-1 downscale,
         // avoiding all four full-frame `f32` candidate/restoration buffers
         // (`planes`, `aux`, `padded`, and scale-0 `linear`/`xyb`).
-        if self.hybrid.is_none()
-            && self.alpha_linear.is_none()
-            && candidate.plan().extensions.is_none()
-        {
+        let has_render_ext = candidate.plan().extensions.as_ref().is_some_and(|ext| {
+            ext.effective_upsampling() > 1
+                || !ext.patches.is_empty()
+                || !ext.splines.is_empty()
+                || ext.noise.is_some()
+        });
+        if self.hybrid.is_none() && !has_render_ext {
             let eval_start = std::time::Instant::now();
             let renderer = &mut self.renderer;
             let bits = self.bits_per_sample;
             let executor = self.executor;
+            let alpha_ref = self.alpha_linear.as_ref();
+            let width_u = usize::try_from(self.reference.width()).unwrap_or(usize::MAX);
+            let mut comp_strip: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             let s0_out = self.metric.score_streamed_scale0(
                 &self.reference,
                 executor,
@@ -693,7 +709,32 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
                             &candidate,
                             bits,
                             executor,
-                            |y0, b| on_batch(y0, b),
+                            |y0, b| {
+                                if let Some((alpha, premul)) = alpha_ref {
+                                    let len = b[0].len();
+                                    for (dst, src) in comp_strip.iter_mut().zip(b) {
+                                        dst.resize(len, 0.0);
+                                        dst.copy_from_slice(src);
+                                    }
+                                    composite_strip_over_checkerboard(
+                                        width_u,
+                                        y0,
+                                        &mut comp_strip,
+                                        alpha,
+                                        *premul,
+                                    );
+                                    on_batch(
+                                        y0,
+                                        [
+                                            comp_strip[0].as_slice(),
+                                            comp_strip[1].as_slice(),
+                                            comp_strip[2].as_slice(),
+                                        ],
+                                    )
+                                } else {
+                                    on_batch(y0, b)
+                                }
+                            },
                         )
                         .map_err(|_| PolicyError::Unsupported {
                             what: "a candidate plan the renderer could not reconstruct",
@@ -878,6 +919,58 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
 /// checkerboard (`0.25` / `0.75`) using `alpha` (`[0, 1]`), so transparent pixels
 /// carry zero RGB distortion weight and semi-transparent edges are weighted by
 /// their rendered opacity.
+fn composite_strip_over_checkerboard(
+    width: usize,
+    y0: usize,
+    strip: &mut [Vec<f32>; 3],
+    alpha: &[f32],
+    premultiplied: bool,
+) {
+    let w = width.max(1);
+    let len = strip[0].len();
+    let start_idx = y0.saturating_mul(w);
+    let Some(a_slice) = alpha.get(start_idx..start_idx.saturating_add(len)) else {
+        return;
+    };
+    let [sr, sg, sb] = strip;
+    for (local_idx, &a_raw) in a_slice.iter().enumerate() {
+        let a = a_raw.clamp(0.0, 1.0);
+        if a >= 1.0 {
+            continue;
+        }
+        let abs_idx = start_idx + local_idx;
+        let x = abs_idx % w;
+        let y = abs_idx / w;
+        let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+            0.25f32
+        } else {
+            0.75f32
+        };
+        let one_minus_a_bg = (1.0 - a) * bg;
+        if let Some(c) = sr.get_mut(local_idx) {
+            *c = if premultiplied {
+                *c + one_minus_a_bg
+            } else {
+                *c * a + one_minus_a_bg
+            };
+        }
+        if let Some(c) = sg.get_mut(local_idx) {
+            *c = if premultiplied {
+                *c + one_minus_a_bg
+            } else {
+                *c * a + one_minus_a_bg
+            };
+        }
+        if let Some(c) = sb.get_mut(local_idx) {
+            *c = if premultiplied {
+                *c + one_minus_a_bg
+            } else {
+                *c * a + one_minus_a_bg
+            };
+        }
+    }
+}
+
 fn composite_over_checkerboard(
     width: u32,
     planes: &mut [Vec<f32>; 3],

@@ -245,14 +245,16 @@ pub struct EncodeOptions {
     /// when the `parallel` feature is on. Under Contract A the codestream must
     /// not depend on [`EncodeResources::threads`].
     pub resources: EncodeResources,
-    /// Lossless-modular search effort (speed/size dial), 1..=9.
+    /// Lossless-modular search effort (speed/size dial): [`Effort::ADAPTIVE`]
+    /// (the default) or fixed levels `1..=9`.
     ///
-    /// [`Effort::DEFAULT`] is the lean level 1: fastest, and byte-identical to
-    /// the full search on photographic/smooth content. Higher levels spend more
-    /// time and only occasionally (a few percent, on specific content) produce
-    /// a smaller file; level 7 is the full search retained as a density anchor.
-    /// Every level is exact-lossless, so this changes only the byte count and
-    /// the encode time, never the decoded pixels.
+    /// [`Effort::DEFAULT`] is [`Effort::ADAPTIVE`], which uses cheap content
+    /// signals to choose exact/delta palette coding on sparse UI/diagram frames
+    /// and single-pass RCT + Weighted/Gradient coding on continuous-tone
+    /// frames. Explicit levels `1..=9` select fixed search budgets (`Effort::MIN`
+    /// is level 1; level 7 is the full search density anchor). Every level is
+    /// exact-lossless, so this changes only the byte count and the encode time,
+    /// never the decoded pixels.
     pub effort: Effort,
     /// The colour space the caller's samples are in, signalled declaratively
     /// in the image header (18181-1 E.2). Default: sRGB, the Table E.1
@@ -384,12 +386,35 @@ pub fn encode_grey8(image: &GreyImage) -> Result<Vec<u8>> {
 /// range its field can carry, and any error from the layers below.
 pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> {
     let codestream = encode_codestream(image, options)?;
+    wrap_codestream_for_options(codestream, image.bits_per_sample(), options)
+}
+
+/// Encodes an owned [`Image`] losslessly, releasing its sample planes as soon
+/// as planning/emission no longer needs them (avoiding redundant full-frame
+/// plane clones on high-megapixel inputs).
+///
+/// Bit-identical to [`encode`].
+///
+/// # Errors
+///
+/// As [`encode`].
+pub fn encode_owned(image: Image, options: &EncodeOptions) -> Result<Vec<u8>> {
+    let bps = image.bits_per_sample();
+    let codestream = encode_codestream_owned(image, options)?;
+    wrap_codestream_for_options(codestream, bps, options)
+}
+
+fn wrap_codestream_for_options(
+    codestream: Vec<u8>,
+    bits_per_sample: u32,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>> {
     if !options.container && options.jxlp_fragment_size.is_none() {
         return Ok(codestream);
     }
     // 18181-2 9.3 with Annex M of Part 1: `modular_16bit_buffers` is false
     // for a >14-bit Modular image, which level 5 does not permit.
-    let level = if image.bits_per_sample() > headers::MAX_16BIT_BUFFER_BPS {
+    let level = if bits_per_sample > headers::MAX_16BIT_BUFFER_BPS {
         container::EXTENDED_LEVEL
     } else {
         container::DEFAULT_LEVEL
@@ -400,21 +425,41 @@ pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct ImageHeaderMeta {
+    width: u32,
+    height: u32,
+    bits_per_sample: u32,
+    num_channels: usize,
+    shape: ColourShape,
+}
+
+impl ImageHeaderMeta {
+    fn from_image(image: &Image) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            bits_per_sample: image.bits_per_sample(),
+            num_channels: image.num_channels(),
+            shape: image.shape(),
+        }
+    }
+}
+
 /// Encodes the naked codestream, whatever [`EncodeOptions::container`] says.
 ///
 /// Two steps, in this order and no other: **choose a plan**, then **emit it**.
 /// The choosing is [`lossless::plan_for`] (policy, slice 19); the emitting is
 /// [`encode_codestream_with_plan`], which decides nothing.
 fn encode_codestream(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> {
-    // Plan over *source* samples. RCT is applied only when the plan keeps it
-    // (palette and RCT are mutually exclusive in wave 1).
-    let source_planes = image.planes().to_vec();
+    // Plan over *source* samples without cloning unless RCT must transform them.
+    let source_planes = image.planes();
     let want_rct = source_planes.len() >= 3;
     let want_store = options.modular_max_error == 0;
     let (plan, cached_store) = lossless::plan_for_with_store(
         image.width(),
         image.height(),
-        &source_planes,
+        source_planes,
         want_rct,
         options,
         want_store,
@@ -424,14 +469,160 @@ fn encode_codestream(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>> 
         return encode_codestream_from_store(image, &plan, store, options);
     }
 
-    let planes = if let Some(rct_type) = plan.rct_type() {
-        let mut p = source_planes;
-        modular::apply_rct_type(&mut p, rct_type)?;
-        p
+    if let Some(rct_type) = plan.rct_type() {
+        let mut transformed = source_planes.to_vec();
+        modular::apply_rct_type(&mut transformed, rct_type)?;
+        encode_codestream_with_plan_options(image, &transformed, &plan, options)
     } else {
-        source_planes
+        encode_codestream_with_plan_options(image, source_planes, &plan, options)
+    }
+}
+
+/// Cheap O(1)-sampled flatness probe (~4096 strided pixels, < 0.03 ms): returns
+/// true when >= 45% of sampled pixels match their west neighbor across all
+/// channels (flat UI, text, synthetic gradients) or on 4-channel RGBA when the
+/// alpha channel alone has >= 50% flat horizontal runs, signalling that LZ77
+/// earns its cost on Branch B of `Effort::ADAPTIVE`.
+fn has_flat_horizontal_runs(planes: &[Plane], width: u32) -> bool {
+    let w = width as usize;
+    let Some(first) = planes.first() else {
+        return false;
     };
-    encode_codestream_with_plan_options(image, &planes, &plan, options)
+    let n = first.len();
+    if w < 2 || n < 2 {
+        return false;
+    }
+    let step = (n / 4096).max(1);
+    let mut tot = 0usize;
+    let mut same_all = 0usize;
+    let mut same_alpha = 0usize;
+    let alpha = (planes.len() == 4).then(|| planes.get(3).map_or(&[][..], Vec::as_slice));
+    let mut i = 1usize;
+    while i < n {
+        if !i.is_multiple_of(w) {
+            tot += 1;
+            if planes.iter().all(|p| p.get(i) == p.get(i - 1)) {
+                same_all += 1;
+            }
+            if let Some(a) = alpha
+                && a.get(i) == a.get(i - 1)
+            {
+                same_alpha += 1;
+            }
+        }
+        i = i.saturating_add(step);
+    }
+    if tot == 0 {
+        return false;
+    }
+    same_all * 20 >= tot * 9 || (alpha.is_some() && same_alpha * 2 >= tot)
+}
+
+fn encode_codestream_owned(image: Image, options: &EncodeOptions) -> Result<Vec<u8>> {
+    let meta = ImageHeaderMeta::from_image(&image);
+    let mut planes = image.planes;
+    let want_rct = planes.len() >= 3;
+    let want_store = options.modular_max_error == 0;
+    let (plan, cached_store) = lossless::plan_for_with_store(
+        meta.width,
+        meta.height,
+        &planes,
+        want_rct,
+        options,
+        want_store,
+    )?;
+
+    let geometry = Geometry::new(meta.width, meta.height, plan.plan().group_size_shift)?;
+    if let Some(store) = cached_store {
+        drop(planes);
+        return encode_codestream_from_meta(meta, &geometry, store, options);
+    }
+
+    let rct_type = plan.rct_type();
+    let plan_ref = plan.plan();
+    if rct_type.is_some() && planes.len() < 3 {
+        return Err(EncodeError::unsupported(
+            "an RCT lossless plan on fewer than three channels",
+            "H.6.3",
+        ));
+    }
+    if let Some(ref palette) = plan_ref.palette
+        && (palette.width != meta.width || palette.height != meta.height)
+    {
+        return Err(EncodeError::SampleCountMismatch {
+            expected: u64::from(meta.width) * u64::from(meta.height),
+            found: u64::from(palette.width) * u64::from(palette.height),
+        });
+    }
+
+    let allow_lossy = options.modular_max_error > 0;
+    let adaptive = options.effort.is_adaptive() && !allow_lossy;
+    let fast_lz77_fixed = !options.effort.is_adaptive()
+        && options.effort.level() <= 3
+        && (!options.palette_fast || options.effort.level() <= 2);
+    let skip_global_palette =
+        options.palette_fast && !options.effort.is_adaptive() && options.effort.level() <= 2;
+
+    let source = if let Some(ref palette) = plan_ref.palette {
+        // Palette already owns `meta` + `index`; release full source planes now.
+        drop(planes);
+        ModularSource::from_palette(palette.clone(), plan_ref.tree.clone(), true)
+            .with_fast_lz77(if adaptive { false } else { fast_lz77_fixed })
+            .with_skip_global_store(skip_global_palette)
+            .with_global_only_store(adaptive)
+    } else if plan_ref.squeeze {
+        if let Some(rt) = rct_type {
+            modular::apply_rct_type(&mut planes, rt)?;
+        }
+        let src = ModularSource::with_default_squeeze_rct(
+            meta.width,
+            meta.height,
+            &planes,
+            rct_type,
+            plan_ref.tree.clone(),
+            true,
+        )?
+        .with_allow_lossy(allow_lossy)
+        .with_fast_lz77(fast_lz77_fixed);
+        drop(planes);
+        src
+    } else {
+        let adaptive_flat = adaptive && has_flat_horizontal_runs(&planes, meta.width);
+        let frame_pixels = u64::from(meta.width).saturating_mul(u64::from(meta.height));
+        let local_only_photo = adaptive && !adaptive_flat && frame_pixels >= 1_500_000;
+        let adaptive_fast_lz = adaptive_flat && meta.num_channels == 4;
+        if let Some(rt) = rct_type {
+            modular::apply_rct_type(&mut planes, rt)?;
+        }
+        // Convert planes one at a time into `Arc<[i32]>` so peak overhead is
+        // at most one channel rather than a full second multi-channel copy.
+        let mut shared = Vec::with_capacity(planes.len());
+        for p in planes {
+            let arc = std::sync::Arc::<[i32]>::from(p.as_slice());
+            drop(p);
+            shared.push(arc);
+        }
+        ModularSource::direct_shared_with_rct(
+            meta.width,
+            meta.height,
+            &shared,
+            rct_type,
+            plan_ref.tree.clone(),
+            if adaptive { adaptive_flat } else { true },
+        )
+        .with_allow_lossy(allow_lossy)
+        .with_fast_lz77(if adaptive {
+            adaptive_fast_lz
+        } else {
+            fast_lz77_fixed
+        })
+        .with_skip_global_store(local_only_photo)
+        .with_global_only_store(adaptive && !local_only_photo)
+    };
+
+    let store = build_sections(&source, &geometry, options.resources)?;
+    drop(source);
+    encode_codestream_from_meta(meta, &geometry, store, options)
 }
 
 /// Emits the codestream a validated plan describes.
@@ -504,13 +695,18 @@ pub fn encode_codestream_with_plan_options(
     }
     let geometry = Geometry::new(width, height, plan.group_size_shift)?;
     let allow_lossy = options.modular_max_error > 0;
-    let fast_lz77 =
-        options.effort.level() <= 3 && (!options.palette_fast || options.effort.level() <= 2);
+    let adaptive = options.effort.is_adaptive() && !allow_lossy;
+    let fast_lz77_fixed = !options.effort.is_adaptive()
+        && options.effort.level() <= 3
+        && (!options.palette_fast || options.effort.level() <= 2);
+    let skip_global_palette =
+        options.palette_fast && !options.effort.is_adaptive() && options.effort.level() <= 2;
 
     let source = if let Some(ref palette) = plan.palette {
         ModularSource::from_palette(palette.clone(), plan.tree.clone(), true)
-            .with_fast_lz77(fast_lz77)
-            .with_skip_global_store(options.palette_fast && options.effort.level() <= 2)
+            .with_fast_lz77(if adaptive { false } else { fast_lz77_fixed })
+            .with_skip_global_store(skip_global_palette)
+            .with_global_only_store(adaptive)
     } else if plan.squeeze {
         ModularSource::with_default_squeeze_rct(
             width,
@@ -521,11 +717,28 @@ pub fn encode_codestream_with_plan_options(
             true,
         )?
         .with_allow_lossy(allow_lossy)
-        .with_fast_lz77(fast_lz77)
+        .with_fast_lz77(fast_lz77_fixed)
     } else {
-        ModularSource::direct_with_rct(width, height, planes, rct_type, plan.tree.clone(), true)
-            .with_allow_lossy(allow_lossy)
-            .with_fast_lz77(fast_lz77)
+        let adaptive_flat = adaptive && has_flat_horizontal_runs(planes, width);
+        let frame_pixels = u64::from(width).saturating_mul(u64::from(height));
+        let local_only_photo = adaptive && !adaptive_flat && frame_pixels >= 1_500_000;
+        let adaptive_fast_lz = adaptive_flat && planes.len() == 4;
+        ModularSource::direct_with_rct(
+            width,
+            height,
+            planes,
+            rct_type,
+            plan.tree.clone(),
+            if adaptive { adaptive_flat } else { true },
+        )
+        .with_allow_lossy(allow_lossy)
+        .with_fast_lz77(if adaptive {
+            adaptive_fast_lz
+        } else {
+            fast_lz77_fixed
+        })
+        .with_skip_global_store(local_only_photo)
+        .with_global_only_store(adaptive && !local_only_photo)
     };
 
     let store = build_sections(&source, &geometry, options.resources)?;
@@ -549,10 +762,19 @@ fn encode_codestream_from_store_geometry(
     store: SectionStore,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>> {
-    let (width, height) = (image.width(), image.height());
-    let extra_meta: Vec<headers::ExtraChannelMeta> = if image.num_channels() == 4 {
+    encode_codestream_from_meta(ImageHeaderMeta::from_image(image), geometry, store, options)
+}
+
+fn encode_codestream_from_meta(
+    meta: ImageHeaderMeta,
+    geometry: &Geometry,
+    store: SectionStore,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>> {
+    let (width, height) = (meta.width, meta.height);
+    let extra_meta: Vec<headers::ExtraChannelMeta> = if meta.num_channels == 4 {
         vec![headers::ExtraChannelMeta {
-            bits_per_sample: image.bits_per_sample(),
+            bits_per_sample: meta.bits_per_sample,
             alpha_associated: options.premultiplied_alpha,
         }]
     } else {
@@ -564,8 +786,8 @@ fn encode_codestream_from_store_geometry(
     headers::write_size_header(&mut w, width, height)?;
     headers::write_metadata_with_extra(
         &mut w,
-        image.shape(),
-        image.bits_per_sample(),
+        meta.shape,
+        meta.bits_per_sample,
         options.colour_space,
         &extra_meta,
     )?;

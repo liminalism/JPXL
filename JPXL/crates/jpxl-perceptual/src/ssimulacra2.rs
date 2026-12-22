@@ -393,8 +393,12 @@ impl Ssimulacra2 {
             [vec![0.0f32; len1], vec![0.0f32; len1], vec![0.0f32; len1]]
         });
 
-        let mut scorer =
-            streamed::StreamedScale0Scorer::new(&mut self.stream, w0, h0, reference.retention());
+        let mut scorer = streamed::StreamedScale0Scorer::new(
+            &mut self.stream,
+            w0,
+            h0,
+            scale0.effective_retention(),
+        );
         let compact = reference.compact_scale0();
         let stream_ref = &mut self.stream;
 
@@ -434,6 +438,74 @@ impl Ssimulacra2 {
         Ok(Ok((s0_terms, scale1_rgb)))
     }
 
+    /// Streams scale-0 candidate interleaved 8-bit sRGB batches (`BAND_ROWS`
+    /// rows each) directly through [`streamed::StreamedScale0Scorer`] so
+    /// candidate LUT deinterleave, positive-XYB conversion, and scale-1
+    /// downscale run in parallel inside the fused worker barrier rather than
+    /// serially on the caller thread. Bit-identical to [`Self::score`].
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn score_streamed_srgb8_scale0(
+        &mut self,
+        reference: &PrecomputedReference,
+        rgb: &[u8],
+        lut: &[f32; 256],
+        executor: &dyn BandExecutor,
+    ) -> Result<StreamedScale0Output, MetricError> {
+        let Some(scale0) = reference.scales().first() else {
+            return Err(MetricError::ZeroDimension);
+        };
+        let (w0, h0) = (scale0.width, scale0.height);
+        let need_scale1 = reference.scale_count() > 1;
+        let w1 = pyramid::half(w0);
+        let h1 = pyramid::half(h0);
+        let mut scale1_rgb: Option<[Vec<f32>; 3]> = need_scale1.then(|| {
+            let len1 = w1.saturating_mul(h1);
+            [vec![0.0f32; len1], vec![0.0f32; len1], vec![0.0f32; len1]]
+        });
+
+        let mut scorer = streamed::StreamedScale0Scorer::new(
+            &mut self.stream,
+            w0,
+            h0,
+            scale0.effective_retention(),
+        );
+        let compact = reference.compact_scale0();
+        let stream_ref = &mut self.stream;
+
+        let band_rows = crate::bands::BAND_ROWS;
+        let mut y0 = 0usize;
+        while y0 < h0 {
+            let rows = h0.saturating_sub(y0).min(band_rows);
+            let s0 = y0.saturating_mul(w0).saturating_mul(3);
+            let s1 = s0.saturating_add(rows.saturating_mul(w0).saturating_mul(3));
+            let batch_rgb = rgb.get(s0..s1).unwrap_or(&[]);
+            let s1_slice = scale1_rgb.as_mut().filter(|_| rows > 0).map(|s1_planes| {
+                let oy0 = y0 / 2;
+                let out_rows = pyramid::half(rows);
+                let dst_lo = oy0.saturating_mul(w1);
+                let dst_hi = dst_lo.saturating_add(out_rows.saturating_mul(w1));
+                let [s1r, s1g, s1b] = s1_planes;
+                [
+                    s1r.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    s1g.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                    s1b.get_mut(dst_lo..dst_hi).unwrap_or(&mut []),
+                ]
+            });
+            scorer.push_srgb8_batch_with_scale1(
+                stream_ref, scale0, compact, batch_rgb, lut, s1_slice, executor,
+            );
+            y0 = y0.saturating_add(rows);
+        }
+
+        let channels = scorer.finish(&mut self.stream, scale0, compact.is_some(), executor);
+        let s0_terms = ScaleTerms {
+            width: u32::try_from(w0).unwrap_or(u32::MAX),
+            height: u32::try_from(h0).unwrap_or(u32::MAX),
+            channels,
+        };
+        Ok((s0_terms, scale1_rgb))
+    }
+
     /// Completes scales 1..N after [`Self::score_streamed_scale0`].
     #[cfg(feature = "evaluator")]
     pub(crate) fn finish_from_scale1(
@@ -461,8 +533,13 @@ impl Ssimulacra2 {
             };
             convert_planes_in_place(&mut rgb, w, executor);
             self.xyb = rgb;
-            let channels =
-                self.score_converted_scale(reference_scale, reference.retention(), w, h, executor);
+            let channels = self.score_converted_scale(
+                reference_scale,
+                reference_scale.effective_retention(),
+                w,
+                h,
+                executor,
+            );
             scales.push(ScaleTerms {
                 width: u32::try_from(w).unwrap_or(u32::MAX),
                 height: u32::try_from(h).unwrap_or(u32::MAX),
@@ -495,7 +572,7 @@ impl Ssimulacra2 {
                 &mut self.stream,
                 width,
                 height,
-                reference.retention(),
+                reference_scale.effective_retention(),
             );
             let band_len = width.saturating_mul(crate::bands::BAND_ROWS);
             let batches = crate::bands::band_count(height);
@@ -518,7 +595,7 @@ impl Ssimulacra2 {
         let _ = scale;
         self.score_converted_scale(
             reference_scale,
-            reference.retention(),
+            reference_scale.effective_retention(),
             width,
             height,
             executor,

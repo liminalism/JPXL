@@ -1530,6 +1530,9 @@ fn cmd_encode(args: &[String]) -> u8 {
                         lossy_effort = effort;
                         rate_preset = Some(preset);
                     }
+                    None if value.eq_ignore_ascii_case("adaptive") => {
+                        options.effort = jpxl_encode::Effort::ADAPTIVE;
+                    }
                     None => {
                         // Otherwise a digit is the lossless Modular effort.
                         match value
@@ -1539,7 +1542,9 @@ fn cmd_encode(args: &[String]) -> u8 {
                         {
                             Some(effort) => options.effort = effort,
                             None => {
-                                fail("`--effort` needs fast, balanced, or an integer in 1..=9");
+                                fail(
+                                    "`--effort` needs fast, balanced, adaptive, or an integer in 1..=9",
+                                );
                                 return EXIT_ERROR;
                             }
                         }
@@ -1761,11 +1766,8 @@ fn cmd_encode(args: &[String]) -> u8 {
                 return EXIT_ERROR;
             }
         };
-        match jpxl_encode::encode(&image, &options) {
-            Ok(encoded) => {
-                drop(image);
-                encoded
-            }
+        match jpxl_encode::encode_owned(image, &options) {
+            Ok(encoded) => encoded,
             Err(err) => {
                 fail(&format!("{input}: {err}"));
                 return EXIT_ERROR;
@@ -2156,15 +2158,23 @@ fn cmd_bench(args: &[String]) -> u8 {
                 input = Some(path.as_str());
             }
             "--effort" => {
-                let Some(level) = rest.next().and_then(|s| s.parse::<u8>().ok()) else {
-                    fail("`--effort` needs an integer in 1..=9");
+                let Some(raw) = rest.next() else {
+                    fail("`--effort` needs `adaptive` or an integer in 1..=9");
                     return EXIT_ERROR;
                 };
-                match jpxl_encode::Effort::new(level) {
-                    Ok(e) => effort = e,
-                    Err(_) => {
-                        fail("`--effort` needs an integer in 1..=9");
+                if raw.eq_ignore_ascii_case("adaptive") {
+                    effort = jpxl_encode::Effort::ADAPTIVE;
+                } else {
+                    let Some(level) = raw.parse::<u8>().ok() else {
+                        fail("`--effort` needs `adaptive` or an integer in 1..=9");
                         return EXIT_ERROR;
+                    };
+                    match jpxl_encode::Effort::new(level) {
+                        Ok(e) => effort = e,
+                        Err(_) => {
+                            fail("`--effort` needs `adaptive` or an integer in 1..=9");
+                            return EXIT_ERROR;
+                        }
                     }
                 }
             }

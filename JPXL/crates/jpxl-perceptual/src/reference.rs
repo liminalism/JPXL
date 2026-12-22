@@ -26,6 +26,15 @@ use crate::{LinearRgbView, MIN_DIMENSION, MetricError, SCALES, color, pyramid};
 /// bounded path, which is what stops a 50 MP encode from reaching the ~12 GB
 /// that once OOM-killed a 31 GB host
 /// (@jpegxl-rs.observation.pqc-memory-50mp-oom-2026-08-22).
+/// Pixel count at or above which `PrecomputedReference::from_compact_scale0`
+/// skips precomputing blurred `mu`/`s11` moments on Scales `1..5` so very large
+/// frames (e.g. 15.5 MP) retain their strict `<= 40 B/px` peak-RSS envelope.
+/// At or below `8 MP`, Scales `1..5` total `~1/3` of Scale-0 pixels (`~8 B/px`,
+/// `+16 MiB` at 1080p) and eliminate 40% of scale `1..5` recursive IIR blur
+/// work on every probe and surrogate call bit-identically.
+#[cfg(feature = "evaluator")]
+pub(crate) const SCALE1_MOMENTS_PIXEL_CAP: u64 = 8_000_000;
+
 /// Pixel count at or above which the evaluator switches to the lifetime-first,
 /// release-early and strip-streamed path instead of retaining full-resolution
 /// intermediate planes between probes.
@@ -99,6 +108,10 @@ impl CompactScale0 {
     }
 
     /// Converts one contiguous sub-slice starting at `px_off` into positive XYB.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "u8 index into [f32; 256] LUT is statically in bounds"
+    )]
     pub(crate) fn fill_positive_xyb_subslice(
         &self,
         px_off: usize,
@@ -111,30 +124,44 @@ impl CompactScale0 {
                 let s0 = px_off.saturating_mul(3);
                 let s1 = s0.saturating_add(rp.len().saturating_mul(3)).min(rgb.len());
                 if let Some(src) = rgb.get(s0..s1) {
-                    for (((px, rv), gv), bv) in src
-                        .chunks_exact(3)
-                        .zip(rp.iter_mut())
-                        .zip(gp.iter_mut())
-                        .zip(bp.iter_mut())
-                    {
-                        if let [cr, cg, cb] = *px {
-                            *rv = lut.get(usize::from(cr)).copied().unwrap_or(0.0);
-                            *gv = lut.get(usize::from(cg)).copied().unwrap_or(0.0);
-                            *bv = lut.get(usize::from(cb)).copied().unwrap_or(0.0);
-                        }
+                    let lut = lut.as_ref();
+                    let n = (src.len() / 3).min(rp.len()).min(gp.len()).min(bp.len());
+                    let quads = n / 4;
+                    for q in 0..quads {
+                        let si = q * 12;
+                        let di = q * 4;
+                        rp[di] = lut[usize::from(src[si])];
+                        gp[di] = lut[usize::from(src[si + 1])];
+                        bp[di] = lut[usize::from(src[si + 2])];
+                        rp[di + 1] = lut[usize::from(src[si + 3])];
+                        gp[di + 1] = lut[usize::from(src[si + 4])];
+                        bp[di + 1] = lut[usize::from(src[si + 5])];
+                        rp[di + 2] = lut[usize::from(src[si + 6])];
+                        gp[di + 2] = lut[usize::from(src[si + 7])];
+                        bp[di + 2] = lut[usize::from(src[si + 8])];
+                        rp[di + 3] = lut[usize::from(src[si + 9])];
+                        gp[di + 3] = lut[usize::from(src[si + 10])];
+                        bp[di + 3] = lut[usize::from(src[si + 11])];
+                    }
+                    for i in (quads * 4)..n {
+                        let si = i * 3;
+                        rp[i] = lut[usize::from(src[si])];
+                        gp[i] = lut[usize::from(src[si + 1])];
+                        bp[i] = lut[usize::from(src[si + 2])];
                     }
                 }
             }
             Self::Gray8 { gray, lut } => {
                 let s1 = px_off.saturating_add(rp.len()).min(gray.len());
                 if let Some(src) = gray.get(px_off..s1) {
+                    let lut = lut.as_ref();
                     for (((&g, rv), gv), bv) in src
                         .iter()
                         .zip(rp.iter_mut())
                         .zip(gp.iter_mut())
                         .zip(bp.iter_mut())
                     {
-                        let v = lut.get(usize::from(g)).copied().unwrap_or(0.0);
+                        let v = lut[usize::from(g)];
                         *rv = v;
                         *gv = v;
                         *bv = v;
@@ -228,6 +255,18 @@ pub struct ReferenceScale {
     pub(crate) mu: Option<[Vec<f32>; 3]>,
     /// Blurred squared planes, when retained.
     pub(crate) s11: Option<[Vec<f32>; 3]>,
+}
+
+impl ReferenceScale {
+    /// Effective retention for this specific pyramid scale.
+    #[inline]
+    pub(crate) const fn effective_retention(&self) -> ReferenceRetention {
+        if self.mu.is_some() && self.s11.is_some() {
+            ReferenceRetention::Moments
+        } else {
+            ReferenceRetention::PlanesOnly
+        }
+    }
 }
 
 /// The precomputed source side of every comparison.
@@ -526,6 +565,10 @@ impl PrecomputedReference {
     ) -> Result<Self, MetricError> {
         let w0 = usize::try_from(width).unwrap_or(usize::MAX);
         let h0 = usize::try_from(height).unwrap_or(usize::MAX);
+        let total_pixels = u64::from(width).saturating_mul(u64::from(height));
+        let retain_scale1_moments = total_pixels <= SCALE1_MOMENTS_PIXEL_CAP;
+        let low_memory = total_pixels >= LOW_MEMORY_PIXELS;
+        let mut blurs = [Blur::new(), Blur::new()];
         let mut scales = Vec::with_capacity(SCALES);
         scales.push(ReferenceScale {
             width: w0,
@@ -552,12 +595,23 @@ impl PrecomputedReference {
                     None
                 };
             convert_planes_in_place(&mut rgb, w, executor);
+            let (mu, s11) = if retain_scale1_moments {
+                let len = w.saturating_mul(h);
+                let mut mu = [vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]];
+                let mut s11 = [vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]];
+                for ((plane, mu_p), s11_p) in rgb.iter().zip(mu.iter_mut()).zip(s11.iter_mut()) {
+                    blur_moments(&mut blurs, plane, mu_p, s11_p, w, h, executor, low_memory);
+                }
+                (Some(mu), Some(s11))
+            } else {
+                (None, None)
+            };
             scales.push(ReferenceScale {
                 width: w,
                 height: h,
                 xyb: rgb,
-                mu: None,
-                s11: None,
+                mu,
+                s11,
             });
             current = next;
             if current.is_none() {
@@ -908,6 +962,136 @@ pub(crate) fn downscale_srgb8_to_scale1(
                 if let Some(slot) = bp.get_mut(out_idx) {
                     let s0 = sample(i00, 2);
                     let s1 = sample(i10, 2);
+                    *slot = (s0 + s0 + s1 + s1) * 0.25;
+                }
+            }
+        }
+    });
+    dst
+}
+
+/// Directly maps interleaved 8-bit sRGB pixels via `map_px` and box-downscales
+/// into scale-1 linear-RGB planes in parallel without allocating a full-res
+/// mapped RGB buffer. Bit-identical to materialising the mapped RGB frame and
+/// calling [`downscale_srgb8_to_scale1`].
+#[cfg(feature = "evaluator")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "u8 index into [f32; 256] LUT is statically in bounds"
+)]
+pub(crate) fn downscale_mapped_srgb8_to_scale1(
+    rgb: &[u8],
+    lut: &[f32; 256],
+    in_w: usize,
+    in_h: usize,
+    executor: &dyn BandExecutor,
+    map_px: &(impl Fn([u8; 3]) -> [u8; 3] + Sync),
+) -> [Vec<f32>; 3] {
+    let out_w = pyramid::half(in_w);
+    let out_h = pyramid::half(in_h);
+    let out_len = out_w.saturating_mul(out_h);
+    let mut dst: [Vec<f32>; 3] = [
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+    ];
+    if in_w == 0 || in_h == 0 {
+        return dst;
+    }
+    let last_x = in_w - 1;
+    let last_y = in_h - 1;
+    let band_rows = BAND_ROWS;
+    let band_len = out_w.saturating_mul(band_rows);
+    let [r, g, b] = &mut dst;
+    let bands = mutable_bands(
+        vec![r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+        band_len,
+    );
+    executor.run(bands.len(), &|index| {
+        let Some(mut outs) = bands.take(index) else {
+            return;
+        };
+        if outs.len() != 3 {
+            return;
+        }
+        let bp = outs.pop().unwrap_or(&mut []);
+        let gp = outs.pop().unwrap_or(&mut []);
+        let rp = outs.pop().unwrap_or(&mut []);
+        let oy0 = index.saturating_mul(band_rows);
+        let rows = rp.len() / out_w.max(1);
+        let row_bytes = in_w.saturating_mul(3);
+        let full_pairs = in_w / 2;
+        for local_y in 0..rows {
+            let oy = oy0 + local_y;
+            let y0 = (oy * 2).min(last_y);
+            let y1 = (oy * 2 + 1).min(last_y);
+            let r0_base = y0.saturating_mul(row_bytes);
+            let r1_base = y1.saturating_mul(row_bytes);
+            let out_base = local_y.saturating_mul(out_w);
+            if let (Some(src0), Some(src1), Some(ro), Some(go), Some(bo)) = (
+                rgb.get(r0_base..r0_base.saturating_add(full_pairs.saturating_mul(6))),
+                rgb.get(r1_base..r1_base.saturating_add(full_pairs.saturating_mul(6))),
+                rp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                gp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                bp.get_mut(out_base..out_base.saturating_add(full_pairs)),
+            ) {
+                for ((((p0, p1), r_slot), g_slot), b_slot) in src0
+                    .chunks_exact(6)
+                    .zip(src1.chunks_exact(6))
+                    .zip(ro.iter_mut())
+                    .zip(go.iter_mut())
+                    .zip(bo.iter_mut())
+                {
+                    if let (&[r00, g00, b00, r01, g01, b01], &[r10, g10, b10, r11, g11, b11]) =
+                        (p0, p1)
+                    {
+                        let m00 = map_px([r00, g00, b00]);
+                        let m01 = map_px([r01, g01, b01]);
+                        let m10 = map_px([r10, g10, b10]);
+                        let m11 = map_px([r11, g11, b11]);
+                        *r_slot = (lut[usize::from(m00[0])]
+                            + lut[usize::from(m01[0])]
+                            + lut[usize::from(m10[0])]
+                            + lut[usize::from(m11[0])])
+                            * 0.25;
+                        *g_slot = (lut[usize::from(m00[1])]
+                            + lut[usize::from(m01[1])]
+                            + lut[usize::from(m10[1])]
+                            + lut[usize::from(m11[1])])
+                            * 0.25;
+                        *b_slot = (lut[usize::from(m00[2])]
+                            + lut[usize::from(m01[2])]
+                            + lut[usize::from(m10[2])]
+                            + lut[usize::from(m11[2])])
+                            * 0.25;
+                    }
+                }
+            }
+            if full_pairs < out_w {
+                let ox = full_pairs;
+                let x0 = last_x.saturating_mul(3);
+                let i00 = r0_base + x0;
+                let i10 = r1_base + x0;
+                let out_idx = out_base + ox;
+                let p0 = rgb
+                    .get(i00..i00 + 3)
+                    .map_or([0; 3], |s| map_px([s[0], s[1], s[2]]));
+                let p1 = rgb
+                    .get(i10..i10 + 3)
+                    .map_or([0; 3], |s| map_px([s[0], s[1], s[2]]));
+                if let Some(slot) = rp.get_mut(out_idx) {
+                    let s0 = lut[usize::from(p0[0])];
+                    let s1 = lut[usize::from(p1[0])];
+                    *slot = (s0 + s0 + s1 + s1) * 0.25;
+                }
+                if let Some(slot) = gp.get_mut(out_idx) {
+                    let s0 = lut[usize::from(p0[1])];
+                    let s1 = lut[usize::from(p1[1])];
+                    *slot = (s0 + s0 + s1 + s1) * 0.25;
+                }
+                if let Some(slot) = bp.get_mut(out_idx) {
+                    let s0 = lut[usize::from(p0[2])];
+                    let s1 = lut[usize::from(p1[2])];
                     *slot = (s0 + s0 + s1 + s1) * 0.25;
                 }
             }

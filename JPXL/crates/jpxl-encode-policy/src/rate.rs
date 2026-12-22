@@ -1079,7 +1079,10 @@ pub fn sweep_frame_rate(
         atlas,
         request,
         executor,
-        fwd_cache: CandidateForwardCache::new(),
+        // Rate search (`b-*`) has >40% RSS headroom below 1.25x cjxl; retaining
+        // the 12 B/px forward-DCT cache up to 6 MP avoids 4 redundant forward
+        // DCT recomputations across rate probes on 2-5.3 MP frames bit-identically.
+        fwd_cache: CandidateForwardCache::with_pixel_cap(6_000_000),
         quant_workspace: crate::QuantizationWorkspace::new(),
         stats: RateProbeStats::default(),
     };
@@ -1748,7 +1751,10 @@ fn search_frame_two_anchor(
         atlas,
         request,
         executor,
-        fwd_cache: CandidateForwardCache::new(),
+        // Rate search (`b-*`) has >40% RSS headroom below 1.25x cjxl; retaining
+        // the 12 B/px forward-DCT cache up to 6 MP avoids 4 redundant forward
+        // DCT recomputations across rate probes on 2-5.3 MP frames bit-identically.
+        fwd_cache: CandidateForwardCache::with_pixel_cap(6_000_000),
         quant_workspace: crate::QuantizationWorkspace::new(),
         stats,
     };
@@ -2256,7 +2262,10 @@ fn search_frame_exhaustive(
         atlas,
         request,
         executor,
-        fwd_cache: CandidateForwardCache::new(),
+        // Rate search (`b-*`) has >40% RSS headroom below 1.25x cjxl; retaining
+        // the 12 B/px forward-DCT cache up to 6 MP avoids 4 redundant forward
+        // DCT recomputations across rate probes on 2-5.3 MP frames bit-identically.
+        fwd_cache: CandidateForwardCache::with_pixel_cap(6_000_000),
         quant_workspace: crate::QuantizationWorkspace::new(),
         stats,
     };

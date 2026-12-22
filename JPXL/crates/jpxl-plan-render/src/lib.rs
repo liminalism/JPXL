@@ -815,7 +815,13 @@ impl PlanRenderer {
         let (width, height) = (geometry.width(), geometry.height());
         let width_u = usize::try_from(width).unwrap_or(usize::MAX);
         let height_u = usize::try_from(height).unwrap_or(usize::MAX);
-        if height_u < 2 * STREAM_STRIP_ROWS || plan.extensions.is_some() {
+        let has_render_ext = plan.extensions.as_ref().is_some_and(|ext| {
+            ext.effective_upsampling() > 1
+                || !ext.patches.is_empty()
+                || !ext.splines.is_empty()
+                || ext.noise.is_some()
+        });
+        if height_u < 2 * STREAM_STRIP_ROWS || has_render_ext {
             let (w, h, planes) = self.render_linear_at_depth_with(pixels, bits, executor)?;
             let wu = usize::try_from(w).unwrap_or(usize::MAX);
             let hu = usize::try_from(h).unwrap_or(usize::MAX);

@@ -1374,6 +1374,10 @@ pub struct ModularSource {
     /// directly without running the second global-tree LZ77/ANS pass.
     /// Standalone lossless encodes leave this `false` and stay bit-identical.
     pub skip_global_store: bool,
+    /// When true (`Effort::ADAPTIVE` multi-section mode), skips building
+    /// `local_store` and emits only the wave-streamed `global_store` directly
+    /// (2 passes with bounded per-section RSS and one shared global ANS table).
+    pub global_only_store: bool,
 }
 
 impl ModularSource {
@@ -1395,6 +1399,14 @@ impl ModularSource {
     #[must_use]
     pub const fn with_skip_global_store(mut self, skip_global_store: bool) -> Self {
         self.skip_global_store = skip_global_store;
+        self
+    }
+
+    /// Emits only the wave-streamed global-tree store on multi-section encodes,
+    /// skipping local per-section ANS serialization (`Effort::ADAPTIVE`).
+    #[must_use]
+    pub const fn with_global_only_store(mut self, global_only_store: bool) -> Self {
+        self.global_only_store = global_only_store;
         self
     }
     /// Direct planes (optional RCT already applied to samples).
@@ -1491,6 +1503,7 @@ impl ModularSource {
             allow_lossy: false,
             fast_lz77: false,
             skip_global_store: false,
+            global_only_store: false,
         }
     }
 
@@ -1513,6 +1526,7 @@ impl ModularSource {
             allow_lossy: false,
             fast_lz77: false,
             skip_global_store: false,
+            global_only_store: false,
         }
     }
 
@@ -1571,6 +1585,7 @@ impl ModularSource {
             allow_lossy: false,
             fast_lz77: false,
             skip_global_store: false,
+            global_only_store: false,
         })
     }
 
@@ -1858,6 +1873,139 @@ pub(crate) fn build_multi_section_stores_cached(
     let part = partition_channels(source, geometry.group_dim());
     let wp = source.tree.wp_header();
     let num_contexts = source.tree.num_contexts();
+    let fast_lz77 = source.fast_lz77;
+    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
+    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
+
+    // Wave-streamed local-only fast path (`skip_global_store == true`): never
+    // retain frame-wide `SectionResiduals` (`24 B/px`) across sections. Each
+    // worker collects one section's residuals, serializes its compact section
+    // byte stream (`~1-2 B/px`), and drops the residual events immediately.
+    if source.skip_global_store {
+        let mut local_store = crate::section::SectionStore::new();
+        {
+            let mut w = BitWriter::new();
+            w.write_bool(true);
+            w.write_bool(false);
+            write_modular_header(&mut w, &source.transforms, false, wp)?;
+            write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+            if part.lf_global.is_empty() {
+                write_empty_residual_stream(&mut w, num_contexts)?;
+            } else {
+                let events = collect_residuals_indices_stream(source, &part.lf_global, None, 0)?;
+                let dist_mul = section_dist_multiplier(source, &part.lf_global, None);
+                write_ans_stream_mode(
+                    &mut w,
+                    num_contexts,
+                    &events,
+                    dist_mul,
+                    source.allow_lz77,
+                    fast_lz77,
+                )?;
+            }
+            w.zero_pad_to_byte();
+            local_store.push(w.into_bytes());
+        }
+        if part.lf_group.is_empty() {
+            for _ in 0..n_lf {
+                local_store.push_empty();
+            }
+        } else {
+            let workers = resources.workers_for(n_lf);
+            let bodies = crate::resources::ordered_map(n_lf, workers, |index| {
+                let (x0, y0, width, height) = geometry
+                    .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                    .ok_or_else(|| {
+                        EncodeError::unsupported("an LF group index past the grid", "G.2")
+                    })?;
+                let rect = Rect {
+                    x0,
+                    y0,
+                    width,
+                    height,
+                };
+                let stream_idx = lf_group_stream_index(geometry, rect);
+                let events = collect_residuals_indices_stream(
+                    source,
+                    &part.lf_group,
+                    Some(rect),
+                    stream_idx,
+                )?;
+                let dist_mul = section_dist_multiplier(source, &part.lf_group, Some(rect));
+                let mut w = BitWriter::new();
+                write_modular_header(&mut w, &[], false, wp)?;
+                write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+                write_ans_stream_mode(
+                    &mut w,
+                    num_contexts,
+                    &events,
+                    dist_mul,
+                    source.allow_lz77,
+                    fast_lz77,
+                )?;
+                w.zero_pad_to_byte();
+                Ok::<_, EncodeError>(w.into_bytes())
+            })?;
+            for b in bodies {
+                local_store.push(b);
+            }
+        }
+        local_store.push_empty(); // HfGlobal
+        if part.pass_group.is_empty() {
+            for _ in 0..n_pg {
+                local_store.push_empty();
+            }
+        } else {
+            let workers = resources.workers_for(n_pg);
+            let bodies = crate::resources::ordered_map(n_pg, workers, |index| {
+                let (x0, y0, width, height) = geometry
+                    .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                    .ok_or_else(|| {
+                        EncodeError::unsupported("a group index past the grid", "G.4")
+                    })?;
+                let rect = Rect {
+                    x0,
+                    y0,
+                    width,
+                    height,
+                };
+                let stream_idx = pass_group_stream_index(geometry, rect);
+                let events = collect_residuals_indices_stream(
+                    source,
+                    &part.pass_group,
+                    Some(rect),
+                    stream_idx,
+                )?;
+                let dist_mul = section_dist_multiplier(source, &part.pass_group, Some(rect));
+                let mut w = BitWriter::new();
+                write_modular_header(&mut w, &[], false, wp)?;
+                write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+                write_ans_stream_mode(
+                    &mut w,
+                    num_contexts,
+                    &events,
+                    dist_mul,
+                    source.allow_lz77,
+                    fast_lz77,
+                )?;
+                w.zero_pad_to_byte();
+                Ok::<_, EncodeError>(w.into_bytes())
+            })?;
+            for b in bodies {
+                local_store.push(b);
+            }
+        }
+        return Ok((local_store, None, 0));
+    }
+
+    // Wave-streamed 2-pass path for large multi-section frames (`> 262 KP`):
+    // avoids holding `24 B/px` of `SectionResiduals` (`~370 MiB` at 15.5 MP)
+    // live across the whole frame simultaneously, reducing peak Modular RSS to
+    // `O(workers * group_dim^2)` (~6-16 MiB) bit-identically.
+    let frame_pixels = u64::from(geometry.width()).saturating_mul(u64::from(geometry.height()));
+    if source.global_only_store || frame_pixels > 262_144 {
+        return build_multi_section_stores_streamed(source, geometry, &part, resources);
+    }
 
     let lf_global_sec = SectionResiduals {
         events: if part.lf_global.is_empty() {
@@ -1868,7 +2016,6 @@ pub(crate) fn build_multi_section_stores_cached(
         dist_multiplier: section_dist_multiplier(source, &part.lf_global, None),
     };
 
-    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
     let lf_secs: Vec<SectionResiduals> = if part.lf_group.is_empty() {
         Vec::new()
     } else {
@@ -1898,7 +2045,6 @@ pub(crate) fn build_multi_section_stores_cached(
         })?
     };
 
-    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
     let pg_secs: Vec<SectionResiduals> = if part.pass_group.is_empty() {
         Vec::new()
     } else {
@@ -2143,6 +2289,701 @@ pub(crate) fn build_multi_section_stores_cached(
     drop(pg_secs);
 
     Ok((local_store, Some(global_store), model_ns))
+}
+
+/// Memory-bounded 2-pass wave-streamed multi-section builder for frames larger
+/// than `262 KP`: builds `local_store` and accumulates the frame-wide
+/// `TokenCensus` section by section without holding all sections' `events`
+/// simultaneously, then runs a streaming Pass 2 for `global_store` only if the
+/// global model clears the `6.25% + 512 B` early gate. Bit-identical to
+/// [`build_multi_section_stores_cached`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained wave-streamed mirror of build_multi_section_stores_cached"
+)]
+fn build_multi_section_stores_streamed(
+    source: &ModularSource,
+    geometry: &Geometry,
+    part: &ChannelPartition,
+    resources: crate::EncodeResources,
+) -> Result<(
+    crate::section::SectionStore,
+    Option<crate::section::SectionStore>,
+    u64,
+)> {
+    let wp = source.tree.wp_header();
+    let num_contexts = source.tree.num_contexts().max(1);
+    let fast_lz77 = source.fast_lz77;
+    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
+    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
+
+    let mut lit_census = TokenCensus::new(num_contexts)?;
+    let mut any_lit = false;
+    let mut any_local_lz77 = false;
+    let mut nonempty_secs = 0usize;
+    let mut empty_secs = 0usize;
+    let mut local_store = crate::section::SectionStore::new();
+
+    let global_only = source.global_only_store;
+
+    // Pass 1a: lf_global
+    if global_only {
+        if !part.lf_global.is_empty() {
+            let events = collect_residuals_indices_stream(source, &part.lf_global, None, 0)?;
+            if events.is_empty() {
+                empty_secs += 1;
+            } else {
+                nonempty_secs += 1;
+                any_lit = true;
+                for &(ctx, val) in &events {
+                    lit_census.record(usize::from(ctx), val)?;
+                }
+            }
+        }
+    } else {
+        let mut w = BitWriter::new();
+        w.write_bool(true);
+        w.write_bool(false);
+        write_modular_header(&mut w, &source.transforms, false, wp)?;
+        write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+        if part.lf_global.is_empty() {
+            write_empty_residual_stream(&mut w, source.tree.num_contexts())?;
+        } else {
+            let events = collect_residuals_indices_stream(source, &part.lf_global, None, 0)?;
+            let dist_mul = section_dist_multiplier(source, &part.lf_global, None);
+            if events.is_empty() {
+                empty_secs += 1;
+            } else {
+                nonempty_secs += 1;
+                any_lit = true;
+                for &(ctx, val) in &events {
+                    lit_census.record(usize::from(ctx), val)?;
+                }
+            }
+            if write_ans_stream_mode(
+                &mut w,
+                source.tree.num_contexts(),
+                &events,
+                dist_mul,
+                source.allow_lz77,
+                fast_lz77,
+            )? {
+                any_local_lz77 = true;
+            }
+        }
+        w.zero_pad_to_byte();
+        local_store.push(w.into_bytes());
+    }
+
+    // Pass 1b: lf_group sections (wave-streamed across workers)
+    if part.lf_group.is_empty() {
+        if !global_only {
+            for _ in 0..n_lf {
+                local_store.push_empty();
+            }
+        }
+    } else {
+        let workers = resources.workers_for(n_lf);
+        let parts = crate::resources::ordered_map(n_lf, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| {
+                    EncodeError::unsupported("an LF group index past the grid", "G.2")
+                })?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = lf_group_stream_index(geometry, rect);
+            let events =
+                collect_residuals_indices_stream(source, &part.lf_group, Some(rect), stream_idx)?;
+            let mut sec_census = TokenCensus::new(num_contexts)?;
+            let nonempty = !events.is_empty();
+            for &(ctx, val) in &events {
+                sec_census.record(usize::from(ctx), val)?;
+            }
+            if global_only {
+                return Ok::<_, EncodeError>((Vec::new(), sec_census, nonempty, false));
+            }
+            let dist_mul = section_dist_multiplier(source, &part.lf_group, Some(rect));
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], false, wp)?;
+            write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+            let used_lz = write_ans_stream_mode(
+                &mut w,
+                source.tree.num_contexts(),
+                &events,
+                dist_mul,
+                source.allow_lz77,
+                fast_lz77,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>((w.into_bytes(), sec_census, nonempty, used_lz))
+        })?;
+        for (bytes, sec_census, nonempty, used_lz) in parts {
+            if !global_only {
+                local_store.push(bytes);
+            }
+            lit_census.merge_from(sec_census)?;
+            if nonempty {
+                nonempty_secs += 1;
+                any_lit = true;
+            } else {
+                empty_secs += 1;
+            }
+            any_local_lz77 |= used_lz;
+        }
+    }
+
+    if !global_only {
+        local_store.push_empty(); // HfGlobal
+    }
+
+    // Pass 1c: pass_group sections (wave-streamed across workers)
+    if part.pass_group.is_empty() {
+        if !global_only {
+            for _ in 0..n_pg {
+                local_store.push_empty();
+            }
+        }
+    } else {
+        let workers = resources.workers_for(n_pg);
+        let parts = crate::resources::ordered_map(n_pg, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = pass_group_stream_index(geometry, rect);
+            let events =
+                collect_residuals_indices_stream(source, &part.pass_group, Some(rect), stream_idx)?;
+            let mut sec_census = TokenCensus::new(num_contexts)?;
+            let nonempty = !events.is_empty();
+            for &(ctx, val) in &events {
+                sec_census.record(usize::from(ctx), val)?;
+            }
+            if global_only {
+                return Ok::<_, EncodeError>((Vec::new(), sec_census, nonempty, false));
+            }
+            let dist_mul = section_dist_multiplier(source, &part.pass_group, Some(rect));
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], false, wp)?;
+            write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+            let used_lz = write_ans_stream_mode(
+                &mut w,
+                source.tree.num_contexts(),
+                &events,
+                dist_mul,
+                source.allow_lz77,
+                fast_lz77,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>((w.into_bytes(), sec_census, nonempty, used_lz))
+        })?;
+        for (bytes, sec_census, nonempty, used_lz) in parts {
+            if !global_only {
+                local_store.push(bytes);
+            }
+            lit_census.merge_from(sec_census)?;
+            if nonempty {
+                nonempty_secs += 1;
+                any_lit = true;
+            } else {
+                empty_secs += 1;
+            }
+            any_local_lz77 |= used_lz;
+        }
+    }
+
+    if nonempty_secs == 0 && empty_secs == 0 {
+        empty_secs = 1;
+    }
+
+    // Pass 1d: select global residual model from merged census (zero live SectionResiduals).
+    let model_started = crate::lossless::plan_diagnostics_enabled().then(std::time::Instant::now);
+    seed_empty_contexts(&mut lit_census, num_contexts, !any_lit);
+    let (plain_tables, plain_bits_opt) = tables_from_plain_census(
+        num_contexts,
+        &lit_census,
+        any_lit,
+        nonempty_secs,
+        empty_secs,
+    )?;
+    let plain_bits = plain_bits_opt.unwrap_or_else(|| {
+        estimate_model_bits_from_census_sections(
+            &plain_tables,
+            &lit_census,
+            None,
+            0,
+            nonempty_secs,
+            empty_secs,
+        )
+        .unwrap_or(u64::MAX / 4)
+    });
+
+    let (tables, global_bits) = if source.allow_lz77 && (global_only || any_local_lz77) && any_lit {
+        if let Ok((lz_tables, lz_bits)) = tables_from_lz77_streamed(
+            source,
+            geometry,
+            part,
+            num_contexts,
+            &lit_census,
+            nonempty_secs,
+            empty_secs,
+            resources,
+            fast_lz77,
+        ) && lz_bits < plain_bits
+        {
+            (lz_tables, lz_bits)
+        } else {
+            (plain_tables, plain_bits)
+        }
+    } else {
+        (plain_tables, plain_bits)
+    };
+    let model_ns = model_started
+        .map(|s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    // Same 6.25% + 512 B early gate as `build_multi_section_stores_cached`
+    // (skipped when `global_only_store == true` since `local_store` was not built).
+    if !global_only {
+        let local_bytes = u64::try_from(local_store.total_len()).unwrap_or(u64::MAX);
+        let global_est_bytes = global_bits / 8;
+        if global_est_bytes
+            > local_bytes
+                .saturating_add(local_bytes / 16)
+                .saturating_add(512)
+        {
+            return Ok((local_store, None, model_ns));
+        }
+    }
+
+    // Pass 2: wave-streamed global-tree SectionStore (each section's events
+    // dropped immediately after encoding into `Vec<u8>`).
+    let mut global_store = crate::section::SectionStore::new();
+    {
+        let mut w = BitWriter::new();
+        w.write_bool(true);
+        w.write_bool(true);
+        write_ma_tree_mode(&mut w, &source.tree, fast_lz77)?;
+        tables
+            .write_bundle(&mut w)
+            .map_err(|_| EncodeError::unsupported("global residual D bundle", "C.2.1"))?;
+        write_modular_header(&mut w, &source.transforms, true, wp)?;
+        if !part.lf_global.is_empty() {
+            let events = collect_residuals_indices_stream(source, &part.lf_global, None, 0)?;
+            let dist_mul = section_dist_multiplier(source, &part.lf_global, None);
+            write_residual_stream_with_tables_dist_mode(
+                &mut w, &tables, &events, dist_mul, fast_lz77,
+            )?;
+        } else {
+            write_residual_stream_with_tables_dist_mode(&mut w, &tables, &[], 0, fast_lz77)?;
+        }
+        w.zero_pad_to_byte();
+        global_store.push(w.into_bytes());
+    }
+    if part.lf_group.is_empty() {
+        for _ in 0..n_lf {
+            global_store.push_empty();
+        }
+    } else {
+        let workers = resources.workers_for(n_lf);
+        let bodies = crate::resources::ordered_map(n_lf, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| {
+                    EncodeError::unsupported("an LF group index past the grid", "G.2")
+                })?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = lf_group_stream_index(geometry, rect);
+            let events =
+                collect_residuals_indices_stream(source, &part.lf_group, Some(rect), stream_idx)?;
+            let dist_mul = section_dist_multiplier(source, &part.lf_group, Some(rect));
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], true, wp)?;
+            write_residual_stream_with_tables_dist_mode(
+                &mut w, &tables, &events, dist_mul, fast_lz77,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>(w.into_bytes())
+        })?;
+        for b in bodies {
+            global_store.push(b);
+        }
+    }
+    global_store.push_empty(); // HfGlobal
+    if part.pass_group.is_empty() {
+        for _ in 0..n_pg {
+            global_store.push_empty();
+        }
+    } else {
+        let workers = resources.workers_for(n_pg);
+        let bodies = crate::resources::ordered_map(n_pg, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = pass_group_stream_index(geometry, rect);
+            let events =
+                collect_residuals_indices_stream(source, &part.pass_group, Some(rect), stream_idx)?;
+            let dist_mul = section_dist_multiplier(source, &part.pass_group, Some(rect));
+            let mut w = BitWriter::new();
+            write_modular_header(&mut w, &[], true, wp)?;
+            write_residual_stream_with_tables_dist_mode(
+                &mut w, &tables, &events, dist_mul, fast_lz77,
+            )?;
+            w.zero_pad_to_byte();
+            Ok::<_, EncodeError>(w.into_bytes())
+        })?;
+        for b in bodies {
+            global_store.push(b);
+        }
+    }
+
+    if global_only {
+        Ok((global_store, None, model_ns))
+    } else {
+        Ok((local_store, Some(global_store), model_ns))
+    }
+}
+
+/// Census-only plain global table builder for large frames (`total_events > 4096`),
+/// bit-identical to [`tables_from_plain_events`] without holding `SectionResiduals`.
+fn tables_from_plain_census(
+    num_contexts: usize,
+    census: &TokenCensus,
+    any: bool,
+    nonempty_secs: usize,
+    empty_secs: usize,
+) -> Result<(EntropyTables, Option<u64>)> {
+    let num_contexts = num_contexts.max(1);
+    let config = best_hybrid_config(census, num_contexts, None)?;
+    let id_plan = EncoderPlan::identity(num_contexts, CodingMode::Ans, config)?;
+    let mut best = EntropyTables::build(&id_plan, census)
+        .map_err(|_| EncodeError::unsupported("shared plain residual tables", "C.2.1"))?;
+
+    if num_contexts == 1 {
+        return Ok((best, None));
+    }
+
+    let price_plain = |tables: &EntropyTables| -> u64 {
+        estimate_model_bits_from_census_sections(tables, census, None, 0, nonempty_secs, empty_secs)
+            .unwrap_or(u64::MAX / 4)
+    };
+    let mut best_bits = price_plain(&best);
+
+    let (cluster_map, num_clusters) = cluster_residual_contexts(census, num_contexts);
+    if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+        let mut cluster_census = TokenCensus::new(num_clusters)?;
+        for ctx in 0..num_contexts {
+            let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+            if let Some(hist) = census.context(ctx) {
+                for (val, cnt) in hist.iter() {
+                    cluster_census.record_many(cl, val, cnt)?;
+                }
+            }
+        }
+        seed_empty_contexts(&mut cluster_census, num_clusters, !any);
+        let configs: Vec<HybridUintConfig> = (0..num_clusters)
+            .map(|cl| best_hybrid_config_for_ctx(&cluster_census, cl).unwrap_or(config))
+            .collect();
+        let cl_plan = EncoderPlan {
+            mode: CodingMode::Ans,
+            context_map: cmap,
+            context_map_form: ContextMapForm::Auto,
+            configs,
+            log_alphabet_size: None,
+            lz77: None,
+        };
+        if let Ok(cl_tables) = EntropyTables::build(&cl_plan, census) {
+            let bits = price_plain(&cl_tables);
+            if bits < best_bits {
+                best_bits = bits;
+                best = cl_tables;
+            }
+        }
+    }
+    Ok((best, Some(best_bits)))
+}
+
+/// Wave-streamed global LZ77 table builder for large frames (`total_events > 4096`):
+/// regenerates and immediately drops each section's residuals + LZ77 events inside
+/// worker closures, producing bit-identical `EntropyTables` to [`tables_from_lz77_events`].
+#[allow(clippy::too_many_arguments)]
+fn tables_from_lz77_streamed(
+    source: &ModularSource,
+    geometry: &Geometry,
+    part: &ChannelPartition,
+    num_contexts: usize,
+    lit_census: &TokenCensus,
+    nonempty_secs: usize,
+    empty_secs: usize,
+    resources: crate::EncodeResources,
+    fast_lz77: bool,
+) -> Result<(EntropyTables, u64)> {
+    let num_contexts = num_contexts.max(1);
+    let config = best_hybrid_config(lit_census, num_contexts, None)?;
+    let max_lit_token = max_token_in_census(lit_census, num_contexts, &config)?;
+    let min_symbol = choose_min_symbol(max_lit_token).ok_or_else(|| {
+        EncodeError::unsupported(
+            "residual tokens too large for ANS LZ77 min_symbol",
+            "Table C.1",
+        )
+    })?;
+    let max_length = RESIDUAL_LZ77_MAX_LENGTH;
+    let lz77 = residual_lz77_params(min_symbol)?;
+    let dist_ctx = num_contexts;
+    let num_dist = num_contexts + 1;
+
+    let mut census = TokenCensus::new(num_dist)?;
+    let mut len_tok_counts: Vec<Vec<u64>> = vec![Vec::new(); num_contexts];
+    let mut len_extra_bits = 0u64;
+    let mut any_copy = false;
+
+    let accum_events = |events: &[(u16, u32)],
+                        dist_mul: u32,
+                        c: &mut TokenCensus,
+                        ltc: &mut [Vec<u64>],
+                        lex: &mut u64,
+                        ac: &mut bool|
+     -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let coded = greedy_lz77_events_mode(
+            events,
+            RESIDUAL_LZ77_MIN_LENGTH,
+            max_length,
+            dist_mul,
+            fast_lz77,
+        );
+        for ev in &coded {
+            match *ev {
+                LzEvent::Lit { ctx, value } => c.record(usize::from(ctx), value)?,
+                LzEvent::Copy {
+                    ctx,
+                    length,
+                    raw_distance,
+                } => {
+                    let ctx = usize::from(ctx);
+                    *ac = true;
+                    let length_tok = lz77.tokenize_length(length)?;
+                    c.record_token(ctx, length_tok.token)?;
+                    c.record(dist_ctx, raw_distance)?;
+                    if let Some(slot) = ltc.get_mut(ctx) {
+                        let tok = length_tok.token as usize;
+                        if slot.len() <= tok {
+                            slot.resize(tok + 1, 0);
+                        }
+                        if let Some(entry) = slot.get_mut(tok) {
+                            *entry = entry.saturating_add(1);
+                        }
+                    }
+                    *lex = lex.saturating_add(u64::from(length_tok.extra_bits));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if !part.lf_global.is_empty() {
+        let events = collect_residuals_indices_stream(source, &part.lf_global, None, 0)?;
+        let dist_mul = section_dist_multiplier(source, &part.lf_global, None);
+        accum_events(
+            &events,
+            dist_mul,
+            &mut census,
+            &mut len_tok_counts,
+            &mut len_extra_bits,
+            &mut any_copy,
+        )?;
+    }
+
+    let n_lf = usize::try_from(geometry.num_lf_groups()).unwrap_or(0);
+    if !part.lf_group.is_empty() {
+        let workers = resources.workers_for(n_lf);
+        let parts = crate::resources::ordered_map(n_lf, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .lf_group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| {
+                    EncodeError::unsupported("an LF group index past the grid", "G.2")
+                })?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = lf_group_stream_index(geometry, rect);
+            let events =
+                collect_residuals_indices_stream(source, &part.lf_group, Some(rect), stream_idx)?;
+            let dist_mul = section_dist_multiplier(source, &part.lf_group, Some(rect));
+            let mut c = TokenCensus::new(num_dist)?;
+            let mut ltc = vec![Vec::new(); num_contexts];
+            let mut lex = 0u64;
+            let mut ac = false;
+            accum_events(&events, dist_mul, &mut c, &mut ltc, &mut lex, &mut ac)?;
+            Ok::<_, EncodeError>((c, ltc, lex, ac))
+        })?;
+        for (c, ltc, lex, ac) in parts {
+            census.merge_from(c)?;
+            for (dst, src) in len_tok_counts.iter_mut().zip(ltc) {
+                if dst.len() < src.len() {
+                    dst.resize(src.len(), 0);
+                }
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = d.saturating_add(s);
+                }
+            }
+            len_extra_bits = len_extra_bits.saturating_add(lex);
+            any_copy |= ac;
+        }
+    }
+
+    let n_pg = usize::try_from(geometry.num_groups()).unwrap_or(0);
+    if !part.pass_group.is_empty() {
+        let workers = resources.workers_for(n_pg);
+        let parts = crate::resources::ordered_map(n_pg, workers, |index| {
+            let (x0, y0, width, height) = geometry
+                .group_rect(u64::try_from(index).unwrap_or(u64::MAX))
+                .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4"))?;
+            let rect = Rect {
+                x0,
+                y0,
+                width,
+                height,
+            };
+            let stream_idx = pass_group_stream_index(geometry, rect);
+            let events =
+                collect_residuals_indices_stream(source, &part.pass_group, Some(rect), stream_idx)?;
+            let dist_mul = section_dist_multiplier(source, &part.pass_group, Some(rect));
+            let mut c = TokenCensus::new(num_dist)?;
+            let mut ltc = vec![Vec::new(); num_contexts];
+            let mut lex = 0u64;
+            let mut ac = false;
+            accum_events(&events, dist_mul, &mut c, &mut ltc, &mut lex, &mut ac)?;
+            Ok::<_, EncodeError>((c, ltc, lex, ac))
+        })?;
+        for (c, ltc, lex, ac) in parts {
+            census.merge_from(c)?;
+            for (dst, src) in len_tok_counts.iter_mut().zip(ltc) {
+                if dst.len() < src.len() {
+                    dst.resize(src.len(), 0);
+                }
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = d.saturating_add(s);
+                }
+            }
+            len_extra_bits = len_extra_bits.saturating_add(lex);
+            any_copy |= ac;
+        }
+    }
+
+    if !any_copy {
+        return Err(EncodeError::unsupported(
+            "joint residual LZ77 found no copies",
+            "C.3.3",
+        ));
+    }
+    seed_empty_contexts(&mut census, num_dist, false);
+
+    let price_lz = |tables: &EntropyTables| -> u64 {
+        estimate_model_bits_from_census_sections(
+            tables,
+            &census,
+            Some(&len_tok_counts),
+            len_extra_bits,
+            nonempty_secs,
+            empty_secs,
+        )
+        .unwrap_or(u64::MAX / 4)
+    };
+
+    let shared_plan = EncoderPlan::identity_with_lz77(num_contexts, CodingMode::Ans, config, lz77)
+        .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables", "Table C.1"))?;
+    let mut best_tables = EntropyTables::build(&shared_plan, &census)
+        .map_err(|_| EncodeError::unsupported("shared LZ77 residual tables build", "C.2.1"))?;
+    let mut best_bits = price_lz(&best_tables);
+
+    if !fast_lz77 {
+        let dist_config = best_hybrid_config_for_ctx(&census, dist_ctx).unwrap_or(config);
+        if let Ok(ded_plan) = EncoderPlan::identity_with_dedicated_lz77(
+            num_contexts,
+            CodingMode::Ans,
+            config,
+            dist_config,
+            lz77,
+        ) && let Ok(ded_tables) = EntropyTables::build(&ded_plan, &census)
+        {
+            let bits = price_lz(&ded_tables);
+            if bits < best_bits {
+                best_bits = bits;
+                best_tables = ded_tables;
+            }
+        }
+        if num_contexts > 1 {
+            let (mut cluster_map, num_lit_clusters) =
+                cluster_residual_contexts(&census, num_contexts);
+            if num_lit_clusters < 255
+                && let Ok(dist_cl) = u8::try_from(num_lit_clusters)
+            {
+                cluster_map.push(dist_cl);
+                let total_clusters = num_lit_clusters + 1;
+                if let Ok(cmap) = ContextMap::new(cluster_map.clone()) {
+                    let mut cluster_census = TokenCensus::new(total_clusters)?;
+                    for ctx in 0..num_dist {
+                        let cl = usize::from(cluster_map.get(ctx).copied().unwrap_or(0));
+                        if let Some(hist) = census.context(ctx) {
+                            for (val, cnt) in hist.iter() {
+                                cluster_census.record_many(cl, val, cnt)?;
+                            }
+                        }
+                    }
+                    seed_empty_contexts(&mut cluster_census, total_clusters, false);
+                    let mut configs: Vec<HybridUintConfig> = (0..num_lit_clusters)
+                        .map(|cl| {
+                            best_hybrid_config_for_ctx_capped(&cluster_census, cl, min_symbol)
+                                .unwrap_or(config)
+                        })
+                        .collect();
+                    configs.push(dist_config);
+                    let cl_plan = EncoderPlan {
+                        mode: CodingMode::Ans,
+                        context_map: cmap,
+                        context_map_form: ContextMapForm::Auto,
+                        configs,
+                        log_alphabet_size: None,
+                        lz77: Some(lz77),
+                    };
+                    if let Ok(cl_tables) = EntropyTables::build(&cl_plan, &census) {
+                        let bits = price_lz(&cl_tables);
+                        if bits < best_bits {
+                            best_bits = bits;
+                            best_tables = cl_tables;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((best_tables, best_bits))
 }
 
 /// Encodes every section of `source` into the smaller of the local-tree and
@@ -3261,7 +4102,13 @@ pub(crate) fn estimate_residual_bits_full_with(
         collect_residuals_indices(source, &indices, None)?
     } else {
         let parts = crate::resources::ordered_map(n, workers, |i| {
-            collect_residuals_indices(source, &[i], None)
+            collect_single_channel_residuals(
+                source,
+                i,
+                u32::try_from(i).unwrap_or(u32::MAX),
+                None,
+                0,
+            )
         })?;
         let mut events = Vec::with_capacity(parts.iter().map(Vec::len).sum());
         for part in parts {
@@ -4854,6 +5701,45 @@ fn collect_residuals_indices(
     collect_residuals_indices_stream(source, indices, rect, 0)
 }
 
+fn collect_single_channel_residuals(
+    source: &ModularSource,
+    channel_idx: usize,
+    local_channel: u32,
+    rect: Option<Rect>,
+    stream_index: u32,
+) -> Result<Vec<(u16, u32)>> {
+    let mut out = Vec::new();
+    let Some(ch) = source.channels.get(channel_idx) else {
+        return Ok(out);
+    };
+    let sample_rect = channel_sample_rect(ch, rect);
+    if sample_rect.width == 0 || sample_rect.height == 0 {
+        return Ok(out);
+    }
+    if source.allow_lossy {
+        collect_plane_residuals_lossy(
+            &ch.data,
+            ch.width,
+            sample_rect,
+            &source.tree,
+            local_channel,
+            stream_index,
+            &mut out,
+        )?;
+    } else {
+        collect_plane_residuals(
+            &ch.data,
+            ch.width,
+            sample_rect,
+            &source.tree,
+            local_channel,
+            stream_index,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
 fn collect_residuals_indices_stream(
     source: &ModularSource,
     indices: &[usize],
@@ -4862,35 +5748,14 @@ fn collect_residuals_indices_stream(
 ) -> Result<Vec<(u16, u32)>> {
     let mut out = Vec::new();
     for (local_idx, &i) in indices.iter().enumerate() {
-        let Some(ch) = source.channels.get(i) else {
-            continue;
-        };
-        let sample_rect = channel_sample_rect(ch, rect);
-        if sample_rect.width == 0 || sample_rect.height == 0 {
-            continue;
-        }
         let local_channel = u32::try_from(local_idx).unwrap_or(u32::MAX);
-        if source.allow_lossy {
-            collect_plane_residuals_lossy(
-                &ch.data,
-                ch.width,
-                sample_rect,
-                &source.tree,
-                local_channel,
-                stream_index,
-                &mut out,
-            )?;
-        } else {
-            collect_plane_residuals(
-                &ch.data,
-                ch.width,
-                sample_rect,
-                &source.tree,
-                local_channel,
-                stream_index,
-                &mut out,
-            )?;
-        }
+        out.extend(collect_single_channel_residuals(
+            source,
+            i,
+            local_channel,
+            rect,
+            stream_index,
+        )?);
     }
     Ok(out)
 }
