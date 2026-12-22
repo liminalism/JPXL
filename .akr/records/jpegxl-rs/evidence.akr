@@ -1841,6 +1841,19 @@ record jpegxl-rs.evidence.enc-p3-holdout-promotion/1 : evidence {
     author "dk"
 }
 
+record jpegxl-rs.evidence.enc-p4-pass5-identity-memory-2026-12-22/1 : evidence {
+    title "Pass 5A-5D #identity (16/16 EXCT) and #memory (4/4 cells <=1.25x RSS) P0 verification"
+    state verified
+    result pass
+    method observation
+    observed_at git:3fd802396443b8da3f5a537ca786f56cb3030d57
+    artifact "JPXL/docs/experiments/2026-12-22-pass5d-quality-throughput-closure.md"
+    summary """
+        Passes 5A-5D verified on Colab High-RAM (AMD EPYC 7B12, 8 vCPUs, 4t pinned, binary sha256 80a96c6bf07bb75a) and locally (cargo build/clippy -D warnings/test --release/fmt --check all pass): 16/16 EXCT across 1/4/8/16t + scalar (JPXL_DISABLE_AVX2=1), and all four (preset, mode) P0 median peak RSS ratios pass <=1.25x cjxl -e 7 (b-fast 0.867x, b-balanced 0.849x, q-fast 1.217x, q-balanced 1.225x; 15.5 MP q-balanced RSS -62% from 1,530 MiB to 594 MiB). Full 32-image speed medians recorded honestly as still open against #speed (1.056x / 0.889x / 0.668x / 0.589x).
+        """
+    author "dk"
+}
+
 record jpegxl-rs.evidence.encoder-remediation-wave8-extensions-oracles-2026-11-28/1 : evidence {
     title "Wave 8 multi-group Patches, Splines, Noise, Upsampling, 2-pass Progressive, Near-Lossless, DeltaPalette, Lossy Squeeze, and RGBA8/16 pass all three decoders"
     state verified
