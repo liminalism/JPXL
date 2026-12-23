@@ -101,6 +101,8 @@ pub struct PreparedFrame {
     preanalysis: Option<crate::preanalysis::PreanalysisFeatures>,
     /// Optional stored integer alpha plane and its §D.3.6 descriptor.
     extra_alpha: Option<(Vec<i32>, jpxl_encode::vardct::plan::ExtraChannelDecision)>,
+    /// Pre-encoded extra-channel Modular sections invariant across VarDCT probes.
+    extra_cache: Option<std::sync::Arc<jpxl_encode::vardct::PreEncodedExtraChannels>>,
     /// Declared full-resolution `(width, height)` when `upsampling > 1`.
     upsampled_size: Option<(u32, u32)>,
     /// §K.2 `frame_header.upsampling` (`1, 2, 4, 8`).
@@ -186,6 +188,7 @@ impl PreparedFrame {
             greyscale_output: false,
             preanalysis,
             extra_alpha: None,
+            extra_cache: None,
             upsampled_size: None,
             upsampling: 1,
             patch_bundle: None,
@@ -238,6 +241,7 @@ impl PreparedFrame {
             greyscale_output: false,
             preanalysis: None,
             extra_alpha: None,
+            extra_cache: None,
             upsampled_size: None,
             upsampling: 1,
             patch_bundle: None,
@@ -483,13 +487,18 @@ impl PreparedFrame {
         let max = f32::from(u16::MAX).min(((1u32 << bits_per_sample) - 1) as f32);
         let divisor = if max > 0.0 { max } else { 1.0 };
 
-        // One transfer-curve evaluation per representable sample value in
-        // `0..=max`, not all 65,536 u16 values when `bits_per_sample < 16`;
-        // out-of-range u16 values fall back to the same exact expression.
-        let lut_len = 1usize << bits_per_sample;
-        let lut: Vec<f32> = (0..lut_len)
-            .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / divisor))
-            .collect();
+        // Reuse process-wide cached 65,536-entry LUT for 16-bit sRGB; build
+        // a small depth-exact table only for `bits_per_sample < 16`.
+        let owned_lut: Vec<f32>;
+        let lut: &[f32] = if bits_per_sample == 16 {
+            jpxl_core::color::srgb16_to_linear_lut()
+        } else {
+            let lut_len = 1usize << bits_per_sample;
+            owned_lut = (0..lut_len)
+                .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / divisor))
+                .collect();
+            &owned_lut
+        };
         let lookup = |s: u16| -> f32 {
             lut.get(usize::from(s))
                 .copied()
@@ -594,6 +603,7 @@ impl PreparedFrame {
             greyscale_output: false,
             preanalysis: None,
             extra_alpha: None,
+            extra_cache: None,
             upsampled_size: None,
             upsampling: 1,
             patch_bundle: None,
@@ -679,6 +689,7 @@ impl PreparedFrame {
             greyscale_output: self.greyscale_output,
             preanalysis: self.preanalysis,
             extra_alpha: self.extra_alpha.clone(),
+            extra_cache: self.extra_cache.clone(),
             upsampled_size: self.upsampled_size,
             upsampling: self.upsampling,
             patch_bundle: self.patch_bundle.clone(),
@@ -756,6 +767,9 @@ impl PreparedFrame {
             rgb.push(px.get(2).copied().unwrap_or(0));
             alpha.push(i32::from(px.get(3).copied().unwrap_or(255)));
         }
+        if !premultiplied {
+            silence_invisible_rgb8(width, height, &mut rgb, &alpha);
+        }
         let mut frame = Self::from_srgb8_with(width, height, &rgb, executor)?;
         frame.extra_alpha = Some((
             alpha,
@@ -811,6 +825,9 @@ impl PreparedFrame {
             rgb.push(px.get(1).copied().unwrap_or(0));
             rgb.push(px.get(2).copied().unwrap_or(0));
             alpha.push(i32::from(px.get(3).copied().unwrap_or(0)).clamp(0, max_val));
+        }
+        if !premultiplied {
+            silence_invisible_rgb16(width, height, &mut rgb, &alpha);
         }
         let mut frame = Self::from_srgb16_with(width, height, &rgb, bits_per_sample, executor)?;
         frame.extra_alpha = Some((
@@ -891,6 +908,7 @@ impl PreparedFrame {
             greyscale_output: self.greyscale_output,
             preanalysis: None,
             extra_alpha: ds_alpha,
+            extra_cache: None,
             upsampled_size: Some((full_w, full_h)),
             upsampling: factor,
             patch_bundle: self.patch_bundle.clone(),
@@ -928,6 +946,122 @@ impl PreparedFrame {
     #[must_use]
     pub fn extra_alpha(&self) -> Option<(&[i32], jpxl_encode::vardct::plan::ExtraChannelDecision)> {
         self.extra_alpha.as_ref().map(|(p, ec)| (p.as_slice(), *ec))
+    }
+
+    /// Cached pre-encoded extra-channel Modular bit-slices, if built.
+    #[must_use]
+    pub fn extra_cache(
+        &self,
+    ) -> Option<&std::sync::Arc<jpxl_encode::vardct::PreEncodedExtraChannels>> {
+        self.extra_cache.as_ref()
+    }
+
+    /// Pre-encodes lossless extra-channel Modular sections once so VarDCT
+    /// rate/quality probes reuse them at `O(1)` bit-count cost.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::Encode`] if extra-channel encoding fails.
+    pub fn preencode_extra_alpha(
+        &mut self,
+        executor: &jpxl_encode::EncodeExecutor,
+    ) -> Result<Option<u64>> {
+        if let Some(cache) = &self.extra_cache {
+            return Ok(Some(cache.total_bytes()));
+        }
+        let Some((alpha, _)) = &self.extra_alpha else {
+            return Ok(None);
+        };
+        let geometry = jpxl_encode::vardct::VardctGeometry::new(
+            self.width,
+            self.height,
+            jpxl_encode::vardct::headers::VARDCT_GROUP_SIZE_SHIFT,
+            1,
+        )
+        .map_err(PolicyError::Plan)?;
+        let cache = jpxl_encode::vardct::preencode_extra_channels(
+            &geometry,
+            std::slice::from_ref(alpha),
+            executor,
+        )?;
+        let bytes = cache.total_bytes();
+        self.extra_cache = Some(std::sync::Arc::new(cache));
+        Ok(Some(bytes))
+    }
+
+    /// Prepares extra-channel alpha for a `--bpp` / byte-target VarDCT encode:
+    ///
+    /// 1. Pre-encodes upgraded lossless alpha (constant tile / GCD / `Gradient`
+    ///    / `Weighted` + `fast_lz77`) once into `self.extra_cache`.
+    /// 2. Keeps alpha **100% lossless** whenever it fits within `60%` of
+    ///    `target_bytes`.
+    /// 3. Only when lossless alpha exceeds `0.60 * target_bytes`, walks exact
+    ///    divisors `m | ((1 << bits) - 1)` with closed-loop lattice-preserving
+    ///    quantization (exact `0` and `max_val` endpoints, zero DPCM drift under
+    ///    `Predictor::Gradient` + `multiplier = m`) until alpha fits within
+    ///    `50%` of `target_bytes` (or reaches binary cutout `m = max_val`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::Encode`] / [`PolicyError::Plan`] on invalid geometry.
+    pub fn prepare_alpha_for_rate_target(
+        &mut self,
+        target_bytes: u64,
+        executor: &jpxl_encode::EncodeExecutor,
+    ) -> Result<Option<u64>> {
+        let Some(lossless_bytes) = self.preencode_extra_alpha(executor)? else {
+            return Ok(None);
+        };
+        let trigger_bytes = target_bytes.saturating_mul(60) / 100;
+        if lossless_bytes <= trigger_bytes {
+            return Ok(Some(lossless_bytes));
+        }
+        let Some((ref orig_alpha, ec)) = self.extra_alpha else {
+            return Ok(Some(lossless_bytes));
+        };
+        let bits = ec.bits_per_sample.clamp(1, 16);
+        let max_val = i32::try_from((1u32 << bits) - 1).unwrap_or(65_535);
+        if max_val <= 1 {
+            return Ok(Some(lossless_bytes));
+        }
+        let geometry = jpxl_encode::vardct::VardctGeometry::new(
+            self.width,
+            self.height,
+            jpxl_encode::vardct::headers::VARDCT_GROUP_SIZE_SHIFT,
+            1,
+        )
+        .map_err(PolicyError::Plan)?;
+        let goal_bytes = target_bytes.saturating_mul(50) / 100;
+        let divisors = exact_divisors_ascending(max_val as u32);
+        let mut best_alpha: Option<Vec<i32>> = None;
+        let mut best_cache: Option<jpxl_encode::vardct::PreEncodedExtraChannels> = None;
+        let mut best_bytes = lossless_bytes;
+        for step in divisors {
+            if step <= 1 {
+                continue;
+            }
+            let step_i32 = i32::try_from(step).unwrap_or(max_val);
+            let quantized = quantize_alpha_closed_loop(orig_alpha, max_val, step_i32);
+            let cache = jpxl_encode::vardct::preencode_extra_channels(
+                &geometry,
+                std::slice::from_ref(&quantized),
+                executor,
+            )?;
+            let bytes = cache.total_bytes();
+            if bytes < best_bytes {
+                best_bytes = bytes;
+                best_alpha = Some(quantized);
+                best_cache = Some(cache);
+            }
+            if best_bytes <= goal_bytes {
+                break;
+            }
+        }
+        if let (Some(q_alpha), Some(q_cache)) = (best_alpha, best_cache) {
+            self.extra_alpha = Some((q_alpha, ec));
+            self.extra_cache = Some(std::sync::Arc::new(q_cache));
+        }
+        Ok(Some(best_bytes))
     }
 
     /// Declared full-resolution dimensions when `upsampling > 1`.
@@ -1059,6 +1193,319 @@ impl PreparedFrame {
             || self.noise_params.is_some()
             || self.greyscale_output
     }
+}
+
+/// Silences/smooths invisible RGB pixels where `alpha == 0` on non-premultiplied
+/// 8-bit RGBA inputs so lossy VarDCT never wastes bits encoding invisible
+/// transparent-region garbage or ringing across alpha edges.
+///
+/// Leaves all `alpha > 0` pixels bit-for-bit untouched.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "bounds checked at entry: n == w * h, alpha.len() >= n, rgb.len() >= 3 * n, dist.len() == n"
+)]
+fn silence_invisible_rgb8(width: u32, height: u32, rgb: &mut [u8], alpha: &[i32]) {
+    let w = width as usize;
+    let h = height as usize;
+    let n = w.saturating_mul(h);
+    if n == 0 || alpha.len() < n || rgb.len() < n.saturating_mul(3) {
+        return;
+    }
+    let mut any_zero = false;
+    let mut any_visible = false;
+    for &a in alpha.iter().take(n) {
+        if a <= 0 {
+            any_zero = true;
+        } else {
+            any_visible = true;
+        }
+        if any_zero && any_visible {
+            break;
+        }
+    }
+    if !any_zero {
+        return;
+    }
+    if !any_visible {
+        rgb.fill(0);
+        return;
+    }
+    const INF: u32 = u32::MAX / 2;
+    let mut dist = vec![INF; n];
+    for i in 0..n {
+        if alpha[i] > 0 {
+            dist[i] = 0;
+        }
+    }
+    // Pass 1: top-left -> bottom-right nearest-visible Manhattan bleed.
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let mut best = dist[i];
+            if best == 0 {
+                continue;
+            }
+            let mut src = i;
+            if x > 0 && dist[i - 1] + 1 < best {
+                best = dist[i - 1] + 1;
+                src = i - 1;
+            }
+            if y > 0 && dist[i - w] + 1 < best {
+                best = dist[i - w] + 1;
+                src = i - w;
+            }
+            if src != i {
+                dist[i] = best;
+                let s3 = src * 3;
+                let d3 = i * 3;
+                rgb[d3] = rgb[s3];
+                rgb[d3 + 1] = rgb[s3 + 1];
+                rgb[d3 + 2] = rgb[s3 + 2];
+            }
+        }
+    }
+    // Pass 2: bottom-right -> top-left nearest-visible Manhattan bleed.
+    for y in (0..h).rev() {
+        let row = y * w;
+        for x in (0..w).rev() {
+            let i = row + x;
+            let mut best = dist[i];
+            if best == 0 {
+                continue;
+            }
+            let mut src = i;
+            if x + 1 < w && dist[i + 1] + 1 < best {
+                best = dist[i + 1] + 1;
+                src = i + 1;
+            }
+            if y + 1 < h && dist[i + w] + 1 < best {
+                best = dist[i + w] + 1;
+                src = i + w;
+            }
+            if src != i {
+                dist[i] = best;
+                let s3 = src * 3;
+                let d3 = i * 3;
+                rgb[d3] = rgb[s3];
+                rgb[d3 + 1] = rgb[s3 + 1];
+                rgb[d3 + 2] = rgb[s3 + 2];
+            }
+        }
+    }
+    // Two 3x3 smoothing passes updating ONLY `alpha == 0` pixels to soften
+    // interior Voronoi ridges without touching any visible pixel.
+    let mut scratch = rgb.to_vec();
+    for _ in 0..2 {
+        for y in 0..h {
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            for x in 0..w {
+                let i = y * w + x;
+                if alpha[i] > 0 {
+                    continue;
+                }
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                for ny in y0..=y1 {
+                    let nrow = ny * w;
+                    for nx in x0..=x1 {
+                        let p = (nrow + nx) * 3;
+                        sr += u32::from(rgb[p]);
+                        sg += u32::from(rgb[p + 1]);
+                        sb += u32::from(rgb[p + 2]);
+                        cnt += 1;
+                    }
+                }
+                let d3 = i * 3;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "average of u8 values fits in u8"
+                )]
+                {
+                    scratch[d3] = ((sr + cnt / 2) / cnt) as u8;
+                    scratch[d3 + 1] = ((sg + cnt / 2) / cnt) as u8;
+                    scratch[d3 + 2] = ((sb + cnt / 2) / cnt) as u8;
+                }
+            }
+        }
+        rgb.copy_from_slice(&scratch);
+    }
+}
+
+/// 16-bit counterpart to [`silence_invisible_rgb8`].
+#[allow(
+    clippy::indexing_slicing,
+    reason = "bounds checked at entry: n == w * h, alpha.len() >= n, rgb.len() >= 3 * n, dist.len() == n"
+)]
+fn silence_invisible_rgb16(width: u32, height: u32, rgb: &mut [u16], alpha: &[i32]) {
+    let w = width as usize;
+    let h = height as usize;
+    let n = w.saturating_mul(h);
+    if n == 0 || alpha.len() < n || rgb.len() < n.saturating_mul(3) {
+        return;
+    }
+    let mut any_zero = false;
+    let mut any_visible = false;
+    for &a in alpha.iter().take(n) {
+        if a <= 0 {
+            any_zero = true;
+        } else {
+            any_visible = true;
+        }
+        if any_zero && any_visible {
+            break;
+        }
+    }
+    if !any_zero {
+        return;
+    }
+    if !any_visible {
+        rgb.fill(0);
+        return;
+    }
+    const INF: u32 = u32::MAX / 2;
+    let mut dist = vec![INF; n];
+    for i in 0..n {
+        if alpha[i] > 0 {
+            dist[i] = 0;
+        }
+    }
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let mut best = dist[i];
+            if best == 0 {
+                continue;
+            }
+            let mut src = i;
+            if x > 0 && dist[i - 1] + 1 < best {
+                best = dist[i - 1] + 1;
+                src = i - 1;
+            }
+            if y > 0 && dist[i - w] + 1 < best {
+                best = dist[i - w] + 1;
+                src = i - w;
+            }
+            if src != i {
+                dist[i] = best;
+                let s3 = src * 3;
+                let d3 = i * 3;
+                rgb[d3] = rgb[s3];
+                rgb[d3 + 1] = rgb[s3 + 1];
+                rgb[d3 + 2] = rgb[s3 + 2];
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        let row = y * w;
+        for x in (0..w).rev() {
+            let i = row + x;
+            let mut best = dist[i];
+            if best == 0 {
+                continue;
+            }
+            let mut src = i;
+            if x + 1 < w && dist[i + 1] + 1 < best {
+                best = dist[i + 1] + 1;
+                src = i + 1;
+            }
+            if y + 1 < h && dist[i + w] + 1 < best {
+                best = dist[i + w] + 1;
+                src = i + w;
+            }
+            if src != i {
+                dist[i] = best;
+                let s3 = src * 3;
+                let d3 = i * 3;
+                rgb[d3] = rgb[s3];
+                rgb[d3 + 1] = rgb[s3 + 1];
+                rgb[d3 + 2] = rgb[s3 + 2];
+            }
+        }
+    }
+    let mut scratch = rgb.to_vec();
+    for _ in 0..2 {
+        for y in 0..h {
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            for x in 0..w {
+                let i = y * w + x;
+                if alpha[i] > 0 {
+                    continue;
+                }
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                for ny in y0..=y1 {
+                    let nrow = ny * w;
+                    for nx in x0..=x1 {
+                        let p = (nrow + nx) * 3;
+                        sr += u32::from(rgb[p]);
+                        sg += u32::from(rgb[p + 1]);
+                        sb += u32::from(rgb[p + 2]);
+                        cnt += 1;
+                    }
+                }
+                let d3 = i * 3;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "average of u16 values fits in u16"
+                )]
+                {
+                    scratch[d3] = ((sr + cnt / 2) / cnt) as u16;
+                    scratch[d3 + 1] = ((sg + cnt / 2) / cnt) as u16;
+                    scratch[d3 + 2] = ((sb + cnt / 2) / cnt) as u16;
+                }
+            }
+        }
+        rgb.copy_from_slice(&scratch);
+    }
+}
+
+/// All exact positive divisors of `n` in ascending order.
+fn exact_divisors_ascending(n: u32) -> Vec<u32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut small = Vec::new();
+    let mut large = Vec::new();
+    let mut d = 1u32;
+    while d.saturating_mul(d) <= n {
+        if n.is_multiple_of(d) {
+            small.push(d);
+            let q = n / d;
+            if q != d {
+                large.push(q);
+            }
+        }
+        d += 1;
+    }
+    large.reverse();
+    small.extend(large);
+    small
+}
+
+/// Snaps `alpha` samples onto the exact-divisor lattice `step * k` (`step | max_val`)
+/// preserving exact `0` and `max_val` endpoints. Because `Predictor::Gradient`
+/// preserves lattice multiples, encoding the snapped plane with `offset = 0,
+/// multiplier = step` is exact closed-loop DPCM with zero drift.
+fn quantize_alpha_closed_loop(alpha: &[i32], max_val: i32, step: i32) -> Vec<i32> {
+    let half = step / 2;
+    alpha
+        .iter()
+        .map(|&s| {
+            if s <= 0 {
+                0
+            } else if s >= max_val {
+                max_val
+            } else {
+                (((s + half) / step) * step).clamp(0, max_val)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

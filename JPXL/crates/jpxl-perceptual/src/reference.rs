@@ -93,7 +93,7 @@ pub(crate) enum CompactScale0 {
     Srgb16 {
         rgb: std::sync::Arc<[u16]>,
         bits_per_sample: u32,
-        lut: Vec<f32>,
+        lut: std::borrow::Cow<'static, [f32]>,
     },
 }
 
@@ -541,9 +541,15 @@ impl PrecomputedReference {
         }
         let clamped_bits = bits_per_sample.clamp(1, 16);
         let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
-        let lut: Vec<f32> = (0..(1usize << clamped_bits))
-            .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
-            .collect();
+        let lut: std::borrow::Cow<'static, [f32]> = if clamped_bits == 16 {
+            std::borrow::Cow::Borrowed(jpxl_core::color::srgb16_to_linear_lut().as_slice())
+        } else {
+            std::borrow::Cow::Owned(
+                (0..(1usize << clamped_bits))
+                    .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
+                    .collect(),
+            )
+        };
         let w = usize::try_from(width).unwrap_or(usize::MAX);
         let h = usize::try_from(height).unwrap_or(usize::MAX);
         let s1 = downscale_srgb16_to_scale1(&rgb, &lut, max, w, h, executor);

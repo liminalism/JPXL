@@ -1238,6 +1238,22 @@ impl Encoder {
                     let bytes = self.finish(codestream, bits_per_sample);
                     return Ok((bytes, EncodeReport::Rate(summary)));
                 }
+                if bits_per_sample == 16 && self.text_routing && Self::is_expanded_8bit_u16(rgb) {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "is_expanded_8bit_u16 guarantees (s >> 8) == (s & 0xFF)"
+                    )]
+                    let rgb8: Vec<u8> = rgb.iter().map(|&s| (s >> 8) as u8).collect();
+                    let hint =
+                        jpxl_encode_policy::content_class::classify_srgb8(width, height, &rgb8);
+                    let src_pixels = u64::from(width).saturating_mul(u64::from(height));
+                    if Self::is_routable_text_ui_hint(&hint, src_pixels) {
+                        let (codestream, summary) =
+                            self.rate_encode_srgb8_routed(width, height, &rgb8, &request, target)?;
+                        let bytes = self.finish(codestream, 8);
+                        return Ok((bytes, EncodeReport::Rate(summary)));
+                    }
+                }
                 let outcome = jpxl_encode_policy::encode_srgb16_to_target(
                     width,
                     height,
@@ -1250,16 +1266,42 @@ impl Encoder {
                 let bytes = self.finish(outcome.codestream, bits_per_sample);
                 Ok((bytes, report))
             }
-            Mode::Lossy(LossyTarget::Perceptual(target)) => self.perceptual_encode(
-                target,
-                PerceptualSource::Rgb16 {
-                    width,
-                    height,
-                    rgb,
-                    bits_per_sample,
-                },
-                || self.encode_lossless(width, height, 3, bits_per_sample, rgb),
-            ),
+            Mode::Lossy(LossyTarget::Perceptual(target)) => {
+                if bits_per_sample == 16 && self.text_routing && Self::is_expanded_8bit_u16(rgb) {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "is_expanded_8bit_u16 guarantees (s >> 8) == (s & 0xFF)"
+                    )]
+                    let rgb8: Vec<u8> = rgb.iter().map(|&s| (s >> 8) as u8).collect();
+                    let hint =
+                        jpxl_encode_policy::content_class::classify_srgb8(width, height, &rgb8);
+                    let src_pixels = u64::from(width).saturating_mul(u64::from(height));
+                    if Self::is_routable_text_ui_hint(&hint, src_pixels) {
+                        let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(rgb8);
+                        let slice: &[u8] = &shared;
+                        return self.perceptual_encode(
+                            target,
+                            PerceptualSource::Rgb8 {
+                                width,
+                                height,
+                                rgb: slice,
+                                shared: Some(&shared),
+                            },
+                            || self.encode_lossless(width, height, 3, 8, slice),
+                        );
+                    }
+                }
+                self.perceptual_encode(
+                    target,
+                    PerceptualSource::Rgb16 {
+                        width,
+                        height,
+                        rgb,
+                        bits_per_sample,
+                    },
+                    || self.encode_lossless(width, height, 3, bits_per_sample, rgb),
+                )
+            }
             Mode::Lossy(LossyTarget::FixedQuantizer(fixed)) => {
                 let mut request = jpxl_encode_policy::EncodeRequest::for_fixed_quantizer(fixed);
                 self.apply_lossy_options(&mut request);
@@ -1706,13 +1748,7 @@ impl Encoder {
             }
         };
         let src_pixels = u64::from(width).saturating_mul(u64::from(height));
-        let is_routable_text_ui = content_hint.class
-            == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
-            || (content_hint.class != jpxl_encode_policy::content_class::ContentClass::PhotoLike
-                && !content_hint.census_capped
-                && content_hint.unique_colours <= 256
-                && src_pixels >= 4096
-                && src_pixels >= u64::from(content_hint.unique_colours).saturating_mul(16));
+        let is_routable_text_ui = Self::is_routable_text_ui_hint(&content_hint, src_pixels);
         let executor = request.resources.executor();
         // Smooth high-Q safety cushion for SSIMULACRA2 (`Q > 80`) compensating
         // for the measured internal-renderer/scorer offset against independent
@@ -1807,6 +1843,51 @@ impl Encoder {
                     };
                     return Ok((bytes, EncodeReport::Perceptual(report)));
                 }
+            } else if !content_hint.census_capped
+                && content_hint.class
+                    == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
+                && content_hint.unique_colours > 256
+                && content_hint.unique_colours <= 4096
+                && src_pixels >= u64::from(content_hint.unique_colours).saturating_mul(384)
+                && let Ok(image) = jpxl_encode::Image::from_interleaved(width, height, 3, 8, rgb)
+                && let Ok(codestream) = jpxl_encode::encode(
+                    &image,
+                    &jpxl_encode::EncodeOptions {
+                        container: false,
+                        jxlp_fragment_size: None,
+                        resources: self.resources,
+                        effort: jpxl_encode::Effort::ADAPTIVE,
+                        colour_space: self.colour_space,
+                        group_size_shift: Some(1),
+                        palette_fast: true,
+                        ..jpxl_encode::EncodeOptions::default()
+                    },
+                )
+            {
+                let cs_bits = u64::try_from(codestream.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(8);
+                if cs_bits.saturating_mul(100) <= src_pixels.saturating_mul(early_bpp_pct) {
+                    let bytes = self.finish(codestream, bits);
+                    let trace_json = Some(format!(
+                        "{{\"schema\":\"jpxl.quality-trace/2\",\"probes\":[],\"content_hint\":{},\"routed_candidates\":[{{\"k\":null,\"palette_len\":{},\"exact\":true,\"score\":100.0,\"bytes\":{},\"pruned\":false}}]}}",
+                        content_hint.to_json(),
+                        content_hint.unique_colours,
+                        bytes.len(),
+                    ));
+                    let report = PerceptualOutcome {
+                        requested_score: target.minimum_score,
+                        achieved_score: Some(100.0),
+                        exact_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                        metric_version: target.metric.version(),
+                        status: PerceptualStatus::Met,
+                        probes: 0,
+                        prices: 0,
+                        saturated: false,
+                        trace_json,
+                    };
+                    return Ok((bytes, EncodeReport::Perceptual(report)));
+                }
             }
             let eval = match shared {
                 Some(arc) => jpxl_perceptual::PlanRenderEvaluator::from_srgb8_arc(
@@ -1856,7 +1937,7 @@ impl Encoder {
             prebuilt_evaluator = Some(eval);
         }
 
-        let (raw_frame, evaluator) = match source {
+        let (mut raw_frame, evaluator) = match source {
             PerceptualSource::Rgb8 {
                 width,
                 height,
@@ -2039,6 +2120,9 @@ impl Encoder {
                 )
             }
         };
+        if raw_frame.extra_alpha().is_some() {
+            raw_frame.preencode_extra_alpha(&executor)?;
+        }
         let frame = jpxl_encode_policy::preprocess_frame_owned(raw_frame, &request)?;
         let mut evaluator = evaluator.with_metric(target.metric);
         let atlas = jpxl_encode_policy::AnalysisAtlas::analyze_for_request_with(
@@ -2308,24 +2392,29 @@ impl Encoder {
                     .unwrap_or_else(|| build_palette_mapping(&histogram, k));
                 let reduced = materialize_reduced_rgb_with(&rgb8, &mapping, Some(&executor));
                 let reduce_us = start.elapsed().as_micros();
-                let (score, score_us) = if reduced.exact {
-                    (100.0, 0u128)
+                let (pass_score, score_us) = if reduced.exact {
+                    (Some(100.0), 0u128)
                 } else {
                     let start = std::time::Instant::now();
-                    match evaluator.score_srgb8_candidate(width, height, &reduced.rgb) {
-                        Ok(score) => (score, start.elapsed().as_micros()),
+                    match evaluator.score_srgb8_candidate_at_least(
+                        width,
+                        height,
+                        &reduced.rgb,
+                        floor,
+                    ) {
+                        Ok(score_opt) => (score_opt, start.elapsed().as_micros()),
                         Err(_) => {
                             idx += 1;
                             continue;
                         }
                     }
                 };
-                let holds = score >= floor;
+                let score_str = pass_score.map_or_else(|| "null".to_string(), |s| s.to_string());
                 attempts.push(format!(
-                    "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
+                    "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score_str},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
                     reduced.palette_len, reduced.exact,
                 ));
-                if holds {
+                if let Some(score) = pass_score {
                     hit_exact = reduced.exact;
                     best_pass = Some((k, reduced, score));
                     if idx > 0 {
@@ -2350,24 +2439,29 @@ impl Encoder {
                 let mapping = build_palette_mapping(&histogram, k);
                 let reduced = materialize_reduced_rgb_with(&rgb8, &mapping, Some(&executor));
                 let reduce_us = start.elapsed().as_micros();
-                let (score, score_us) = if reduced.exact {
-                    (100.0, 0u128)
+                let (pass_score, score_us) = if reduced.exact {
+                    (Some(100.0), 0u128)
                 } else {
                     let start = std::time::Instant::now();
-                    match evaluator.score_srgb8_candidate(width, height, &reduced.rgb) {
-                        Ok(score) => (score, start.elapsed().as_micros()),
+                    match evaluator.score_srgb8_candidate_at_least(
+                        width,
+                        height,
+                        &reduced.rgb,
+                        floor,
+                    ) {
+                        Ok(score_opt) => (score_opt, start.elapsed().as_micros()),
                         Err(_) => {
                             c_lo = mid + 1;
                             continue;
                         }
                     }
                 };
-                let holds = score >= floor;
+                let score_str = pass_score.map_or_else(|| "null".to_string(), |s| s.to_string());
                 attempts.push(format!(
-                    "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
+                    "{{\"k\":{k},\"palette_len\":{},\"exact\":{},\"score\":{score_str},\"bytes\":null,\"pruned\":false,\"reduce_us\":{reduce_us},\"encode_us\":0,\"score_us\":{score_us}}}",
                     reduced.palette_len, reduced.exact,
                 ));
-                if holds {
+                if let Some(score) = pass_score {
                     hit_exact = reduced.exact;
                     best_pass = Some((k, reduced, score));
                     c_hi = mid;
@@ -2477,6 +2571,26 @@ impl Encoder {
             winner,
             attempts_json: format!("[{}]", attempts.join(",")),
         })
+    }
+
+    /// Shared routable text/UI predicate for both 8-bit and 8->16 expanded inputs.
+    fn is_routable_text_ui_hint(
+        content_hint: &jpxl_encode_policy::content_class::ContentHint,
+        src_pixels: u64,
+    ) -> bool {
+        content_hint.class == jpxl_encode_policy::content_class::ContentClass::TextUiLineArt
+            || (content_hint.class != jpxl_encode_policy::content_class::ContentClass::PhotoLike
+                && !content_hint.census_capped
+                && content_hint.unique_colours <= 256
+                && src_pixels >= 4096
+                && src_pixels >= u64::from(content_hint.unique_colours).saturating_mul(16))
+    }
+
+    /// True when every 16-bit sample is an exact `v * 257` expansion of an 8-bit
+    /// value (`(s >> 8) == (s & 0xFF)`), such as 8-bit UI screenshots saved in a
+    /// 16-bit PNG container (`rgb16_expanded_ui`).
+    fn is_expanded_8bit_u16(samples: &[u16]) -> bool {
+        !samples.is_empty() && samples.iter().all(|&s| (s >> 8) == (s & 0xFF))
     }
 
     /// Encodes one 8-bit candidate raster as a naked lossless codestream at

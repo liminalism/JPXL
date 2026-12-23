@@ -631,6 +631,38 @@ pub fn srgb_to_linear(v: f32) -> f32 {
     if v < 0.0 { -decoded } else { decoded }
 }
 
+/// Process-wide cached exact 16-bit sRGB-to-linear LUT (`65,536` entries,
+/// `v as f32 / 65535.0`), avoiding repeated `powf` sweeps on 16-bit encodes.
+#[must_use]
+pub fn srgb16_to_linear_lut() -> &'static [f32; 65_536] {
+    static LUT: std::sync::OnceLock<Box<[f32; 65_536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = Vec::with_capacity(65_536);
+        for i in 0..65_536u32 {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "0..65536 is exact in IEEE-754 binary32"
+            )]
+            v.push(srgb_to_linear(i as f32 / 65_535.0));
+        }
+        v.into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| Box::new([0.0; 65_536]))
+    })
+}
+
+/// Process-wide cached exact 8-bit sRGB-to-linear LUT (`256` entries).
+#[must_use]
+pub fn srgb8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        core::array::from_fn(|i| {
+            #[allow(clippy::cast_precision_loss, reason = "0..256 is exact in f32")]
+            srgb_to_linear(i as f32 / 255.0)
+        })
+    })
+}
+
 /// The ITU-R BT.709-6 opto-electronic transfer function.
 ///
 /// `E' = 4.5 E` below `0.018` and `1.099 E^0.45 - 0.099` above. This is the

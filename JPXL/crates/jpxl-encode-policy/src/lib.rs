@@ -751,6 +751,8 @@ fn build_pixel_plan(
         &FAST_TRANSFORMS[..]
     } else if !extended_cover {
         &SQUARE_TRANSFORMS[..]
+    } else if request.rect_dct {
+        &EXTENDED_RECT_COVER_TRANSFORMS[..]
     } else {
         &EXTENDED_COVER_TRANSFORMS[..]
     };
@@ -1262,6 +1264,61 @@ fn build_pixel_plan(
                 }
                 SharpnessGrid::new(blocks, values)?
             }
+            EpfSharpnessMode::MaskingCoupled => {
+                // Verified §J.4.3 polarity: `sharp_lut = [0, 1/7, .., 1]`, so
+                // `0` = zero blur (sharpest) and `7` = maximum smoothing!
+                // Smooth/flat blocks get `5..=6` to erase 8x8 blockiness (`blk8`),
+                // while sharp step edges & fine texture get `0..=2` to preserve `Y_hp`.
+                let bw = blocks.width as usize;
+                let bh = blocks.height as usize;
+                let len = bw.saturating_mul(bh);
+                let mut raw = Vec::with_capacity(len);
+                for by in 0..blocks.height {
+                    for bx in 0..blocks.width {
+                        let s = if let Some(atom) = atlas.atom(_rect.x0 / 8 + bx, _rect.y0 / 8 + by)
+                        {
+                            let mad_8bit = atom.noise_mad_y * 255.0;
+                            let amp_8bit = atom.dynamic_range_y * 255.0;
+                            let edge = ((amp_8bit - 14.0).max(0.0) / 48.0).clamp(0.0, 1.0)
+                                * atom
+                                    .flat_side_asymmetry_y
+                                    .clamp(0.0, 1.0)
+                                    .max(0.35 * atom.orientation_coherence_y.clamp(0.0, 1.0));
+                            let tex = ((mad_8bit - 1.5).max(0.0) / 10.0).clamp(0.0, 1.0);
+                            (6.0 - 4.5 * tex - 4.0 * edge).clamp(0.0, 6.0)
+                        } else {
+                            5.0
+                        };
+                        raw.push(s);
+                    }
+                }
+                let mut values = Vec::with_capacity(len);
+                for by in 0..bh {
+                    let row = by * bw;
+                    for bx in 0..bw {
+                        let c = raw.get(row + bx).copied().unwrap_or(5.0);
+                        let l = if bx > 0 {
+                            raw.get(row + bx - 1).copied().unwrap_or(c)
+                        } else {
+                            c
+                        };
+                        let r = if bx + 1 < bw {
+                            raw.get(row + bx + 1).copied().unwrap_or(c)
+                        } else {
+                            c
+                        };
+                        let avg = (l + 2.0 * c + r) * 0.25;
+                        let final_s = if c <= 2.2 { c.min(avg) } else { avg };
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "clamped into 0.0..=7.0 before narrowing"
+                        )]
+                        values.push(final_s.round().clamp(0.0, 7.0) as u8);
+                    }
+                }
+                SharpnessGrid::new(blocks, values)?
+            }
         };
         lf_groups.push(LfGroupPlan {
             id,
@@ -1322,6 +1379,7 @@ fn build_pixel_plan(
             },
             extra_channels,
             extra_planes,
+            extra_cache: frame.extra_cache().cloned(),
             patch_references,
             patches: patches_vec,
             splines: frame.splines_bundle().clone(),
@@ -1353,20 +1411,25 @@ pub(crate) fn attach_entropy(
     entropy_search: EntropySearch,
     executor: Option<&jpxl_encode::EncodeExecutor>,
 ) -> Result<ValidatedEmissionPlan> {
+    let initial_block_ctx = if request.trim_block_context
+        && !matches!(entropy_search, EntropySearch::Full)
+        && geometry.frame_blocks().area() >= 1_024
+    {
+        entropy::propose_trimmed_map_for_spatial(&pixels.spatial)
+    } else {
+        HfBlockContextPlan::Default
+    };
     let provisional = EmissionPlan::from_pixels(
         pixels,
-        entropy_plan(
-            geometry,
-            placeholder_histograms(),
-            HfBlockContextPlan::Default,
-        )?,
+        entropy_plan(geometry, placeholder_histograms(), initial_block_ctx)?,
         SectionLayout::for_geometry(geometry),
     );
     // Slice 18 / 18b: train under the default I.2.2 map, then optionally
     // adopt custom coefficient orders on an exact price win (Full only).
     #[cfg(feature = "g5-bounded-entropy")]
-    let try_final_orders =
-        request.final_custom_orders && matches!(entropy_search, EntropySearch::BoundedFinal);
+    let try_final_orders = request.final_custom_orders
+        && matches!(entropy_search, EntropySearch::BoundedFinal)
+        && geometry.frame_blocks().area() >= 1_024;
     #[cfg(not(feature = "g5-bounded-entropy"))]
     let try_final_orders = false;
     let with_default = diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
@@ -1386,7 +1449,55 @@ pub(crate) fn attach_entropy(
     // Fast rate probes stop here: default map + natural orders is an upper
     // bound on Full's size (Full only adopts alternatives that strictly win).
     if entropy_search.uses_fast_entropy() {
-        return Ok(with_default.into_plan());
+        let allow_bounded_presets =
+            request.multi_preset_bounded && matches!(entropy_search, EntropySearch::BoundedFinal);
+        if !allow_bounded_presets {
+            return Ok(with_default.into_plan());
+        }
+        let mut best = with_default;
+        if let Some((num_presets, assignment)) = entropy::propose_presets(
+            geometry,
+            best.plan().spatial.as_ref(),
+            best.plan().quantized.as_ref(),
+        ) {
+            diagnostics::note_preset_candidate();
+            let mut multi = best.plan().clone();
+            multi.entropy.num_hf_presets = num_presets;
+            let nb = multi.entropy.block_context.nb_block_ctx();
+            let pre = 495 * u64::from(num_presets) * nb;
+            let map_len = usize::try_from(pre).unwrap_or(0);
+            let cmap: Box<[ClusterId]> = (0..map_len)
+                .map(|ctx| ClusterId::new(cluster_of(u64::try_from(ctx).unwrap_or(0), nb.max(1))))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let gp_boxed = assignment.into_boxed_slice();
+            for pass in &mut multi.entropy.passes {
+                pass.group_presets = gp_boxed.clone();
+                pass.distributions.context_map = cmap.clone();
+            }
+            if let Ok(mut with_presets) =
+                diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
+                    train_entropy_with_orders(
+                        multi,
+                        geometry,
+                        entropy_search,
+                        executor,
+                        matches!(
+                            request.rate_preset,
+                            RateSearchPreset::Fast | RateSearchPreset::Balanced
+                        ),
+                        false,
+                    )
+                })
+            {
+                let best_size = best.exact_size(executor)?;
+                let multi_size = with_presets.exact_size(executor)?;
+                if multi_size < best_size {
+                    best = with_presets;
+                }
+            }
+        }
+        return Ok(best.into_plan());
     }
 
     // Slice 18c: a custom I.2.2 block context changes every pre-context id,
@@ -2311,6 +2422,29 @@ const EXTENDED_COVER_TRANSFORMS: [TransformType; 12] = [
     TransformType::Hornuss,
 ];
 
+/// Extended cover plus Phase 2C lazy rectangular DCTs (`16x8`, `8x16`,
+/// `32x16`, `16x32`). Rectangular families are NEVER added to
+/// [`PREALLOC_EXTENDED_FAMILIES`]: they allocate lazily inside tile scratch
+/// only when an anisotropic region fails its square merge.
+const EXTENDED_RECT_COVER_TRANSFORMS: [TransformType; 16] = [
+    TransformType::Dct8x8,
+    TransformType::Dct16x16,
+    TransformType::Dct32x32,
+    TransformType::Dct64x64,
+    TransformType::Dct2x2,
+    TransformType::Dct8x4,
+    TransformType::Dct4x8,
+    TransformType::Afv0,
+    TransformType::Afv1,
+    TransformType::Afv2,
+    TransformType::Afv3,
+    TransformType::Hornuss,
+    TransformType::Dct16x8,
+    TransformType::Dct8x16,
+    TransformType::Dct32x16,
+    TransformType::Dct16x32,
+];
+
 /// Frequently-visited cover families pre-allocated up front per LF group; all
 /// rarer gated families (`Dct64x64`, `Afv*`, `Hornuss`, etc.) allocate lazily
 /// only when selected, keeping memory compact on 12+ MP frames.
@@ -2401,7 +2535,9 @@ impl AqSetup {
             };
         }
 
-        let candidates: &[u32] = if target_baseline == crate::field::COMPACT_BASELINE {
+        let candidates: &[u32] = if target_baseline == crate::field::PSYCHOVISUAL_BASELINE {
+            &[crate::field::PSYCHOVISUAL_BASELINE, 2]
+        } else if target_baseline == crate::field::COMPACT_BASELINE {
             &[crate::field::COMPACT_BASELINE, 4, 2]
         } else if field.is_fine() {
             &[crate::field::FINE_BASELINE, 8, 4, 2]
@@ -2503,6 +2639,11 @@ impl HfTables {
                     what: "the chroma-steep I.2.4 dequantization preset",
                 })?,
             )),
+            DequantMatrixMode::Parametric(cfg) => Some(Arc::new(
+                DequantMatrices::parametric_preset(cfg).map_err(|_| PolicyError::Unsupported {
+                    what: "the parametric I.2.4 dequantization preset",
+                })?,
+            )),
         };
         let owned_defaults;
         let defaults: &DequantMatrices = if let Some(dm) = custom_dequant.as_deref() {
@@ -2577,6 +2718,9 @@ struct HfQuantizers {
     /// Carried here rather than threaded through `quantize_group` because the
     /// quantizer set is already the thing that knows the operating point.
     truncate_trailing: bool,
+    /// Phase 2B: whether the reverse-scan Markovian §I.4 `ZeroDensityContext`
+    /// cascade trellis DP runs per varblock.
+    trellis_cascade: bool,
     /// Phase 6.2's per-transform distortion scale, applied on top of
     /// `side^2` in [`block_cost_bounded`]. `Neutral` is exactly `1.0`, so the
     /// shipped objective is bit-identical.
@@ -2698,6 +2842,7 @@ impl HfQuantizers {
             by_key,
             baseline,
             truncate_trailing: quantizer_choice == QuantizerChoiceMode::TrailingTruncation,
+            trellis_cascade: quantizer_choice == QuantizerChoiceMode::ZeroDensityTrellis,
             lambda,
             size_penalty,
             tables,
@@ -3541,6 +3686,8 @@ pub(crate) fn quality_transform_summary(
         }
     }
 
+    let total_blocks = geometry.frame_blocks().area();
+    let sample_stride: u32 = if total_blocks > 4_096 { 2 } else { 1 };
     let summarize_stripe = |job_idx: usize| -> Result<TransformPartial> {
         let &(rect, grid_w, by0, by1) = jobs.get(job_idx).ok_or(PolicyError::Unsupported {
             what: "an out-of-range transform summary stripe",
@@ -3561,8 +3708,10 @@ pub(crate) fn quality_transform_summary(
             dc_sum: 0.0,
             dc_sumsq: 0.0,
         };
-        for by in by0..by1 {
-            for bx in 0..grid_w {
+        let mut by = by0;
+        while by < by1 {
+            let mut bx = 0u32;
+            while bx < grid_w {
                 let px = rect.x0.saturating_add(bx.saturating_mul(8));
                 let py = rect.y0.saturating_add(by.saturating_mul(8));
                 let cells = forward_varblock_all(
@@ -3629,7 +3778,9 @@ pub(crate) fn quality_transform_summary(
                 if let Some(count) = partial.histogram.get_mut(bin) {
                     *count += 1;
                 }
+                bx = bx.saturating_add(sample_stride);
             }
+            by = by.saturating_add(sample_stride);
         }
         Ok(partial)
     };
@@ -4000,6 +4151,25 @@ impl QuantScratch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostQuantMode {
+    None,
+    TrailingTruncation,
+    ZeroDensityTrellis,
+}
+
+impl HfQuantizers {
+    const fn post_quant_mode(&self) -> PostQuantMode {
+        if self.trellis_cascade {
+            PostQuantMode::ZeroDensityTrellis
+        } else if self.truncate_trailing {
+            PostQuantMode::TrailingTruncation
+        } else {
+            PostQuantMode::None
+        }
+    }
+}
+
 /// Quantizes any Table I.1 varblock: LF samples into `write_lf`, HF coefficients
 /// into the three channel slices (length `coeff_rows * coeff_cols` each).
 #[allow(clippy::too_many_arguments)]
@@ -4013,7 +4183,7 @@ fn quantize_varblock(
     qscratch: &mut QuantScratch,
     mut write_lf: impl FnMut(usize, usize, i32),
     quant: &mut [i32],
-    truncate: bool,
+    post_quant: PostQuantMode,
 ) -> Result<()> {
     let (b_rows, b_cols) = transform.block_dims();
     let (llf_rows, llf_cols) = (b_rows.min(b_cols), b_rows.max(b_cols));
@@ -4063,25 +4233,42 @@ fn quantize_varblock(
         llf_cols,
         true,
     )?;
-    let order: &[u32] = if truncate {
+    let order: &[u32] = if post_quant != PostQuantMode::None {
         transform.natural_coeff_order_ref()
     } else {
         &[]
     };
-    if truncate {
-        hf_quant.truncate_trailing(
-            1,
-            qy,
-            order,
-            lf_cells,
-            hf_quant.zero_token_bits(),
-            |cell| y_coeff.get(cell).copied().unwrap_or(0.0),
-            |cell| {
-                if let Some(slot) = qscratch.d_y_hf.get_mut(cell) {
-                    *slot = hf_quant.reconstruct(0, 1, cell);
-                }
-            },
-        );
+    match post_quant {
+        PostQuantMode::None => {}
+        PostQuantMode::TrailingTruncation => {
+            hf_quant.truncate_trailing(
+                1,
+                qy,
+                order,
+                lf_cells,
+                hf_quant.zero_token_bits(),
+                |cell| y_coeff.get(cell).copied().unwrap_or(0.0),
+                |cell| {
+                    if let Some(slot) = qscratch.d_y_hf.get_mut(cell) {
+                        *slot = hf_quant.reconstruct(0, 1, cell);
+                    }
+                },
+            );
+        }
+        PostQuantMode::ZeroDensityTrellis => {
+            hf_quant.trellis_zero_density_cascade(
+                1,
+                qy,
+                order,
+                lf_cells,
+                |cell| y_coeff.get(cell).copied().unwrap_or(0.0),
+                |cell, new_q| {
+                    if let Some(slot) = qscratch.d_y_hf.get_mut(cell) {
+                        *slot = hf_quant.reconstruct(new_q, 1, cell);
+                    }
+                },
+            );
+        }
     }
 
     // --- X and B: X = dX + kX*dY, B = dB + kB*dY (I.6) ---
@@ -4112,16 +4299,29 @@ fn quantize_varblock(
             hf_quant.quantize_rect_lane(
                 channel, coeff, out, c_rows, c_cols, llf_rows, llf_cols, true,
             )?;
-            if truncate {
-                hf_quant.truncate_trailing(
-                    channel,
-                    out,
-                    order,
-                    lf_cells,
-                    hf_quant.zero_token_bits(),
-                    |cell| coeff.get(cell).copied().unwrap_or(0.0),
-                    |_| {},
-                );
+            match post_quant {
+                PostQuantMode::None => {}
+                PostQuantMode::TrailingTruncation => {
+                    hf_quant.truncate_trailing(
+                        channel,
+                        out,
+                        order,
+                        lf_cells,
+                        hf_quant.zero_token_bits(),
+                        |cell| coeff.get(cell).copied().unwrap_or(0.0),
+                        |_| {},
+                    );
+                }
+                PostQuantMode::ZeroDensityTrellis => {
+                    hf_quant.trellis_zero_density_cascade(
+                        channel,
+                        out,
+                        order,
+                        lf_cells,
+                        |cell| coeff.get(cell).copied().unwrap_or(0.0),
+                        |_, _| {},
+                    );
+                }
             }
             continue;
         }
@@ -4167,16 +4367,29 @@ fn quantize_varblock(
             llf_cols,
             true,
         )?;
-        if truncate {
-            hf_quant.truncate_trailing(
-                channel,
-                out,
-                order,
-                lf_cells,
-                hf_quant.zero_token_bits(),
-                |cell| qscratch.chroma_targets.get(cell).copied().unwrap_or(0.0),
-                |_| {},
-            );
+        match post_quant {
+            PostQuantMode::None => {}
+            PostQuantMode::TrailingTruncation => {
+                hf_quant.truncate_trailing(
+                    channel,
+                    out,
+                    order,
+                    lf_cells,
+                    hf_quant.zero_token_bits(),
+                    |cell| qscratch.chroma_targets.get(cell).copied().unwrap_or(0.0),
+                    |_| {},
+                );
+            }
+            PostQuantMode::ZeroDensityTrellis => {
+                hf_quant.trellis_zero_density_cascade(
+                    channel,
+                    out,
+                    order,
+                    lf_cells,
+                    |cell| qscratch.chroma_targets.get(cell).copied().unwrap_or(0.0),
+                    |_, _| {},
+                );
+            }
         }
     }
 
@@ -4460,21 +4673,39 @@ fn estimate_cfl(
                         llf_cols,
                         true,
                     )?;
-                    if hf_quants.truncate_trailing {
-                        let order = transform.natural_coeff_order_ref();
-                        hf_quant.truncate_trailing(
-                            1,
-                            &mut scratch.q_y_buf,
-                            order,
-                            lf_cells,
-                            hf_quant.zero_token_bits(),
-                            |cell| cy.get(cell).copied().unwrap_or(0.0),
-                            |cell| {
-                                if let Some(slot) = scratch.d_y_buf.get_mut(cell) {
-                                    *slot = hf_quant.reconstruct(0, 1, cell);
-                                }
-                            },
-                        );
+                    match hf_quants.post_quant_mode() {
+                        PostQuantMode::None => {}
+                        PostQuantMode::TrailingTruncation => {
+                            let order = transform.natural_coeff_order_ref();
+                            hf_quant.truncate_trailing(
+                                1,
+                                &mut scratch.q_y_buf,
+                                order,
+                                lf_cells,
+                                hf_quant.zero_token_bits(),
+                                |cell| cy.get(cell).copied().unwrap_or(0.0),
+                                |cell| {
+                                    if let Some(slot) = scratch.d_y_buf.get_mut(cell) {
+                                        *slot = hf_quant.reconstruct(0, 1, cell);
+                                    }
+                                },
+                            );
+                        }
+                        PostQuantMode::ZeroDensityTrellis => {
+                            let order = transform.natural_coeff_order_ref();
+                            hf_quant.trellis_zero_density_cascade(
+                                1,
+                                &mut scratch.q_y_buf,
+                                order,
+                                lf_cells,
+                                |cell| cy.get(cell).copied().unwrap_or(0.0),
+                                |cell, new_q| {
+                                    if let Some(slot) = scratch.d_y_buf.get_mut(cell) {
+                                        *slot = hf_quant.reconstruct(new_q, 1, cell);
+                                    }
+                                },
+                            );
+                        }
                     }
                     for row in 0..c_rows {
                         let first_col = if row < llf_rows { llf_cols } else { 0 };
@@ -5075,23 +5306,79 @@ fn hf_rd_cost_bounded(
     let k = cfl_multiplier(base, factor, DEFAULT_COLOUR_FACTOR);
     let fallback = hf_quants.baseline(TransformType::Dct8x8)?;
     let mut cost = 0.0f64;
-    for s in &samples.samples {
+    let slice = samples.samples.as_slice();
+    let mut targets = [0.0f32; CFL_PRICE_CHUNK];
+    let mut cells = [0usize; CFL_PRICE_CHUNK];
+    let mut quantized = [0i32; CFL_PRICE_CHUNK];
+    let mut recons = [0.0f32; CFL_PRICE_CHUNK];
+
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let Some(first) = slice.get(pos) else {
+            break;
+        };
+        let q_idx = first.quant_idx;
         let q_ref = hf_quants
             .by_key
-            .get(usize::from(s.quant_idx))
+            .get(usize::from(q_idx))
             .map_or(fallback, |(_, q)| q);
-        let target = s.source - k * s.reconstructed_y;
-        let q = q_ref.choose(target, channel, s.cell)?;
-        let recon = q_ref.reconstruct(q, channel, s.cell);
-        let err = f64::from(recon - target);
-        #[allow(clippy::cast_precision_loss, reason = "residual_bits <= 33")]
+        let max_end = pos.saturating_add(CFL_PRICE_CHUNK).min(slice.len());
+        let mut end = pos + 1;
+        while end < max_end && slice.get(end).is_some_and(|s| s.quant_idx == q_idx) {
+            end += 1;
+        }
+        let len = end - pos;
+        let Some(block) = slice.get(pos..end) else {
+            break;
+        };
+        let (Some(t_buf), Some(c_buf), Some(q_buf), Some(r_buf)) = (
+            targets.get_mut(..len),
+            cells.get_mut(..len),
+            quantized.get_mut(..len),
+            recons.get_mut(..len),
+        ) else {
+            unreachable!("run len never exceeds CFL_PRICE_CHUNK");
+        };
+        for ((s, t), c) in block.iter().zip(t_buf.iter_mut()).zip(c_buf.iter_mut()) {
+            *t = s.source - k * s.reconstructed_y;
+            *c = s.cell;
+        }
+        if q_ref
+            .choose_cells(channel, t_buf, c_buf, q_buf, Some(r_buf))
+            .is_ok()
         {
-            cost += f64::from(s.rate_scale) * residual_bits(q) as f64
-                + f64::from(s.rd_weight) * err * err;
+            for (((s, &t), &q), &recon) in block
+                .iter()
+                .zip(t_buf.iter())
+                .zip(q_buf.iter())
+                .zip(r_buf.iter())
+            {
+                let err = f64::from(recon - t);
+                #[allow(clippy::cast_precision_loss, reason = "residual_bits <= 33")]
+                {
+                    cost += f64::from(s.rate_scale) * residual_bits(q) as f64
+                        + f64::from(s.rd_weight) * err * err;
+                }
+                if cutoff.is_some_and(|cut| cost > cut) {
+                    return Ok(None);
+                }
+            }
+        } else {
+            for (s, &t) in block.iter().zip(t_buf.iter()) {
+                let q = q_ref.choose(t, channel, s.cell)?;
+                let recon = q_ref.reconstruct(q, channel, s.cell);
+                let err = f64::from(recon - t);
+                #[allow(clippy::cast_precision_loss, reason = "residual_bits <= 33")]
+                {
+                    cost += f64::from(s.rate_scale) * residual_bits(q) as f64
+                        + f64::from(s.rd_weight) * err * err;
+                }
+                if cutoff.is_some_and(|cut| cost > cut) {
+                    return Ok(None);
+                }
+            }
         }
-        if cutoff.is_some_and(|cut| cost > cut) {
-            return Ok(None);
-        }
+        pos = end;
     }
     Ok(Some(cost))
 }
@@ -5112,10 +5399,19 @@ fn refine_hf_factor_rdo(
             HF_FACTOR_MIN,
             HF_FACTOR_MAX,
         );
+        let fast_cfl = !hf_quants.has_transform(TransformType::Dct64x64);
+        if fast_cfl && seed == 0 {
+            return Ok(0);
+        }
         let mut best_factor = 0i32;
         let mut best_cost = hf_rd_cost_bounded(samples, base, 0, channel, hf_quants, None)?
             .unwrap_or(f64::INFINITY);
-        for factor in factor_candidates_wide(seed, HF_FACTOR_MIN, HF_FACTOR_MAX) {
+        let cands = if fast_cfl {
+            factor_candidates(seed, HF_FACTOR_MIN, HF_FACTOR_MAX)
+        } else {
+            factor_candidates_wide(seed, HF_FACTOR_MIN, HF_FACTOR_MAX)
+        };
+        for factor in cands {
             if factor == 0 {
                 continue;
             }
@@ -5677,7 +5973,7 @@ fn quantize_chunk(
                 );
             },
             &mut vb_quant,
-            hf_quants.truncate_trailing,
+            hf_quants.post_quant_mode(),
         )?;
         pack_compact_coeffs(&vb_quant, slot, cursor, &mut overflow);
         workspace
@@ -5789,7 +6085,7 @@ fn quantize_group(
                 );
             },
             &mut vb_quant,
-            hf_quants.truncate_trailing,
+            hf_quants.post_quant_mode(),
         )?;
         pack_compact_coeffs(&vb_quant, slot, cursor, &mut overflow);
         workspace
@@ -6168,11 +6464,14 @@ fn block_cost_bounded_ex(
         clippy::cast_precision_loss,
         reason = "cells is at most 65536; exact in f64"
     )]
-    // Cover partition comparisons evaluate parent and child varblocks against
-    // the same frame-wide lambda (matching the LLF distortion term below), so
-    // refined child blocks are not double-penalized by `(hf_mul / baseline)^2`
-    // on top of their higher bit cost.
-    let to_sample_domain = cells as f64 * hf_quants.size_penalty(transform);
+    // Perceptual masking weight `(hf_mul / baseline)^2`: when AQ coarsens a
+    // masked texture block (`hf_mul < baseline`), its MSE is weighted down so
+    // the cover DP agrees with AQ instead of splitting masked blocks; when AQ
+    // refines an edge block (`hf_mul > baseline`), its MSE is weighted up so
+    // the cover DP protects the edge from over-merging. When `AqMode::Off`,
+    // `hf_mul == baseline` so `mul_lambda_scale(hf_mul) == 1.0` (bit-identical).
+    let to_sample_domain =
+        cells as f64 * hf_quants.size_penalty(transform) * hf_quants.mul_lambda_scale(hf_mul);
     let freq_y = hf_quants.frequency_weights(transform, 1);
     let rate_scale = hf_quants.rate_scale(transform);
     let [cx, cy, cb] = [fwd.coeffs[0], fwd.coeffs[1], fwd.coeffs[2]];
@@ -7044,21 +7343,106 @@ fn tile_cfl_region_8x8(
                     }
                 }
             }
-            if let Some((mcost, mvb)) = eval_single(
-                TransformType::Dct16x16,
-                bx,
-                by,
-                2,
-                2,
-                Some(best_cost),
-                cache,
-                scratch,
-                lf_tscratch,
-                d_y_hf,
-            )? && mcost < best_cost
+            let mut sq_won = false;
+            let try_16 = hf_quants.has_transform(TransformType::Dct64x64)
+                || max_var_in(bx, by, 2, 2) < 0.045;
+            if try_16
+                && let Some((mcost, mvb)) = eval_single(
+                    TransformType::Dct16x16,
+                    bx,
+                    by,
+                    2,
+                    2,
+                    Some(best_cost),
+                    cache,
+                    scratch,
+                    lf_tscratch,
+                    d_y_hf,
+                )?
+                && mcost < best_cost
             {
                 best_cost = mcost;
                 best_blocks = vec![mvb];
+                sq_won = true;
+            }
+            if !sq_won
+                && hf_quants.has_transform(TransformType::Dct8x16)
+                && bx + 2 <= grid.width
+                && by + 2 <= grid.height
+            {
+                let gx = x0 / 8 + bx;
+                let gy = y0 / 8 + by;
+                if let (Some(a00), Some(a10), Some(a01), Some(a11)) = (
+                    atlas.atom(gx, gy),
+                    atlas.atom(gx + 1, gy),
+                    atlas.atom(gx, gy + 1),
+                    atlas.atom(gx + 1, gy + 1),
+                ) {
+                    let h_diff = (a00.mean_xyb[1] - a10.mean_xyb[1]).abs()
+                        + (a01.mean_xyb[1] - a11.mean_xyb[1]).abs();
+                    let v_diff = (a00.mean_xyb[1] - a01.mean_xyb[1]).abs()
+                        + (a10.mean_xyb[1] - a11.mean_xyb[1]).abs();
+                    let rect_cut = best_cost * 0.985;
+                    if h_diff < v_diff * 0.65 && v_diff > 0.01 {
+                        // Horizontal continuity -> two wide `Dct8x16` (1x2 atoms each).
+                        if let Some((c0, vb0)) = eval_single(
+                            TransformType::Dct8x16,
+                            bx,
+                            by,
+                            1,
+                            2,
+                            Some(rect_cut),
+                            cache,
+                            scratch,
+                            lf_tscratch,
+                            d_y_hf,
+                        )? && let Some((c1, vb1)) = eval_single(
+                            TransformType::Dct8x16,
+                            bx,
+                            by + 1,
+                            1,
+                            2,
+                            Some(rect_cut - c0),
+                            cache,
+                            scratch,
+                            lf_tscratch,
+                            d_y_hf,
+                        )? && c0 + c1 < rect_cut
+                        {
+                            best_cost = c0 + c1;
+                            best_blocks = vec![vb0, vb1];
+                        }
+                    } else if v_diff < h_diff * 0.65 && h_diff > 0.01 {
+                        // Vertical continuity -> two tall `Dct16x8` (2x1 atoms each).
+                        if let Some((c0, vb0)) = eval_single(
+                            TransformType::Dct16x8,
+                            bx,
+                            by,
+                            2,
+                            1,
+                            Some(rect_cut),
+                            cache,
+                            scratch,
+                            lf_tscratch,
+                            d_y_hf,
+                        )? && let Some((c1, vb1)) = eval_single(
+                            TransformType::Dct16x8,
+                            bx + 1,
+                            by,
+                            2,
+                            1,
+                            Some(rect_cut - c0),
+                            cache,
+                            scratch,
+                            lf_tscratch,
+                            d_y_hf,
+                        )? && c0 + c1 < rect_cut
+                        {
+                            best_cost = c0 + c1;
+                            best_blocks = vec![vb0, vb1];
+                        }
+                    }
+                }
             }
             if let Some(slot) = cell_2x2.get_mut((qy * 4 + qx) as usize) {
                 *slot = (best_cost, best_blocks);
@@ -7087,21 +7471,114 @@ fn tile_cfl_region_8x8(
                     }
                 }
             }
-            if let Some((mcost, mvb)) = eval_single(
-                TransformType::Dct32x32,
-                bx,
-                by,
-                4,
-                4,
-                Some(best_cost),
-                cache,
-                scratch,
-                lf_tscratch,
-                d_y_hf,
-            )? && mcost < best_cost
+            let mut sq32_won = false;
+            let max_children_for_32 = if hf_quants.has_transform(TransformType::Dct64x64) {
+                10
+            } else {
+                4
+            };
+            if best_blocks.len() <= max_children_for_32
+                && let Some((mcost, mvb)) = eval_single(
+                    TransformType::Dct32x32,
+                    bx,
+                    by,
+                    4,
+                    4,
+                    Some(best_cost),
+                    cache,
+                    scratch,
+                    lf_tscratch,
+                    d_y_hf,
+                )?
+                && mcost < best_cost
             {
                 best_cost = mcost;
                 best_blocks = vec![mvb];
+                sq32_won = true;
+            }
+            if !sq32_won
+                && hf_quants.has_transform(TransformType::Dct16x32)
+                && bx + 4 <= grid.width
+                && by + 4 <= grid.height
+                && max_var_in(bx, by, 4, 4) < 0.015
+            {
+                let qmean = |qbx: u32, qby: u32| -> f32 {
+                    let mut s = 0.0f32;
+                    for r in 0..2u32 {
+                        for c in 0..2u32 {
+                            if let Some(a) = atlas.atom(x0 / 8 + qbx + c, y0 / 8 + qby + r) {
+                                s += a.mean_xyb[1];
+                            }
+                        }
+                    }
+                    s * 0.25
+                };
+                let m00 = qmean(bx, by);
+                let m10 = qmean(bx + 2, by);
+                let m01 = qmean(bx, by + 2);
+                let m11 = qmean(bx + 2, by + 2);
+                let h_diff = (m00 - m10).abs() + (m01 - m11).abs();
+                let v_diff = (m00 - m01).abs() + (m10 - m11).abs();
+                let rect_cut = best_cost * 0.985;
+                if h_diff < v_diff * 0.65 && v_diff > 0.01 {
+                    // Horizontal continuity -> two wide `Dct16x32` (2x4 atoms each).
+                    if let Some((c0, vb0)) = eval_single(
+                        TransformType::Dct16x32,
+                        bx,
+                        by,
+                        2,
+                        4,
+                        Some(rect_cut),
+                        cache,
+                        scratch,
+                        lf_tscratch,
+                        d_y_hf,
+                    )? && let Some((c1, vb1)) = eval_single(
+                        TransformType::Dct16x32,
+                        bx,
+                        by + 2,
+                        2,
+                        4,
+                        Some(rect_cut - c0),
+                        cache,
+                        scratch,
+                        lf_tscratch,
+                        d_y_hf,
+                    )? && c0 + c1 < rect_cut
+                    {
+                        best_cost = c0 + c1;
+                        best_blocks = vec![vb0, vb1];
+                    }
+                } else if v_diff < h_diff * 0.65 && h_diff > 0.01 {
+                    // Vertical continuity -> two tall `Dct32x16` (4x2 atoms each).
+                    if let Some((c0, vb0)) = eval_single(
+                        TransformType::Dct32x16,
+                        bx,
+                        by,
+                        4,
+                        2,
+                        Some(rect_cut),
+                        cache,
+                        scratch,
+                        lf_tscratch,
+                        d_y_hf,
+                    )? && let Some((c1, vb1)) = eval_single(
+                        TransformType::Dct32x16,
+                        bx + 2,
+                        by,
+                        4,
+                        2,
+                        Some(rect_cut - c0),
+                        cache,
+                        scratch,
+                        lf_tscratch,
+                        d_y_hf,
+                    )? && c0 + c1 < rect_cut
+                    {
+                        best_cost = c0 + c1;
+                        best_blocks = vec![vb0, vb1];
+                    }
+                }
             }
             if let Some(slot) = cell_4x4.get_mut((sy * 2 + sx) as usize) {
                 *slot = (best_cost, best_blocks);
@@ -7158,6 +7635,77 @@ fn prune_stray_intra_edge_blocks(blocks: &mut [VarblockDecision]) {
             }
         }
     }
+}
+
+/// Splits stray rectangular varblocks (`16x8`/`8x16` or `32x16`/`16x32`) back
+/// into two square children when fewer than `MIN_RECT_BLOCKS` of that order ID
+/// appear in an LF group, preventing a handful of rectangles from paying the
+/// 495-context histogram overhead for an extra order ID.
+fn prune_stray_rect_blocks(blocks: &mut Vec<VarblockDecision>, aq: &AqSetup, x0: u32, y0: u32) {
+    const MIN_RECT_BLOCKS: usize = 12;
+    let count_16x8 = blocks
+        .iter()
+        .filter(|b| matches!(b.transform, TransformType::Dct16x8 | TransformType::Dct8x16))
+        .count();
+    let count_32x16 = blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.transform,
+                TransformType::Dct32x16 | TransformType::Dct16x32
+            )
+        })
+        .count();
+    let drop_16x8 = count_16x8 > 0 && count_16x8 < MIN_RECT_BLOCKS;
+    let drop_32x16 = count_32x16 > 0 && count_32x16 < MIN_RECT_BLOCKS;
+    if !drop_16x8 && !drop_32x16 {
+        return;
+    }
+    let mut out = Vec::with_capacity(blocks.len() + count_16x8 + count_32x16);
+    for b in blocks.drain(..) {
+        let bx = b.origin.bx();
+        let by = b.origin.by();
+        match b.transform {
+            TransformType::Dct8x16 if drop_16x8 => {
+                for dx in [0u32, 1] {
+                    out.push(VarblockDecision {
+                        origin: LfBlockPos::new(bx + dx, by),
+                        transform: TransformType::Dct8x8,
+                        hf_mul: aq.mul_for_footprint(x0 / 8 + bx + dx, y0 / 8 + by, 1, 1),
+                    });
+                }
+            }
+            TransformType::Dct16x8 if drop_16x8 => {
+                for dy in [0u32, 1] {
+                    out.push(VarblockDecision {
+                        origin: LfBlockPos::new(bx, by + dy),
+                        transform: TransformType::Dct8x8,
+                        hf_mul: aq.mul_for_footprint(x0 / 8 + bx, y0 / 8 + by + dy, 1, 1),
+                    });
+                }
+            }
+            TransformType::Dct16x32 if drop_32x16 => {
+                for dx in [0u32, 2] {
+                    out.push(VarblockDecision {
+                        origin: LfBlockPos::new(bx + dx, by),
+                        transform: TransformType::Dct16x16,
+                        hf_mul: aq.mul_for_footprint(x0 / 8 + bx + dx, y0 / 8 + by, 2, 2),
+                    });
+                }
+            }
+            TransformType::Dct32x16 if drop_32x16 => {
+                for dy in [0u32, 2] {
+                    out.push(VarblockDecision {
+                        origin: LfBlockPos::new(bx, by + dy),
+                        transform: TransformType::Dct16x16,
+                        hf_mul: aq.mul_for_footprint(x0 / 8 + bx, y0 / 8 + by + dy, 2, 2),
+                    });
+                }
+            }
+            _ => out.push(b),
+        }
+    }
+    *blocks = out;
 }
 
 /// Selects one LF group's varblock tiling, returned in `BlockInfo` (greedy
@@ -7228,6 +7776,7 @@ fn select_blocks(
             sby += 8;
         }
         prune_stray_intra_edge_blocks(&mut blocks);
+        prune_stray_rect_blocks(&mut blocks, aq, x0, y0);
         blocks.sort_by_key(|b| (b.origin.by(), b.origin.bx()));
         return Ok(blocks);
     }
@@ -7396,6 +7945,7 @@ fn select_blocks_tile_parallel(
     }
     if hf_quants.scale_by_hf_mul {
         prune_stray_intra_edge_blocks(&mut blocks);
+        prune_stray_rect_blocks(&mut blocks, aq, x0, y0);
     }
     blocks.sort_by_key(|b| (b.origin.by(), b.origin.bx()));
     Ok(blocks)

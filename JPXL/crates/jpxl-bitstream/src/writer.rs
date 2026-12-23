@@ -215,6 +215,54 @@ impl BitWriter {
         self.write_bit(value);
     }
 
+    /// Appends `bit_len` pre-encoded LSB-first bits from `bytes` without
+    /// byte-aligning.
+    ///
+    /// Counting writers advance `bit_len` in `O(1)`; storing writers copy in
+    /// 32-bit chunks plus the masked tail.
+    ///
+    /// # Errors
+    ///
+    /// [`BitstreamError::Overflow`] if `bytes` does not hold at least
+    /// `ceil(bit_len / 8)` bytes or if `self.bit_len + bit_len` overflows.
+    pub fn write_raw_bitstream(&mut self, bytes: &[u8], bit_len: u64) -> Result<()> {
+        if bit_len == 0 {
+            return Ok(());
+        }
+        let needed_bytes =
+            usize::try_from(bit_len.div_ceil(8)).map_err(|_| BitstreamError::Overflow)?;
+        if bytes.len() < needed_bytes {
+            return Err(BitstreamError::Overflow);
+        }
+        if !self.store {
+            self.bit_len = self
+                .bit_len
+                .checked_add(bit_len)
+                .ok_or(BitstreamError::Overflow)?;
+            return Ok(());
+        }
+        self.reserve_bits(bit_len);
+        let full_words = usize::try_from(bit_len / 32).map_err(|_| BitstreamError::Overflow)?;
+        let full_word_bytes = full_words * 4;
+        for chunk in bytes.get(..full_word_bytes).unwrap_or(&[]).chunks_exact(4) {
+            if let [b0, b1, b2, b3] = *chunk {
+                let word = u32::from_le_bytes([b0, b1, b2, b3]);
+                self.write_bits(32, word)?;
+            }
+        }
+        let rem_bits = u32::try_from(bit_len % 32).unwrap_or(0);
+        if rem_bits > 0 {
+            let tail = bytes.get(full_word_bytes..needed_bytes).unwrap_or(&[]);
+            let mut word = 0u32;
+            for (i, &b) in tail.iter().enumerate() {
+                word |= u32::from(b) << (i * 8);
+            }
+            let mask = (1u32 << rem_bits) - 1;
+            self.write_bits(rem_bits, word & mask)?;
+        }
+        Ok(())
+    }
+
     /// Writes an `F16()` field (18181-1 B.2.5) by rounding `value` to IEEE-754
     /// binary16. Non-finite or overflowing values return
     /// [`BitstreamError::InvalidF16`].
@@ -765,5 +813,42 @@ mod tests {
         }
         assert_eq!(bulk.as_bytes(), bit_loop.as_bytes());
         assert_eq!(bulk.bit_len(), bit_loop.bit_len());
+    }
+
+    #[test]
+    fn write_raw_bitstream_matches_bit_by_bit_at_every_alignment() {
+        let mut src = BitWriter::new();
+        for i in 0..73u32 {
+            src.write_bit((i * 13 + 7) % 3 == 0);
+        }
+        let src_bytes = src.as_bytes().to_vec();
+        let src_len = src.bit_len();
+        for prefix_bits in 0..=7u32 {
+            let mut expected = BitWriter::new();
+            let mut got = BitWriter::new();
+            let mut counting = BitWriter::counting();
+            if prefix_bits > 0 {
+                let p = (1u32 << prefix_bits) - 1;
+                expected.write_bits(prefix_bits, p).expect("prefix");
+                got.write_bits(prefix_bits, p).expect("prefix");
+                counting.write_bits(prefix_bits, p).expect("prefix");
+            }
+            for i in 0..src_len {
+                let idx = usize::try_from(i / 8).unwrap_or(usize::MAX);
+                let byte = src_bytes.get(idx).copied().unwrap_or(0);
+                expected.write_bit(((byte >> (i % 8)) & 1) == 1);
+            }
+            got.write_raw_bitstream(&src_bytes, src_len).expect("raw");
+            counting
+                .write_raw_bitstream(&src_bytes, src_len)
+                .expect("counting raw");
+            assert_eq!(got.as_bytes(), expected.as_bytes(), "prefix={prefix_bits}");
+            assert_eq!(got.bit_len(), expected.bit_len(), "prefix={prefix_bits}");
+            assert_eq!(
+                counting.bit_len(),
+                expected.bit_len(),
+                "prefix={prefix_bits}"
+            );
+        }
     }
 }

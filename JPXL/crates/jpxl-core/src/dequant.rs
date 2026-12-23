@@ -1224,6 +1224,34 @@ fn as_u64(v: usize) -> u64 {
     u64::try_from(v).unwrap_or(u64::MAX)
 }
 
+/// Parametric scaling knobs (in milli-units, `1000 == 1.000x`) for clean-room
+/// §I.2.4 `EncodingMode::Dct` dequantization matrices.
+///
+/// Integer milli-units keep `DequantMatrixMode` `Copy + Eq + Hash` for
+/// `QuantizationWorkspace` caching and deterministic wire F16 snapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParametricDequant {
+    /// Scales `dct_params[c][0]` (base AC weight; larger = finer low-freq AC) for `[X, Y, B]`.
+    pub base_milli: [u16; 3],
+    /// Scales `dct_params[c][1..=2]` (low-mid frequency rolloff slopes) for `[X, Y, B]`.
+    pub low_slope_milli: [u16; 3],
+    /// Scales `dct_params[c][3..]` (high-frequency / Nyquist rolloff slopes) for `[X, Y, B]`.
+    pub hi_slope_milli: [u16; 3],
+    /// Extra multiplier on `DCT8X8` Y base (`dct_params[1][0]`) to control 8x8 `Y_lp` / `blk8`.
+    pub dct8_y_base_milli: u16,
+}
+
+impl Default for ParametricDequant {
+    fn default() -> Self {
+        Self {
+            base_milli: [1000, 1000, 1000],
+            low_slope_milli: [1000, 1000, 1000],
+            hi_slope_milli: [1000, 1000, 1000],
+            dct8_y_base_milli: 1000,
+        }
+    }
+}
+
 /// All 17 parameter sets of I.2.4.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DequantMatrices {
@@ -1298,6 +1326,40 @@ impl DequantMatrices {
     /// (`1.00x`) while coarsening X and B chroma HF slopes (`1.35x`).
     pub fn chroma_steep_preset() -> Result<Self> {
         Self::scaled_hf_slope_preset([1.35, 1.00, 1.35])
+    }
+
+    /// Clean-room parametric I.2.4 preset scaling low-frequency base weights,
+    /// low-mid slopes, high-frequency slopes, and `DCT8X8` Y base, then
+    /// snapping every modified entry to exact wire F16.
+    pub fn parametric_preset(cfg: ParametricDequant) -> Result<Self> {
+        let mut entries = Vec::with_capacity(NUM_DEQUANT_MATRICES);
+        for index in 0..NUM_DEQUANT_MATRICES {
+            let mut p = default_params(index)?;
+            if matches!(index, 0 | 4 | 5 | 6 | 7 | 8 | 11) {
+                for c in 0..3 {
+                    if let Some(row) = p.dct_params.get_mut(c) {
+                        if let Some(base) = row.first_mut() {
+                            let mut scale =
+                                f64::from(cfg.base_milli.get(c).copied().unwrap_or(1000)) / 1000.0;
+                            if index == 0 && c == 1 {
+                                scale *= f64::from(cfg.dct8_y_base_milli) / 1000.0;
+                            }
+                            *base = (*base * scale).max(1.0);
+                        }
+                        let lo_scale =
+                            f64::from(cfg.low_slope_milli.get(c).copied().unwrap_or(1000)) / 1000.0;
+                        let hi_scale =
+                            f64::from(cfg.hi_slope_milli.get(c).copied().unwrap_or(1000)) / 1000.0;
+                        for (j, slope) in row.iter_mut().enumerate().skip(1) {
+                            *slope *= if j <= 2 { lo_scale } else { hi_scale };
+                        }
+                    }
+                }
+                p = p.quantize_to_wire_f16()?;
+            }
+            entries.push(p);
+        }
+        Ok(Self { entries })
     }
 
     fn scaled_hf_slope_preset(channel_scales: [f64; 3]) -> Result<Self> {

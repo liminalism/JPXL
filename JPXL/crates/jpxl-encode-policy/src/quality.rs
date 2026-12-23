@@ -399,7 +399,7 @@ impl QualityBudget {
                 exact_prices: 1,
                 structural_builds: 2,
                 policy_trials: 0,
-                reserve: 0.115,
+                reserve: 0.135,
                 reducer: None,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -408,7 +408,7 @@ impl QualityBudget {
                 exact_prices: 3,
                 structural_builds: 2,
                 policy_trials: BALANCED_DEFAULT_POLICY_TRIALS,
-                reserve: 0.105,
+                reserve: 0.130,
                 reducer: BALANCED_DEFAULT_REDUCER,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -1556,9 +1556,9 @@ impl Navigator<'_, '_, '_, '_, '_> {
     fn one_shot_band(&self) -> f64 {
         if self.threshold() >= 80.0 {
             let hi_cap = if self.request.rate_preset == RateSearchPreset::Fast {
-                4.5
+                5.0
             } else {
-                4.0
+                4.8
             };
             self.band().max(hi_cap)
         } else {
@@ -2590,6 +2590,41 @@ fn search_frame_perceptual_inner(
 ) -> Result<QualityOutcome> {
     let preset = request.rate_preset;
     let target_score = target.minimum_score;
+    // When scoring an RGBA frame over a checkerboard, visible distortion is
+    // attenuated by the alpha channel. Scale ONLY the initial-rung predictor's
+    // loss target by the frame's mean opacity so Probe 1 lands near `target_score`
+    // instead of overshooting by 6–10 points and spending 3–5 probes tightening
+    // down; canonical acceptance still checks `score >= target_score`.
+    let predictor_target_score = if let Some((alpha, extra)) = frame.extra_alpha() {
+        let bits = extra.bits_per_sample.clamp(1, 16);
+        let max_a = f64::from((1u32 << bits) - 1);
+        let stride = (alpha.len() / 65_536).max(1);
+        let mut sum = 0.0f64;
+        let mut cnt = 0u64;
+        for &a in alpha.iter().step_by(stride) {
+            sum += f64::from(a.max(0)).min(max_a) / max_a;
+            cnt += 1;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "subsampled pixel count <= 65536 fits f64 exactly"
+        )]
+        let mean_alpha = if cnt > 0 { sum / cnt as f64 } else { 1.0 };
+        if mean_alpha < 0.98 {
+            let alpha_scale = if extra.alpha_associated {
+                mean_alpha.clamp(0.25, 1.0)
+            } else {
+                mean_alpha.sqrt().clamp(0.65, 1.0)
+            };
+            let target_loss = (100.0 - target_score).max(0.5);
+            let opaque_loss = (target_loss / alpha_scale).min(80.0);
+            (100.0 - opaque_loss).clamp(20.0, target_score)
+        } else {
+            target_score
+        }
+    } else {
+        target_score
+    };
     let (enable_cfl, structure_tier, finalist_entropy) = planning_tiers(preset);
     let features = source_features(
         atlas,
@@ -2598,7 +2633,7 @@ fn search_frame_perceptual_inner(
         frame.is_grayscale(),
         frame.preanalysis(),
     );
-    let predicted = rung_for_scale(predicted_effective_scale(&features, target_score));
+    let predicted = rung_for_scale(predicted_effective_scale(&features, predictor_target_score));
 
     let mut trace: Vec<QualityProbe> = Vec::new();
 
@@ -2629,7 +2664,12 @@ fn search_frame_perceptual_inner(
     #[cfg(feature = "one-shot-controller")]
     let (predicted, prior_beta, confident_stop, use_surrogates) =
         match transform_features.as_ref().and_then(|tf| {
-            crate::quality_prediction::predict(&features, tf, target_score, budget.reserve)
+            crate::quality_prediction::predict(
+                &features,
+                tf,
+                predictor_target_score,
+                budget.reserve,
+            )
         }) {
             // Confident: the risk-adjusted candidate is the first fresh plan,
             // and (phase N3) a feasible landing inside the accept band ends

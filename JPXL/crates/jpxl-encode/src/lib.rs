@@ -589,8 +589,13 @@ fn encode_codestream_owned(image: Image, options: &EncodeOptions) -> Result<Vec<
     } else {
         let adaptive_flat = adaptive && has_flat_horizontal_runs(&planes, meta.width);
         let frame_pixels = u64::from(meta.width).saturating_mul(u64::from(meta.height));
-        let local_only_photo = adaptive && !adaptive_flat && frame_pixels >= 1_500_000;
-        let adaptive_fast_lz = adaptive_flat && meta.num_channels == 4;
+        let local_only_photo = adaptive
+            && ((!adaptive_flat && frame_pixels >= 400_000)
+                || (adaptive_flat
+                    && frame_pixels >= 800_000
+                    && (meta.num_channels == 1 || frame_pixels >= 1_200_000)));
+        let adaptive_fast_lz =
+            adaptive_flat && (meta.num_channels == 4 || frame_pixels >= 1_200_000);
         if let Some(rt) = rct_type {
             modular::apply_rct_type(&mut planes, rt)?;
         }
@@ -721,8 +726,12 @@ pub fn encode_codestream_with_plan_options(
     } else {
         let adaptive_flat = adaptive && has_flat_horizontal_runs(planes, width);
         let frame_pixels = u64::from(width).saturating_mul(u64::from(height));
-        let local_only_photo = adaptive && !adaptive_flat && frame_pixels >= 1_500_000;
-        let adaptive_fast_lz = adaptive_flat && planes.len() == 4;
+        let local_only_photo = adaptive
+            && ((!adaptive_flat && frame_pixels >= 400_000)
+                || (adaptive_flat
+                    && frame_pixels >= 800_000
+                    && (planes.len() == 1 || frame_pixels >= 1_200_000)));
+        let adaptive_fast_lz = adaptive_flat && (planes.len() == 4 || frame_pixels >= 1_200_000);
         ModularSource::direct_with_rct(
             width,
             height,

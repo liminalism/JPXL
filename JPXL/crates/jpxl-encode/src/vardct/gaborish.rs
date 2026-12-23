@@ -392,10 +392,10 @@ fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> [f64; 5] {
     x
 }
 
-/// Preconditions one plane with [`WienerKernel5x5`] (`mu = 0.065`, peak gain
-/// `<= 1.35x`) and clamps each sample to its local 3×3 `[min - margin,
-/// max + margin]` envelope (`margin = 0.18 * (max - min)`) so sharp step edges
-/// never pre-ring into flat backgrounds.
+/// Preconditions one plane with the exact 5×5 L2 inverse of `kernel`
+/// (`WienerKernel5x5::for_kernel(kernel, 0.0)`), without destructive local
+/// envelope clamping so decoder J.3 Gaborish reconstructs both smooth regions
+/// and sharp step edges / high-frequency detail cleanly across all bitrates.
 #[must_use]
 pub fn gaborish_precondition_plane(
     plane: &[f32],
@@ -422,7 +422,7 @@ pub fn gaborish_precondition_plane_with(
     if width == 0 || height == 0 || plane.len() < n {
         return plane.to_vec();
     }
-    let wiener = WienerKernel5x5::for_kernel(kernel, 0.065);
+    let wiener = WienerKernel5x5::for_kernel(kernel, 0.0);
     let mut out = vec![0.0f32; n];
     let has_interior = width >= 5 && height >= 5;
     let h00 = wiener.h00;
@@ -476,32 +476,12 @@ pub fn gaborish_precondition_plane_with(
                         rp2.get(x - 2..=x + 2),
                         dst.get_mut(x),
                     ) {
-                        let acc = h22 * (a0 + a4 + e0 + e4)
+                        *slot = h22 * (a0 + a4 + e0 + e4)
                             + h21 * (a1 + a3 + b0 + b4 + d0 + d4 + e1 + e3)
                             + h20 * (a2 + c0 + c4 + e2)
                             + h11 * (b1 + b3 + d1 + d3)
                             + h10 * (b2 + c1 + c3 + d2)
                             + h00 * c2;
-                        let min3 = b1
-                            .min(b2)
-                            .min(b3)
-                            .min(c1)
-                            .min(c2)
-                            .min(c3)
-                            .min(d1)
-                            .min(d2)
-                            .min(d3);
-                        let max3 = b1
-                            .max(b2)
-                            .max(b3)
-                            .max(c1)
-                            .max(c2)
-                            .max(c3)
-                            .max(d1)
-                            .max(d2)
-                            .max(d3);
-                        let margin = 0.18 * (max3 - min3);
-                        *slot = acc.clamp(min3 - margin, max3 + margin);
                     }
                 }
             }
@@ -512,8 +492,6 @@ pub fn gaborish_precondition_plane_with(
                 }
                 let xi = i32::try_from(x).unwrap_or(i32::MAX);
                 let mut acc = 0.0f32;
-                let mut min3 = f32::INFINITY;
-                let mut max3 = f32::NEG_INFINITY;
                 for dy in -2i32..=2 {
                     let sy = mirror1d(yi.saturating_add(dy), height);
                     let row_base = sy.saturating_mul(width);
@@ -524,14 +502,9 @@ pub fn gaborish_precondition_plane_with(
                             .copied()
                             .unwrap_or(0.0);
                         acc += wiener.weight_at(dx, dy) * s;
-                        if (-1..=1).contains(&dx) && (-1..=1).contains(&dy) {
-                            min3 = min3.min(s);
-                            max3 = max3.max(s);
-                        }
                     }
                 }
-                let margin = 0.18 * (max3 - min3);
-                *slot = acc.clamp(min3 - margin, max3 + margin);
+                *slot = acc;
             }
         }
     };
@@ -742,22 +715,45 @@ mod tests {
             "worst-case frequency gain {max_gain:.4} must stay <= 1.35x"
         );
 
-        // Step-edge test: flat background on x < 16 (`0.2`), step on x >= 16 (`0.9`).
-        // Halo at distance >= 2 px from the step edge (`x <= 14`) must be 0!
+        // Step-edge roundtrip: decoder forward(precondition(step)) must recover
+        // the step edge cleanly (unlike over-regularized mu=0.065 + 0.18 clamp
+        // which permanently blurred edges).
         let width = 32usize;
         let height = 16usize;
         let step: Vec<f32> = (0..width * height)
             .map(|i| if (i % width) < 16 { 0.2 } else { 0.9 })
             .collect();
         let pre = gaborish_precondition_plane(&step, width, height, k);
-        for y in 0..height {
-            for x in 0..=14 {
-                let v = pre[y * width + x];
-                assert!(
-                    (v - 0.2).abs() < 1e-6,
-                    "flat-side pixel ({x}, {y}) = {v} has halo >= 2 px from step edge"
-                );
-            }
-        }
+        let rec = gaborish_forward(&pre, width, height, k);
+        let max_err = step
+            .iter()
+            .zip(rec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 0.025,
+            "step-edge roundtrip peak error {max_err:.4} too large"
+        );
+        // Nyquist checkerboard roundtrip must preserve > 85% of amplitude.
+        let check: Vec<f32> = (0..width * height)
+            .map(|i| {
+                if ((i % width) + (i / width)).is_multiple_of(2) {
+                    0.8
+                } else {
+                    0.2
+                }
+            })
+            .collect();
+        let pre_c = gaborish_precondition_plane(&check, width, height, k);
+        let rec_c = gaborish_forward(&pre_c, width, height, k);
+        let check_err = check
+            .iter()
+            .zip(rec_c.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            check_err < 0.06,
+            "checkerboard roundtrip peak error {check_err:.4} too large"
+        );
     }
 }

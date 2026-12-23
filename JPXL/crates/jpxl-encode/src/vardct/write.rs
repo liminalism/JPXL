@@ -765,15 +765,19 @@ fn write_lf_global(
         write_modular_stream(w, &[])?;
     } else if geometry.width() <= geometry.group_dim() && geometry.height() <= geometry.group_dim()
     {
-        let channels: Vec<OutChannel<'_>> = extra_planes
-            .iter()
-            .map(|samples| OutChannel {
-                width: geometry.width(),
-                height: geometry.height(),
-                samples,
-            })
-            .collect();
-        write_modular_stream(w, &channels)?;
+        if let Some(slice) = ext
+            .and_then(|e| e.extra_cache.as_deref())
+            .and_then(|c| c.global.as_ref())
+        {
+            w.write_raw_bitstream(&slice.bytes, slice.bit_len)?;
+        } else {
+            let channels: Vec<(&[i32], u32, u32)> = extra_planes
+                .iter()
+                .map(|samples| (samples.as_slice(), geometry.width(), geometry.height()))
+                .collect();
+            let (bytes, bit_len) = crate::modular::encode_extra_channels_modular_rect(&channels)?;
+            w.write_raw_bitstream(&bytes, bit_len)?;
+        }
     } else {
         features::write_empty_global_modular_header(w)?;
     }
@@ -1234,6 +1238,76 @@ pub fn pass_slice_for(plan: &EmissionPlan, pass: u32) -> PassSlice {
     }
 }
 
+/// Pre-encodes all extra-channel Modular sections (`GlobalModular` for
+/// single-group frames, or per-`PassGroup` tiles in parallel for multi-group
+/// frames) so rate/quality probes never re-encode invariant extra channels.
+pub fn preencode_extra_channels(
+    geometry: &VardctGeometry,
+    extra_planes: &[Vec<i32>],
+    executor: &crate::EncodeExecutor,
+) -> Result<crate::vardct::plan::PreEncodedExtraChannels> {
+    use crate::vardct::plan::{EncodedBitSlice, PreEncodedExtraChannels};
+
+    if extra_planes.is_empty() {
+        return Ok(PreEncodedExtraChannels {
+            global: None,
+            groups: Vec::new(),
+            total_bits: 0,
+        });
+    }
+    if geometry.width() <= geometry.group_dim() && geometry.height() <= geometry.group_dim() {
+        let channels: Vec<(&[i32], u32, u32)> = extra_planes
+            .iter()
+            .map(|samples| (samples.as_slice(), geometry.width(), geometry.height()))
+            .collect();
+        let (bytes, bit_len) = crate::modular::encode_extra_channels_modular_rect(&channels)?;
+        return Ok(PreEncodedExtraChannels {
+            global: Some(EncodedBitSlice { bytes, bit_len }),
+            groups: Vec::new(),
+            total_bits: bit_len,
+        });
+    }
+    let n_groups = usize::try_from(geometry.num_groups()).unwrap_or(0);
+    let fw = geometry.width() as usize;
+    let groups = executor.map_ordered(n_groups, |group_idx| {
+        let rect = geometry
+            .group_rect(group_idx as u64)
+            .ok_or_else(|| EncodeError::unsupported("a group index past the grid", "G.4.2"))?;
+        let rw = rect.width as usize;
+        let rh = rect.height as usize;
+        let mut sub_planes: Vec<Vec<i32>> = Vec::with_capacity(extra_planes.len());
+        for full in extra_planes {
+            let mut sub = vec![0i32; rw.saturating_mul(rh)];
+            for ry in 0..rh {
+                let src_start = (rect.y0 as usize + ry)
+                    .saturating_mul(fw)
+                    .saturating_add(rect.x0 as usize);
+                if let (Some(dst), Some(src)) = (
+                    sub.get_mut(ry * rw..(ry + 1) * rw),
+                    full.get(src_start..src_start + rw),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            sub_planes.push(sub);
+        }
+        let channels: Vec<(&[i32], u32, u32)> = sub_planes
+            .iter()
+            .map(|samples| (samples.as_slice(), rect.width, rect.height))
+            .collect();
+        let (bytes, bit_len) = crate::modular::encode_extra_channels_modular_rect(&channels)?;
+        Ok::<EncodedBitSlice, EncodeError>(EncodedBitSlice { bytes, bit_len })
+    })?;
+    let total_bits = groups
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.bit_len));
+    Ok(PreEncodedExtraChannels {
+        global: None,
+        groups,
+        total_bits,
+    })
+}
+
 /// Writes G.4.2 Modular group extra-channel rectangles for `(pass, group)`.
 fn write_pass_group_extra_channels(
     plan: &EmissionPlan,
@@ -1255,6 +1329,14 @@ fn write_pass_group_extra_channels(
         || pass + 1 != plan.spatial.frame.num_passes
     {
         return write_modular_stream(w, &[]);
+    }
+    if let Some(slice) = ext
+        .extra_cache
+        .as_deref()
+        .and_then(|c| usize::try_from(group).ok().and_then(|g| c.groups.get(g)))
+    {
+        w.write_raw_bitstream(&slice.bytes, slice.bit_len)?;
+        return Ok(());
     }
     let rect = geometry
         .group_rect(group)
@@ -1278,15 +1360,13 @@ fn write_pass_group_extra_channels(
         }
         sub_planes.push(sub);
     }
-    let channels: Vec<OutChannel<'_>> = sub_planes
+    let channels: Vec<(&[i32], u32, u32)> = sub_planes
         .iter()
-        .map(|samples| OutChannel {
-            width: rect.width,
-            height: rect.height,
-            samples,
-        })
+        .map(|samples| (samples.as_slice(), rect.width, rect.height))
         .collect();
-    write_modular_stream(w, &channels)
+    let (bytes, bit_len) = crate::modular::encode_extra_channels_modular_rect(&channels)?;
+    w.write_raw_bitstream(&bytes, bit_len)?;
+    Ok(())
 }
 
 #[cfg(not(feature = "hf-token-tape"))]

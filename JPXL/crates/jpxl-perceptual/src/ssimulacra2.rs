@@ -451,6 +451,27 @@ impl Ssimulacra2 {
         lut: &[f32; 256],
         executor: &dyn BandExecutor,
     ) -> Result<StreamedScale0Output, MetricError> {
+        match self.score_streamed_srgb8_scale0_with_floor(reference, rgb, lut, None, executor)? {
+            Some(out) => Ok(out),
+            None => Err(MetricError::ZeroDimension),
+        }
+    }
+
+    /// As [`Self::score_streamed_srgb8_scale0`], but when `certified_floor` is
+    /// `Some(floor)` (`floor > 0.0`), checks the certified Scale-0 partial
+    /// upper bound after each batch (using fixed full-frame `W * H`) and
+    /// aborts early with `Ok(None)` as soon as `upper_bound < floor - 1e-6`.
+    /// When the candidate meets `floor`, every batch completes identically and
+    /// the returned [`StreamedScale0Output`] is bit-identical.
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn score_streamed_srgb8_scale0_with_floor(
+        &mut self,
+        reference: &PrecomputedReference,
+        rgb: &[u8],
+        lut: &[f32; 256],
+        certified_floor: Option<f64>,
+        executor: &dyn BandExecutor,
+    ) -> Result<Option<StreamedScale0Output>, MetricError> {
         let Some(scale0) = reference.scales().first() else {
             return Err(MetricError::ZeroDimension);
         };
@@ -472,7 +493,9 @@ impl Ssimulacra2 {
         let compact = reference.compact_scale0();
         let stream_ref = &mut self.stream;
 
+        let check_floor = certified_floor.filter(|&f| f > 0.0);
         let band_rows = crate::bands::BAND_ROWS;
+        let min_check_y = band_rows.saturating_mul(4);
         let mut y0 = 0usize;
         while y0 < h0 {
             let rows = h0.saturating_sub(y0).min(band_rows);
@@ -495,6 +518,20 @@ impl Ssimulacra2 {
                 stream_ref, scale0, compact, batch_rgb, lut, s1_slice, executor,
             );
             y0 = y0.saturating_add(rows);
+            if let Some(floor) = check_floor
+                && y0 >= min_check_y
+                && y0 < h0
+            {
+                let partial = ScaleTerms {
+                    width: u32::try_from(w0).unwrap_or(u32::MAX),
+                    height: u32::try_from(h0).unwrap_or(u32::MAX),
+                    channels: scorer.partial_channel_terms(),
+                };
+                let partial_err = weighted_error(&[partial]);
+                if remap(partial_err.min(80.0)) < floor - 1e-6 {
+                    return Ok(None);
+                }
+            }
         }
 
         let channels = scorer.finish(&mut self.stream, scale0, compact.is_some(), executor);
@@ -503,7 +540,7 @@ impl Ssimulacra2 {
             height: u32::try_from(h0).unwrap_or(u32::MAX),
             channels,
         };
-        Ok((s0_terms, scale1_rgb))
+        Ok(Some((s0_terms, scale1_rgb)))
     }
 
     /// Completes scales 1..N after [`Self::score_streamed_scale0`].

@@ -1807,3 +1807,79 @@ fn wave8_vardct_rgba8_and_rgba16_multigroup_oracles_agree() {
         }
     }
 }
+
+#[test]
+fn vardct_rgba16_transparent_bpp_succeeds_with_exact_endpoints() {
+    let (w, h) = (300u32, 260u32);
+    let mut rgba16 = Vec::with_capacity((w * h * 4) as usize);
+    let mut orig_alpha = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            // Left third: transparent (alpha == 0) with high-frequency garbage RGB.
+            // Middle third: noisy 16-bit semi-transparent alpha gradient.
+            // Right third: opaque (alpha == 65535).
+            let hash = x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519);
+            let (r, g, b, a) = if x < w / 3 {
+                (
+                    (hash & 0xFFFF) as u16,
+                    ((hash >> 8) & 0xFFFF) as u16,
+                    ((hash >> 16) & 0xFFFF) as u16,
+                    0u16,
+                )
+            } else if x >= (2 * w) / 3 {
+                (
+                    ((x * 218) & 0xFFFF) as u16,
+                    ((y * 252) & 0xFFFF) as u16,
+                    32768u16,
+                    65535u16,
+                )
+            } else {
+                let a_mid = (((x - w / 3) * 600 + (hash & 0x3FF)).clamp(1, 65534)) as u16;
+                (40000u16, 20000u16, 10000u16, a_mid)
+            };
+            rgba16.extend_from_slice(&[r, g, b, a]);
+            orig_alpha.push(i32::from(a));
+        }
+    }
+    let target = RateTarget::BitsPerPixel(1.0);
+    let req = EncodeRequest::for_target(target);
+    let outcome =
+        jpxl_encode_policy::encode_rgba16_to_target(w, h, &rgba16, 16, false, &req, target)
+            .expect("rgba16 --bpp 1.0 must succeed via upgraded/closed-loop alpha");
+    assert!(
+        outcome.codestream.len() as u64 <= target.bytes_for(w, h),
+        "stream {} exceeded target {}",
+        outcome.codestream.len(),
+        target.bytes_for(w, h)
+    );
+    let dec = decode(&outcome.codestream, &Limits::default()).expect("jpxl-decode rgba16 bpp");
+    assert_eq!(dec.planes.len(), 4);
+    for (i, (&orig, &got)) in orig_alpha
+        .iter()
+        .zip(dec.planes[3].samples.iter())
+        .enumerate()
+    {
+        if orig == 0 {
+            assert_eq!(got, 0, "transparent endpoint 0 must stay exact at px {i}");
+        } else if orig == 65535 {
+            assert_eq!(
+                got, 65535,
+                "opaque endpoint 65535 must stay exact at px {i}"
+            );
+        }
+    }
+
+    // Verify P1 impossible-budget contract is preserved cleanly.
+    let impossible = RateTarget::Bytes(16);
+    let req_imp = EncodeRequest::for_target(impossible);
+    let err =
+        jpxl_encode_policy::encode_rgba16_to_target(w, h, &rgba16, 16, false, &req_imp, impossible)
+            .expect_err("16-byte budget must remain unreachable");
+    assert!(
+        matches!(
+            err,
+            jpxl_encode_policy::PolicyError::TargetUnreachable { .. }
+        ),
+        "expected TargetUnreachable, got {err:?}"
+    );
+}

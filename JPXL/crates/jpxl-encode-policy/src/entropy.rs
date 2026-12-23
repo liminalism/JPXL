@@ -57,11 +57,15 @@ const CANDIDATE_CONFIGS: &[(u32, u32, u32)] = &[
     (4, 2, 0),
     (0, 0, 0),
     (1, 0, 0),
+    (1, 0, 1),
+    (2, 0, 0),
     (2, 0, 1),
     (2, 1, 0),
+    (3, 0, 0),
     (3, 1, 0),
     (3, 1, 1),
     (3, 2, 0),
+    (4, 0, 0),
     (4, 1, 0),
     (4, 1, 1),
     (4, 2, 1),
@@ -629,6 +633,13 @@ fn used_shape_classes(spatial: &SpatialPlan) -> std::collections::BTreeSet<usize
         .collect()
 }
 
+/// Trims unused shape classes from the default I.2.2 block-context map before
+/// the first census (zero extra walk).
+pub(crate) fn propose_trimmed_map_for_spatial(spatial: &SpatialPlan) -> HfBlockContextPlan {
+    let used_shapes = used_shape_classes(spatial);
+    propose_trimmed_map(&used_shapes)
+}
+
 /// Custom map with empty thresholds: keep the default labels of every used
 /// shape class and collapse the rest onto context 0, then densify. When the
 /// frame only exercises a few Order IDs this drops `nb_block_ctx` well below
@@ -674,9 +685,10 @@ fn densify_inplace(map: &mut [u8]) {
 }
 
 /// Caps multi-preset proposals: each preset multiplies the pre-context
-/// count and the HF histogram bundle. Two is enough to prove the wire
-/// path; more is a later density search.
-const MAX_HF_PRESETS: u32 = 2;
+/// count and the HF histogram bundle. Phase 2C raises this from 2 to 4 on
+/// multi-group frames whose group-mass variance justifies finer histogram
+/// specialization.
+const MAX_HF_PRESETS: u32 = 4;
 
 /// Proposes an I.2.6 multi-preset assignment from per-group coefficient
 /// mass fingerprints.
@@ -701,32 +713,64 @@ pub(crate) fn propose_presets(
     let min = scores.iter().copied().min().unwrap_or(0);
     let max = scores.iter().copied().max().unwrap_or(0);
     // A flat score field means every group looks the same to the fingerprint;
-    // splitting only pays the second histogram bank.
-    if max == min {
+    // splitting only pays the extra histogram bank.
+    if max == min || max <= min.saturating_add(min / 4) {
         return None;
     }
-    let mid = min.saturating_add(max.saturating_sub(min) / 2);
-    let mut assignment = Vec::with_capacity(num_groups);
-    let mut saw_lo = false;
-    let mut saw_hi = false;
-    for &score in &scores {
-        if score <= mid {
-            assignment.push(PresetId::new(0));
-            saw_lo = true;
-        } else {
-            assignment.push(PresetId::new(1));
-            saw_hi = true;
+    let target_k: usize = if num_groups >= 12 && max >= min.saturating_mul(3) {
+        4
+    } else if num_groups >= 6 && max >= min.saturating_mul(2) {
+        3
+    } else {
+        2
+    }
+    .min(usize::try_from(MAX_HF_PRESETS).unwrap_or(4))
+    .min(num_groups);
+
+    // Compute quantile cutpoints on the sorted scores so each preset receives
+    // roughly balanced group mass rather than starving a bucket on outliers.
+    let mut sorted = scores.clone();
+    sorted.sort_unstable();
+    let mut cuts = Vec::with_capacity(target_k.saturating_sub(1));
+    for b in 1..target_k {
+        let idx = (b * sorted.len()) / target_k;
+        if let Some(&cut) = sorted.get(idx) {
+            cuts.push(cut);
         }
     }
-    if !(saw_lo && saw_hi) {
+    cuts.dedup();
+    if cuts.is_empty() {
         return None;
     }
-    // I.2.6: num_hf_presets ≤ num_groups (field width is ceil(log2(num_groups))).
-    let num = MAX_HF_PRESETS.min(u32::try_from(num_groups).unwrap_or(1));
-    if num < 2 {
+    let mut assignment = Vec::with_capacity(num_groups);
+    let mut used_buckets = [false; 4];
+    for &score in &scores {
+        let bucket = cuts.iter().take_while(|&&c| score > c).count().min(3);
+        if let Some(slot) = used_buckets.get_mut(bucket) {
+            *slot = true;
+        }
+        assignment.push(PresetId::new(u32::try_from(bucket).unwrap_or(0)));
+    }
+    // Densify preset IDs in case duplicate cutpoints left an empty bucket.
+    let mut remap = [0u32; 4];
+    let mut next_id = 0u32;
+    for (i, &used) in used_buckets.iter().enumerate() {
+        if used {
+            if let Some(slot) = remap.get_mut(i) {
+                *slot = next_id;
+            }
+            next_id += 1;
+        }
+    }
+    if next_id < 2 {
         return None;
     }
-    Some((num, assignment))
+    for slot in &mut assignment {
+        let old = usize::try_from(slot.get()).unwrap_or(0);
+        let dense = remap.get(old).copied().unwrap_or(0);
+        *slot = PresetId::new(dense);
+    }
+    Some((next_id, assignment))
 }
 
 /// A cheap per-group fingerprint: total absolute HF coefficient mass.
@@ -833,7 +877,7 @@ fn propose_qf_thresholds(spatial: &SpatialPlan) -> Vec<u32> {
 /// census with at least one counted event cannot produce.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn train(census: &CensusSink) -> PlanResult<TrainedModel> {
-    train_with_configs(census, CANDIDATE_CONFIGS, None)
+    train_with_configs(census, CANDIDATE_CONFIGS, None, false)
 }
 
 /// [`train`] with the per-context and initial-edge cost evaluations spread
@@ -844,7 +888,7 @@ pub(crate) fn train_with_executor(
     census: &CensusSink,
     executor: Option<&jpxl_encode::EncodeExecutor>,
 ) -> PlanResult<TrainedModel> {
-    train_with_configs(census, CANDIDATE_CONFIGS, executor)
+    train_with_configs(census, CANDIDATE_CONFIGS, executor, false)
 }
 
 /// Trains the deterministic cluster map with only the legacy hybrid-uint
@@ -855,20 +899,21 @@ pub(crate) fn train_fast_with_executor(
     census: &CensusSink,
     executor: Option<&jpxl_encode::EncodeExecutor>,
 ) -> PlanResult<TrainedModel> {
-    train_with_configs(census, FAST_CANDIDATE_CONFIGS, executor)
+    train_with_configs(census, FAST_CANDIDATE_CONFIGS, executor, false)
 }
 
 /// Trains with the legacy configuration plus the cheapest alternative under
-/// one frame-wide census ranking. The ranking evaluates all configurations
-/// once over aggregate raw-value statistics; the expensive per-context and
-/// merge-loop work sees at most two configurations.
+/// one frame-wide census ranking during merging, then polishes each surviving
+/// final cluster across all [`CANDIDATE_CONFIGS`] (`< 0.5 ms` total over the
+/// compact final cluster set) so sparse zero-run and large-magnitude clusters
+/// each get their exact optimal HybridUint split.
 #[cfg(feature = "g5-bounded-entropy")]
 pub(crate) fn train_bounded_with_executor(
     census: &CensusSink,
     executor: Option<&jpxl_encode::EncodeExecutor>,
 ) -> PlanResult<TrainedModel> {
     let candidates = bounded_candidate_configs(census);
-    train_with_configs(census, &candidates, executor)
+    train_with_configs(census, &candidates, executor, true)
 }
 
 #[cfg(feature = "g5-bounded-entropy")]
@@ -1007,6 +1052,7 @@ fn train_with_configs(
     census: &CensusSink,
     candidates: &[(u32, u32, u32)],
     executor: Option<&jpxl_encode::EncodeExecutor>,
+    polish_final_configs: bool,
 ) -> PlanResult<TrainedModel> {
     // Step 1: live pre-contexts, one cluster each. The per-context
     // configuration search is independent per context, so it runs as an
@@ -1375,21 +1421,60 @@ fn train_with_configs(
                             *slot = Some(number);
                         }
                         let cluster = clusters.get(*cluster_index);
-                        let config = cluster.map_or((4, 2, 0), |c| c.config);
-                        let histogram =
-                            match cluster.and_then(|c| c.cached.as_ref()).and_then(|cached| {
-                                candidates
-                                    .iter()
-                                    .position(|&cand| cand == config)
-                                    .and_then(|idx| cached.get(idx))
-                            }) {
-                                Some(cached) => histogram_from_cached(cached)?,
-                                None => {
-                                    let values =
-                                        cluster.map(|c| c.values.as_slice()).unwrap_or(&[(0, 1)]);
-                                    token_histogram(values, config)?
+                        let (config, histogram) = if polish_final_configs
+                            && let Some(c) = cluster
+                            && !c.contexts.is_empty()
+                        {
+                            let mut dense = [0u64; 2048];
+                            let mut overflow = std::collections::BTreeMap::<u32, u64>::new();
+                            for &ctx in &c.contexts {
+                                if let Some(h) =
+                                    census.histogram(jpxl_encode::vardct::ids::PreContextId::new(
+                                        u32::try_from(ctx).unwrap_or(u32::MAX),
+                                    ))
+                                {
+                                    for (v, cnt) in h.iter() {
+                                        if let Ok(idx) = usize::try_from(v)
+                                            && let Some(slot) = dense.get_mut(idx)
+                                        {
+                                            *slot = slot.saturating_add(u64::from(cnt));
+                                        } else {
+                                            let slot = overflow.entry(v).or_default();
+                                            *slot = slot.saturating_add(u64::from(cnt));
+                                        }
+                                    }
                                 }
-                            };
+                            }
+                            let mut raw = Vec::with_capacity(128 + overflow.len());
+                            for (idx, &cnt) in dense.iter().enumerate() {
+                                if cnt != 0
+                                    && let Ok(v) = u32::try_from(idx)
+                                {
+                                    raw.push((v, cnt));
+                                }
+                            }
+                            raw.extend(overflow);
+                            let (_, best_cfg) = best_config_with(&raw, CANDIDATE_CONFIGS);
+                            (best_cfg, token_histogram(&raw, best_cfg)?)
+                        } else {
+                            let config = cluster.map_or((4, 2, 0), |c| c.config);
+                            let histogram =
+                                match cluster.and_then(|c| c.cached.as_ref()).and_then(|cached| {
+                                    candidates
+                                        .iter()
+                                        .position(|&cand| cand == config)
+                                        .and_then(|idx| cached.get(idx))
+                                }) {
+                                    Some(cached) => histogram_from_cached(cached)?,
+                                    None => {
+                                        let values = cluster
+                                            .map(|c| c.values.as_slice())
+                                            .unwrap_or(&[(0, 1)]);
+                                        token_histogram(values, config)?
+                                    }
+                                };
+                            (config, histogram)
+                        };
                         histograms.push(histogram);
                         #[allow(
                             clippy::cast_possible_truncation,
@@ -1766,8 +1851,8 @@ mod tests {
             .flat_map(|a| (a + 1..25).map(move |b| [(value(a), 800), (value(b), 800)]))
             .collect();
         let refs: Vec<_> = populations.iter().map(<[_; 2]>::as_slice).collect();
-        let model =
-            train_with_configs(&census_with(&refs), FAST_CANDIDATE_CONFIGS, None).expect("trains");
+        let model = train_with_configs(&census_with(&refs), FAST_CANDIDATE_CONFIGS, None, false)
+            .expect("trains");
         assert_eq!(model.histograms.len(), MAX_CLUSTERS);
         let mut seen = std::collections::BTreeMap::new();
         let mut folds = Vec::new();

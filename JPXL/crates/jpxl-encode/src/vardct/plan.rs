@@ -1103,6 +1103,37 @@ pub struct ExtraChannelDecision {
     pub alpha_associated: bool,
 }
 
+/// One pre-encoded LSB-first Modular sub-bitstream slice (unaligned bit length).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedBitSlice {
+    /// Bit-packed bytes (length `>= ceil(bit_len / 8)`).
+    pub bytes: Vec<u8>,
+    /// Exact number of valid bits in `bytes`.
+    pub bit_len: u64,
+}
+
+/// Pre-encoded extra-channel Modular sub-bitstreams invariant across VarDCT
+/// quantizer probes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreEncodedExtraChannels {
+    /// Encoded `GlobalModular` extra-channel sub-bitstream (for frames with
+    /// `width <= group_dim && height <= group_dim`).
+    pub global: Option<EncodedBitSlice>,
+    /// Encoded `PassGroup` extra-channel sub-bitstreams, one per group (for
+    /// multi-group frames).
+    pub groups: Vec<EncodedBitSlice>,
+    /// Total encoded bits across all sections.
+    pub total_bits: u64,
+}
+
+impl PreEncodedExtraChannels {
+    /// Approximate byte footprint (`ceil(total_bits / 8)`).
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bits.div_ceil(8)
+    }
+}
+
 /// Optional Annex F/G/K/D.3.6 normative frame features attached to a VarDCT plan.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrameExtensions {
@@ -1117,6 +1148,9 @@ pub struct FrameExtensions {
     pub extra_channels: Vec<ExtraChannelDecision>,
     /// Stored extra-channel integer planes (`geometry.width() * geometry.height()` each).
     pub extra_planes: Vec<Vec<i32>>,
+    /// Pre-encoded Modular sub-bitstreams for `extra_planes` (reused across
+    /// rate/quality probes so extra channels are encoded once per frame).
+    pub extra_cache: Option<std::sync::Arc<PreEncodedExtraChannels>>,
     /// §K.3 `PatchReference` atlases emitted as preceding `kReferenceOnly` Modular frames.
     pub patch_references: Vec<jpxl_core::patches::PatchReference>,
     /// §K.3.1 `PatchEntry` placements on the upsampled frame.

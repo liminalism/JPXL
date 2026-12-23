@@ -583,6 +583,358 @@ impl HfQuantizer {
         best_drop
     }
 
+    /// Phase 2B exact reverse-scan Markovian `(k, rem_nz)` §I.4 cascade trellis
+    /// DP: jointly optimizes EOB truncation, interior `±1 -> 0` zeroing,
+    /// `|q| -> |q|-1` HybridUint bucket decrements, and the exact
+    /// `ZeroDensityContext(rem_nz, k)` cascade across earlier coefficients in
+    /// one L1-resident stack pass.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::indexing_slicing,
+        reason = "fixed-width 8-state DP over bounded scan slice with explicit length guards; slot indices fit in u8"
+    )]
+    pub(crate) fn trellis_zero_density_cascade(
+        &self,
+        channel: usize,
+        quant: &mut [i32],
+        order: &[u32],
+        num_blocks: usize,
+        mut target_at: impl FnMut(usize) -> f32,
+        mut on_change: impl FnMut(usize, i32),
+    ) -> usize {
+        let Some(rd) = &self.rd else {
+            return 0;
+        };
+        let Some(weights) = rd.get(channel) else {
+            return 0;
+        };
+        let size = order.len().min(quant.len());
+        if num_blocks >= size {
+            return 0;
+        }
+        // Locate last non-zero scan position.
+        let mut last_pos = None;
+        for pos in (num_blocks..size).rev() {
+            let cell = order[pos] as usize;
+            if cell < quant.len() && quant[cell] != 0 {
+                last_pos = Some(pos);
+                break;
+            }
+        }
+        let Some(last_pos) = last_pos else {
+            return 0;
+        };
+        let active_len = last_pos + 1 - num_blocks;
+        let nb = num_blocks.max(1);
+        let ac_slots = size - num_blocks;
+
+        // Compact L1-resident bit-cost LUT (128 bytes = 2 cache lines) in
+        // 1/16-bit units for `(b_zero, b_nz) = (-log2(1 - p), -log2(p))` at
+        // quantized density bin `idx in 0..64` (`p = (idx + 0.5) / 64`,
+        // clamped to `[0.015, 0.94]`), calibrated to ISO §I.4
+        // `ZeroDensityContext(rem_nz, k)` with zero transcendental calls inside
+        // the inner DP loop.
+        const ZERO_NZ_LUT_16: [(u8, u8); 64] = [
+            (0, 97),
+            (1, 86),
+            (1, 75),
+            (2, 68),
+            (2, 62),
+            (2, 57),
+            (3, 53),
+            (3, 50),
+            (3, 47),
+            (4, 44),
+            (4, 42),
+            (5, 40),
+            (5, 38),
+            (5, 36),
+            (6, 34),
+            (6, 33),
+            (7, 31),
+            (7, 30),
+            (8, 29),
+            (8, 27),
+            (9, 26),
+            (9, 25),
+            (10, 24),
+            (10, 23),
+            (11, 22),
+            (12, 21),
+            (12, 20),
+            (13, 19),
+            (14, 19),
+            (14, 18),
+            (15, 17),
+            (16, 16),
+            (16, 16),
+            (17, 15),
+            (18, 14),
+            (19, 14),
+            (19, 13),
+            (20, 12),
+            (21, 12),
+            (22, 11),
+            (23, 10),
+            (24, 10),
+            (25, 9),
+            (26, 9),
+            (27, 8),
+            (29, 8),
+            (30, 7),
+            (31, 7),
+            (33, 6),
+            (34, 6),
+            (36, 5),
+            (38, 5),
+            (40, 5),
+            (42, 4),
+            (44, 4),
+            (47, 3),
+            (50, 3),
+            (53, 3),
+            (57, 2),
+            (62, 2),
+            (65, 2),
+            (65, 2),
+            (65, 2),
+            (65, 2),
+        ];
+        #[inline]
+        fn zero_and_nz_base_bits(
+            rem_nz: usize,
+            pos: usize,
+            ac_slots: usize,
+            nb: usize,
+        ) -> (f32, f32) {
+            let rem_slots = ac_slots.saturating_sub(pos).max(1);
+            let nz_per_blk = rem_nz.div_ceil(nb).min(63);
+            let slots_per_blk = rem_slots.div_ceil(nb).max(1);
+            let idx = ((nz_per_blk * 64) / slots_per_blk).min(63);
+            let (z16, n16) = ZERO_NZ_LUT_16[idx];
+            (f32::from(z16) * (1.0 / 16.0), f32::from(n16) * (1.0 / 16.0))
+        }
+        #[inline]
+        fn mag_bits(abs_q: u32) -> f32 {
+            match abs_q {
+                0 => 0.0,
+                1 => 1.75,
+                2 => 3.20,
+                3 => 4.20,
+                4 => 5.05,
+                5..=7 => 5.95,
+                _ => {
+                    let bits = 31 - abs_q.leading_zeros();
+                    2.0 + 2.0 * (bits as f32)
+                }
+            }
+        }
+        #[inline]
+        fn nnz_header_bits(total_nz: usize, nb: usize) -> f32 {
+            if total_nz == 0 {
+                1.25
+            } else {
+                let per_blk = total_nz.div_ceil(nb).max(1) as u32;
+                let log_approx = (31 - per_blk.leading_zeros()) as f32;
+                2.25 + 1.45 * (log_approx + 0.5)
+            }
+        }
+
+        // State window: slots `0..7` encode `d = 0..6` interior drops from
+        // original `suffix_nz`, and slot `7` encodes exact EOB (`rem_nz == 0`).
+        const NUM_SLOTS: usize = 8;
+        const EOB_SLOT: usize = 7;
+        const MAX_DROPS: usize = 7; // d in 0..=6
+        const INF: f32 = 1.0e30;
+
+        // Backtrack tape: packed `(action << 3) | next_slot`
+        // action: 0 = set 0, 1 = keep q0, 2 = decrement |q0|-1.
+        let mut stack_bt = [0u8; DCT8X8_CELLS * NUM_SLOTS];
+        let mut heap_bt: Vec<u8> = Vec::new();
+        let bt: &mut [u8] = if active_len <= DCT8X8_CELLS {
+            &mut stack_bt[..active_len * NUM_SLOTS]
+        } else {
+            heap_bt.resize(active_len * NUM_SLOTS, 0);
+            &mut heap_bt
+        };
+
+        let mut dp_next = [INF; NUM_SLOTS];
+        dp_next[0] = 0.0;
+        dp_next[EOB_SLOT] = 0.0;
+        let mut orig_nz_after = 0usize;
+
+        for t in (0..active_len).rev() {
+            let pos = num_blocks + t;
+            let k_ac = t;
+            let cell = order[pos] as usize;
+            let q0 = quant[cell];
+            let mut dp_cur = [INF; NUM_SLOTS];
+            let bt_row = &mut bt[t * NUM_SLOTS..(t + 1) * NUM_SLOTS];
+
+            if q0 == 0 {
+                // Originally zero: stays 0; EOB pays 0 bits, active states pay
+                // `zero_bits(r, pos)` (capturing the exact ZeroDensityContext cascade!).
+                dp_cur[EOB_SLOT] = dp_next[EOB_SLOT];
+                bt_row[EOB_SLOT] = EOB_SLOT as u8;
+                for d in 0..MAX_DROPS {
+                    if d > orig_nz_after || dp_next[d] >= INF * 0.5 {
+                        continue;
+                    }
+                    let r = orig_nz_after - d;
+                    let z_bits = if r == 0 {
+                        0.0
+                    } else {
+                        zero_and_nz_base_bits(r, k_ac, ac_slots, nb).0
+                    };
+                    dp_cur[d] = dp_next[d] + z_bits;
+                    bt_row[d] = d as u8; // action = 0, next_slot = d
+                }
+            } else {
+                let target = target_at(cell);
+                let w = weights.get(cell).copied().unwrap_or(0.0);
+                let dist_zero = w * target * target;
+                let recon_keep = self.reconstruct(q0, channel, cell);
+                let err_keep = recon_keep - target;
+                let dist_keep = w * err_keep * err_keep;
+                let abs_q0 = q0.unsigned_abs();
+                let (has_down, dist_down) = if abs_q0 >= 2 {
+                    let qd = q0 - q0.signum();
+                    let rd_val = self.reconstruct(qd, channel, cell);
+                    let ed = rd_val - target;
+                    (true, w * ed * ed)
+                } else {
+                    (false, INF)
+                };
+                let m_keep = mag_bits(abs_q0);
+                let m_down = if has_down { mag_bits(abs_q0 - 1) } else { INF };
+
+                // 1) EOB state (`r_cur = 0`): drop q0 -> 0 from EOB (`r_after = 0`).
+                if dp_next[EOB_SLOT] < INF * 0.5 {
+                    dp_cur[EOB_SLOT] = dp_next[EOB_SLOT] + dist_zero;
+                    bt_row[EOB_SLOT] = EOB_SLOT as u8; // action = 0, next = EOB_SLOT
+                }
+
+                // 2) Transitions from `dp_next[d_next]` (`d_next in 0..MAX_DROPS`).
+                let orig_nz_cur = orig_nz_after + 1;
+                for d_next in 0..MAX_DROPS {
+                    let prev_cost = dp_next[d_next];
+                    if d_next > orig_nz_after || prev_cost >= INF * 0.5 {
+                        continue;
+                    }
+                    let r_after = orig_nz_after - d_next;
+
+                    // Option A: keep non-zero (`d_cur = d_next`, `r_cur = r_after + 1`).
+                    let r_keep = r_after + 1;
+                    let b_nz_base = zero_and_nz_base_bits(r_keep, k_ac, ac_slots, nb).1;
+                    let c_keep = prev_cost + dist_keep + b_nz_base + m_keep;
+                    let c_down = if has_down {
+                        prev_cost + dist_down + b_nz_base + m_down
+                    } else {
+                        INF
+                    };
+                    let (best_nz_cost, best_act) = if c_down < c_keep {
+                        (c_down, 2u8)
+                    } else {
+                        (c_keep, 1u8)
+                    };
+                    if best_nz_cost < dp_cur[d_next] {
+                        dp_cur[d_next] = best_nz_cost;
+                        bt_row[d_next] = (best_act << 3) | (d_next as u8);
+                    }
+
+                    // Option B: drop q0 -> 0 (`d_cur = d_next + 1`, `r_cur = r_after`).
+                    let d_drop = d_next + 1;
+                    let z_bits = if r_after == 0 {
+                        0.0
+                    } else {
+                        zero_and_nz_base_bits(r_after, k_ac, ac_slots, nb).0
+                    };
+                    let c_drop = prev_cost + dist_zero + z_bits;
+                    if d_drop < MAX_DROPS {
+                        if c_drop < dp_cur[d_drop] {
+                            dp_cur[d_drop] = c_drop;
+                            bt_row[d_drop] = d_next as u8; // action = 0, next = d_next
+                        }
+                    } else if r_after == 0 && c_drop < dp_cur[EOB_SLOT] {
+                        dp_cur[EOB_SLOT] = c_drop;
+                        bt_row[EOB_SLOT] = d_next as u8;
+                    }
+                }
+
+                // 3) Starting a new non-zero right before EOB (`r_after = 0 -> r_cur = 1`).
+                //    This lands at `d_cur = orig_nz_cur - 1 = orig_nz_after`.
+                if dp_next[EOB_SLOT] < INF * 0.5 && orig_nz_after < MAX_DROPS {
+                    let d_cur = orig_nz_after;
+                    let b_nz_base = zero_and_nz_base_bits(1, k_ac, ac_slots, nb).1;
+                    let c_keep = dp_next[EOB_SLOT] + dist_keep + b_nz_base + m_keep;
+                    let c_down = if has_down {
+                        dp_next[EOB_SLOT] + dist_down + b_nz_base + m_down
+                    } else {
+                        INF
+                    };
+                    let (best_nz_cost, best_act) = if c_down < c_keep {
+                        (c_down, 2u8)
+                    } else {
+                        (c_keep, 1u8)
+                    };
+                    if best_nz_cost < dp_cur[d_cur] {
+                        dp_cur[d_cur] = best_nz_cost;
+                        bt_row[d_cur] = (best_act << 3) | (EOB_SLOT as u8);
+                    }
+                }
+                orig_nz_after = orig_nz_cur;
+            }
+            dp_next = dp_cur;
+        }
+
+        // Select globally optimal initial `rem_nz` including `num_nonzeros` header bits.
+        let mut best_slot = 0usize;
+        let mut best_total = INF;
+        for (d, &cost) in dp_next.iter().enumerate().take(MAX_DROPS) {
+            if d <= orig_nz_after && cost < INF * 0.5 {
+                let r = orig_nz_after - d;
+                let total = cost + nnz_header_bits(r, nb);
+                if total < best_total {
+                    best_total = total;
+                    best_slot = d;
+                }
+            }
+        }
+        if dp_next[EOB_SLOT] < INF * 0.5 {
+            let total_eob = dp_next[EOB_SLOT] + nnz_header_bits(0, nb);
+            if total_eob < best_total {
+                best_slot = EOB_SLOT;
+            }
+        }
+
+        // Backtrack and apply optimal decisions.
+        let mut cur_slot = best_slot;
+        let mut changed = 0usize;
+        for t in 0..active_len {
+            let packed = bt[t * NUM_SLOTS + cur_slot];
+            let action = packed >> 3;
+            let next_slot = (packed & 0x7) as usize;
+            let cell = order[num_blocks + t] as usize;
+            let q0 = quant[cell];
+            if q0 != 0 {
+                let new_q = match action {
+                    0 => 0,
+                    2 => q0 - q0.signum(),
+                    _ => q0,
+                };
+                if new_q != q0 {
+                    quant[cell] = new_q;
+                    on_change(cell, new_q);
+                    changed += 1;
+                }
+            }
+            cur_slot = next_slot;
+        }
+        changed
+    }
+
     /// I.5.3's bias adjustment.
     fn bias_adjust(&self, q: i32, channel: usize) -> f32 {
         #[allow(

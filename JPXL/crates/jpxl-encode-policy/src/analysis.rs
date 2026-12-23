@@ -122,7 +122,10 @@ impl AnalysisMask {
     #[must_use]
     pub const fn for_request(request: &crate::EncodeRequest) -> Self {
         let noise_and_coherence = !matches!(request.budget.aq_mode, crate::AqMode::Off)
-            || matches!(request.epf_sharpness, crate::EpfSharpnessMode::Adaptive(_))
+            || matches!(
+                request.epf_sharpness,
+                crate::EpfSharpnessMode::Adaptive(_) | crate::EpfSharpnessMode::MaskingCoupled
+            )
             || request.enable_noise;
         // `flat_side_asymmetry_y` is read by AQ/adaptive-EPF/noise
         // (`noise_and_coherence`) and by the extended cover's intra-8x8 edge

@@ -389,12 +389,27 @@ impl MaTree {
         y: u32,
         env: PropertyEnv,
     ) -> (usize, Predictor, i32, u32) {
+        self.leaf_full_at_with_prev(at, x, y, env, &[])
+    }
+
+    /// Full `(ctx_id, predictor, offset, multiplier)` under `env` and earlier
+    /// same-dimension channels (for Table H.4 properties `>= 16`).
+    #[must_use]
+    pub(crate) fn leaf_full_at_with_prev(
+        &self,
+        at: &impl Fn(u32, u32) -> i64,
+        x: u32,
+        y: u32,
+        env: PropertyEnv,
+        prev: &[PrevChannel<'_>],
+    ) -> (usize, Predictor, i32, u32) {
         fn walk(
             node: &MaNode,
             at: &impl Fn(u32, u32) -> i64,
             x: u32,
             y: u32,
             env: PropertyEnv,
+            prev: &[PrevChannel<'_>],
         ) -> (usize, Predictor, i32, u32) {
             match *node {
                 MaNode::Leaf {
@@ -409,16 +424,33 @@ impl MaTree {
                     ref left,
                     ref right,
                 } => {
-                    let p = property_value_with_env(at, x, y, property, env);
+                    let p = property_value_with_prev(at, x, y, property, env, prev);
                     if p > value {
-                        walk(left, at, x, y, env)
+                        walk(left, at, x, y, env, prev)
                     } else {
-                        walk(right, at, x, y, env)
+                        walk(right, at, x, y, env, prev)
                     }
                 }
             }
         }
-        walk(&self.root, at, x, y, env)
+        walk(&self.root, at, x, y, env, prev)
+    }
+
+    /// Whether any decision node tests Table H.4 previous-channel properties (`>= 16`).
+    #[must_use]
+    pub fn uses_previous_channels(&self) -> bool {
+        fn any(node: &MaNode) -> bool {
+            match node {
+                MaNode::Leaf { .. } => false,
+                MaNode::Decision {
+                    property,
+                    left,
+                    right,
+                    ..
+                } => *property >= 16 || any(left) || any(right),
+            }
+        }
+        any(&self.root)
     }
 
     /// Breadth-first list of leaf predictors (ctx order).
@@ -880,16 +912,80 @@ pub fn static_properties_at(
     raw.map(narrow)
 }
 
-/// Static Table H.4 property lookup (`0..=15`; indices `>= 16` evaluate to `0`).
-fn property_value_with_env(
+/// View of one previously coded same-dimension channel in the active Modular
+/// sub-bitstream, for Table H.4 properties `>= 16` (`c-1`, `c-2`, ...).
+#[derive(Clone, Copy)]
+pub(crate) struct PrevChannel<'a> {
+    pub(crate) data: &'a [i32],
+    pub(crate) stride: u32,
+    pub(crate) rect: Rect,
+}
+
+impl PrevChannel<'_> {
+    #[inline]
+    fn at(&self, x: u32, y: u32) -> i64 {
+        let stride = usize::try_from(self.stride).unwrap_or(usize::MAX);
+        let idx = usize::try_from(self.rect.y0 + y)
+            .ok()
+            .and_then(|row| row.checked_mul(stride))
+            .and_then(|row| {
+                usize::try_from(self.rect.x0 + x)
+                    .ok()
+                    .and_then(|col| row.checked_add(col))
+            });
+        idx.and_then(|i| self.data.get(i))
+            .map_or(0, |&v| i64::from(v))
+    }
+}
+
+/// Evaluates Table H.4 property `>= 16` (`16 + 4*j + sub`) against `prev`.
+pub(crate) fn prev_channel_property(
+    prev: &[PrevChannel<'_>],
+    x: u32,
+    y: u32,
+    property: u32,
+) -> i32 {
+    if property < 16 {
+        return 0;
+    }
+    let idx = usize::try_from((property - 16) / 4).unwrap_or(usize::MAX);
+    let Some(other) = prev.get(idx) else {
+        return 0;
+    };
+    let sub = (property - 16) % 4;
+    let rc = other.at(x, y);
+    let raw = match sub {
+        0 => rc.abs(),
+        1 => rc,
+        2 | 3 => {
+            let rw = if x > 0 { other.at(x - 1, y) } else { 0 };
+            let rn = if y > 0 { other.at(x, y - 1) } else { rw };
+            let rnw = if x > 0 && y > 0 {
+                other.at(x - 1, y - 1)
+            } else {
+                rw
+            };
+            let rg = (rw + rn - rnw).clamp(rw.min(rn), rw.max(rn));
+            let diff = rc - rg;
+            if sub == 2 { diff.abs() } else { diff }
+        }
+        _ => 0,
+    };
+    narrow(raw)
+}
+
+/// Table H.4 property lookup supporting both static (`0..=15`) and previous-
+/// channel (`>= 16`) properties.
+fn property_value_with_prev(
     at: &impl Fn(u32, u32) -> i64,
     x: u32,
     y: u32,
     property: u32,
     env: PropertyEnv,
+    prev: &[PrevChannel<'_>],
 ) -> i32 {
     if property >= 16 {
-        return 0;
+        return prev_channel_property(prev, x, y, property);
     }
     let nb = weighted_neighbours(at, x, y, env.width);
     let raw = match property {
@@ -1814,6 +1910,170 @@ fn encode_group_local(source: &ModularSource, rect: Rect, geometry: &Geometry) -
 
     w.zero_pad_to_byte();
     Ok(w.into_bytes())
+}
+
+/// Computes the GCD of all non-zero sample magnitudes in `samples` (`0` when
+/// all samples are `0`).
+fn slice_abs_gcd(samples: &[i32]) -> u32 {
+    fn gcd(mut a: u32, mut b: u32) -> u32 {
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        a
+    }
+    let mut g = 0u32;
+    for &s in samples {
+        let a = s.unsigned_abs();
+        if a != 0 {
+            g = if g == 0 { a } else { gcd(g, a) };
+            if g == 1 {
+                return 1;
+            }
+        }
+    }
+    g
+}
+
+/// Encodes one standalone extra-channel Modular sub-bitstream (18181-1 G.1.3 /
+/// G.4.2, `use_global_tree = false`, no trailing byte alignment) into a
+/// pre-encoded `(bytes, bit_len)` buffer.
+///
+/// Exploits constant-tile short-circuit (`Zero` + `offset`), exact lattice GCD
+/// multipliers (e.g. `257` on 8→16-bit expanded alpha, `255`/`65535` on binary
+/// cutouts, or closed-loop DPCM quantized alpha), sparse `Gradient` + LZ77, and
+/// continuous-tone 4-leaf `Weighted` + LZ77.
+pub(crate) fn encode_extra_channels_modular_rect(
+    channels: &[(&[i32], u32, u32)],
+) -> Result<(Vec<u8>, u64)> {
+    if channels.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let Some(&(first_samples, width, height)) = channels.first() else {
+        return Ok((Vec::new(), 0));
+    };
+    let expected = (width as usize).saturating_mul(height as usize);
+    for &(samples, cw, ch) in channels {
+        if cw != width || ch != height || samples.len() != expected {
+            return Err(EncodeError::SampleCountMismatch {
+                expected: u64::from(width).saturating_mul(u64::from(height)),
+                found: u64::try_from(samples.len()).unwrap_or(u64::MAX),
+            });
+        }
+    }
+
+    let (tree, allow_lz77) = if channels.len() == 1 {
+        let mut min_v = i32::MAX;
+        let mut max_v = i32::MIN;
+        for &s in first_samples {
+            if s < min_v {
+                min_v = s;
+            }
+            if s > max_v {
+                max_v = s;
+            }
+        }
+        if expected == 0 || min_v == max_v {
+            let offset = if expected == 0 { 0 } else { min_v };
+            (
+                MaTree::single_leaf_scaled(Predictor::Zero, offset, 1)?,
+                false,
+            )
+        } else {
+            let g = slice_abs_gcd(first_samples);
+            if g > 1 && g <= i32::MAX as u32 {
+                // Every sample is an exact multiple of `g`, so `Gradient`
+                // preserves the lattice step with zero drift (`offset = 0`,
+                // `multiplier = g`).
+                let base = if expected >= 1024 {
+                    let thr = i32::try_from(g.saturating_mul(4)).unwrap_or(i32::MAX);
+                    MaTree::binary_split(5, thr, Predictor::Gradient)
+                } else {
+                    MaTree::single_leaf(Predictor::Gradient)
+                };
+                (base.with_lattice_multipliers(0, g)?, true)
+            } else {
+                // Classify sparse/flat alpha masks vs continuous smooth alpha.
+                let mut zero_diffs = 0usize;
+                let mut total_diffs = 0usize;
+                let step = (expected / 8192).max(1);
+                let mut idx = 1usize;
+                while idx < expected {
+                    if first_samples.get(idx) == first_samples.get(idx - 1) {
+                        zero_diffs += 1;
+                    }
+                    total_diffs += 1;
+                    idx = idx.saturating_add(step);
+                }
+                let mostly_flat = total_diffs > 0
+                    && zero_diffs.saturating_mul(4) >= total_diffs.saturating_mul(3);
+                if mostly_flat || expected < 1024 {
+                    let tree = if expected >= 1024 {
+                        MaTree::binary_split(5, 4, Predictor::Gradient)
+                    } else {
+                        MaTree::single_leaf(Predictor::Gradient)
+                    };
+                    (tree, true)
+                } else {
+                    // 4-leaf Weighted tree split on H.5.1 `max_error` (prop 15).
+                    let tree = MaTree::from_root(MaNode::Decision {
+                        property: 15,
+                        value: 32,
+                        left: Box::new(MaNode::Decision {
+                            property: 15,
+                            value: 128,
+                            left: Box::new(MaNode::Leaf {
+                                predictor: Predictor::Weighted,
+                                offset: 0,
+                                multiplier: 1,
+                                ctx_id: 0,
+                            }),
+                            right: Box::new(MaNode::Leaf {
+                                predictor: Predictor::Weighted,
+                                offset: 0,
+                                multiplier: 1,
+                                ctx_id: 0,
+                            }),
+                        }),
+                        right: Box::new(MaNode::Decision {
+                            property: 15,
+                            value: 8,
+                            left: Box::new(MaNode::Leaf {
+                                predictor: Predictor::Weighted,
+                                offset: 0,
+                                multiplier: 1,
+                                ctx_id: 0,
+                            }),
+                            right: Box::new(MaNode::Leaf {
+                                predictor: Predictor::Weighted,
+                                offset: 0,
+                                multiplier: 1,
+                                ctx_id: 0,
+                            }),
+                        }),
+                    });
+                    (tree, true)
+                }
+            }
+        }
+    } else {
+        (MaTree::binary_split(5, 4, Predictor::Gradient), true)
+    };
+
+    let mut ch_planes = Vec::with_capacity(channels.len());
+    for &(samples, _, _) in channels {
+        ch_planes.push(samples.to_vec());
+    }
+    let mut source = ModularSource::direct(width, height, &ch_planes, false, tree, allow_lz77);
+    source.fast_lz77 = true;
+    let indices: Vec<usize> = (0..source.channels.len()).collect();
+    let mut w = BitWriter::new();
+    write_modular_header(&mut w, &[], false, source.tree.wp_header())?;
+    write_ma_tree_mode(&mut w, &source.tree, true)?;
+    write_residual_payload_indices_stream(&mut w, &source, &indices, None, 0)?;
+    let bit_len = w.bit_len();
+    Ok((w.into_bytes(), bit_len))
 }
 
 /// Pass-group section under a shared global tree (Phase 4C).
@@ -4101,9 +4361,12 @@ pub(crate) fn estimate_residual_bits_full_with(
         let indices: Vec<usize> = (0..n).collect();
         collect_residuals_indices(source, &indices, None)?
     } else {
+        let indices: Vec<usize> = (0..n).collect();
         let parts = crate::resources::ordered_map(n, workers, |i| {
             collect_single_channel_residuals(
                 source,
+                &indices,
+                i,
                 i,
                 u32::try_from(i).unwrap_or(u32::MAX),
                 None,
@@ -4167,11 +4430,14 @@ pub(crate) fn estimate_residual_bits_sampled_with(
     let num_contexts = source.tree.num_contexts().max(1);
     let mut census = TokenCensus::new(num_contexts)?;
     let mut any = false;
+    let indices: Vec<usize> = (0..source.channels.len()).collect();
     for (local_idx, ch) in source.channels.iter().enumerate() {
         if ch.width == 0 || ch.height == 0 {
             continue;
         }
         let local_channel = u32::try_from(local_idx).unwrap_or(u32::MAX);
+        let sample_rect = channel_sample_rect(ch, None);
+        let prev = gather_prev_channels(source, &indices, local_idx, sample_rect, None);
         collect_plane_residuals_stratified(
             &ch.data,
             ch.width,
@@ -4179,6 +4445,7 @@ pub(crate) fn estimate_residual_bits_sampled_with(
             row_stride,
             &source.tree,
             local_channel,
+            &prev,
             &mut census,
             &mut any,
         )?;
@@ -5701,8 +5968,37 @@ fn collect_residuals_indices(
     collect_residuals_indices_stream(source, indices, rect, 0)
 }
 
+fn gather_prev_channels<'a>(
+    source: &'a ModularSource,
+    indices: &[usize],
+    local_pos: usize,
+    cur_rect: Rect,
+    rect: Option<Rect>,
+) -> Vec<PrevChannel<'a>> {
+    if !source.tree.uses_previous_channels() || local_pos == 0 {
+        return Vec::new();
+    }
+    let mut prev = Vec::new();
+    for &prev_idx in indices.get(..local_pos).unwrap_or(&[]).iter().rev() {
+        let Some(other) = source.channels.get(prev_idx) else {
+            continue;
+        };
+        let other_rect = channel_sample_rect(other, rect);
+        if other_rect.width == cur_rect.width && other_rect.height == cur_rect.height {
+            prev.push(PrevChannel {
+                data: &other.data,
+                stride: other.width,
+                rect: other_rect,
+            });
+        }
+    }
+    prev
+}
+
 fn collect_single_channel_residuals(
     source: &ModularSource,
+    indices: &[usize],
+    local_pos: usize,
     channel_idx: usize,
     local_channel: u32,
     rect: Option<Rect>,
@@ -5716,6 +6012,7 @@ fn collect_single_channel_residuals(
     if sample_rect.width == 0 || sample_rect.height == 0 {
         return Ok(out);
     }
+    let prev = gather_prev_channels(source, indices, local_pos, sample_rect, rect);
     if source.allow_lossy {
         collect_plane_residuals_lossy(
             &ch.data,
@@ -5734,6 +6031,7 @@ fn collect_single_channel_residuals(
             &source.tree,
             local_channel,
             stream_index,
+            &prev,
             &mut out,
         )?;
     }
@@ -5751,6 +6049,8 @@ fn collect_residuals_indices_stream(
         let local_channel = u32::try_from(local_idx).unwrap_or(u32::MAX);
         out.extend(collect_single_channel_residuals(
             source,
+            indices,
+            local_idx,
             i,
             local_channel,
             rect,
@@ -5831,6 +6131,7 @@ fn collect_plane_residuals_stratified(
     row_stride: u32,
     tree: &MaTree,
     local_channel: u32,
+    prev: &[PrevChannel<'_>],
     census: &mut TokenCensus,
     any: &mut bool,
 ) -> Result<()> {
@@ -5871,7 +6172,8 @@ fn collect_plane_residuals_stratified(
                         width,
                         max_error: wp.max_error,
                     };
-                    let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+                    let (ctx, predictor, offset, multiplier) =
+                        tree.leaf_full_at_with_prev(&at, x, y, env, prev);
                     let prediction = if predictor == Predictor::Weighted {
                         (wp.prediction + 3) >> 3
                     } else {
@@ -5901,7 +6203,8 @@ fn collect_plane_residuals_stratified(
     };
     for (y, weight) in bands {
         for x in 0..width {
-            let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+            let (ctx, predictor, offset, multiplier) =
+                tree.leaf_full_at_with_prev(&at, x, y, env, prev);
             let prediction = predict_at(&at, x, y, width, predictor);
             let packed = pack_scaled_residual(at(x, y), prediction, offset, multiplier)?;
             census.record_many(ctx, packed, weight)?;
@@ -5911,6 +6214,10 @@ fn collect_plane_residuals_stratified(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal modular residual collector"
+)]
 fn collect_plane_residuals(
     plane: &[i32],
     stride: u32,
@@ -5918,6 +6225,7 @@ fn collect_plane_residuals(
     tree: &MaTree,
     local_channel: u32,
     stream_index: u32,
+    prev: &[PrevChannel<'_>],
     out: &mut Vec<(u16, u32)>,
 ) -> Result<()> {
     if tree.uses_weighted_state() {
@@ -5928,6 +6236,7 @@ fn collect_plane_residuals(
             tree,
             local_channel,
             stream_index,
+            prev,
             out,
         );
     }
@@ -5985,7 +6294,8 @@ fn collect_plane_residuals(
     };
     for y in 0..rect.height {
         for x in 0..rect.width {
-            let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+            let (ctx, predictor, offset, multiplier) =
+                tree.leaf_full_at_with_prev(&at, x, y, env, prev);
             let prediction = predict_at(&at, x, y, rect.width, predictor);
             let packed = pack_scaled_residual(at(x, y), prediction, offset, multiplier)?;
             let ctx_u16 = u16::try_from(ctx).map_err(|_| EncodeError::ValueOutOfRange {
@@ -6000,6 +6310,10 @@ fn collect_plane_residuals(
 
 /// Full sequential collection for a tree using [`Predictor::Weighted`] or
 /// Table H.4 property `15` (`max_error`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal modular weighted residual collector"
+)]
 fn collect_plane_residuals_weighted(
     plane: &[i32],
     stride: u32,
@@ -6007,6 +6321,7 @@ fn collect_plane_residuals_weighted(
     tree: &MaTree,
     local_channel: u32,
     stream_index: u32,
+    prev: &[PrevChannel<'_>],
     out: &mut Vec<(u16, u32)>,
 ) -> Result<()> {
     use jpxl_core::limits::{AllocGuard, Limits};
@@ -6041,7 +6356,8 @@ fn collect_plane_residuals_weighted(
                 width: rect.width,
                 max_error: wp.max_error,
             };
-            let (ctx, predictor, offset, multiplier) = tree.leaf_full_at(&at, x, y, env);
+            let (ctx, predictor, offset, multiplier) =
+                tree.leaf_full_at_with_prev(&at, x, y, env, prev);
             let prediction = if predictor == Predictor::Weighted {
                 (wp.prediction + 3) >> 3
             } else {

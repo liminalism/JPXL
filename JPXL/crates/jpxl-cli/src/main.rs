@@ -1037,9 +1037,13 @@ fn cmd_encode(args: &[String]) -> u8 {
     let mut epf_iters: Option<u8> = None;
     let mut epf_sharpness: Option<jpxl_encode_policy::EpfSharpnessMode> = None;
     let mut gaborish: Option<bool> = None;
+    let mut adaptive_lf_smoothing: Option<bool> = None;
     let mut dequant_matrices: Option<jpxl_encode_policy::DequantMatrixMode> = None;
     let mut lf_channel_dequant: Option<[f32; 3]> = None;
     let mut final_custom_orders: Option<bool> = None;
+    let mut rect_dct: Option<bool> = None;
+    let mut trim_block_context: Option<bool> = None;
+    let mut multi_preset_bounded: Option<bool> = None;
     let mut cover_size_penalty: Option<jpxl_encode_policy::CoverSizePenalty> = None;
     let mut cover_frequency_weight: Option<jpxl_encode_policy::CoverFrequencyWeight> = None;
     let mut cover_rate_model: Option<jpxl_encode_policy::CoverRateModel> = None;
@@ -1173,6 +1177,7 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "edge-refine" => jpxl_encode_policy::AqMode::EdgeRefine,
                     "edge-masked" => jpxl_encode_policy::AqMode::EdgeMasked,
                     "compact-masked" => jpxl_encode_policy::AqMode::CompactMasked,
+                    "psychovisual-masked" => jpxl_encode_policy::AqMode::PsychovisualMasked,
                     _ => {
                         fail(
                             "`--aq-mode` needs one of: off, masking, uniform, fine-masking, edge-masked, compact-masked",
@@ -1233,6 +1238,32 @@ fn cmd_encode(args: &[String]) -> u8 {
             }
             "--gaborish" => gaborish = Some(true),
             "--no-gaborish" => gaborish = Some(false),
+            "--adaptive-lf-smoothing" => adaptive_lf_smoothing = Some(true),
+            "--no-adaptive-lf-smoothing" => adaptive_lf_smoothing = Some(false),
+            "--dequant-params" => {
+                let Some(value) = rest.next() else {
+                    fail("`--dequant-params` needs 10 comma-separated milli-unit integers");
+                    return EXIT_ERROR;
+                };
+                let parts: Vec<u16> = value
+                    .split(',')
+                    .filter_map(|p| p.parse::<u16>().ok())
+                    .collect();
+                let [bx, by, bb, lx, ly, lb, hx, hy, hb, d8y] = parts.as_slice() else {
+                    fail(
+                        "`--dequant-params` needs 10 comma-separated u16 milli-units: bx,by,bb,lx,ly,lb,hx,hy,hb,d8y",
+                    );
+                    return EXIT_ERROR;
+                };
+                dequant_matrices = Some(jpxl_encode_policy::DequantMatrixMode::Parametric(
+                    jpxl_core::dequant::ParametricDequant {
+                        base_milli: [*bx, *by, *bb],
+                        low_slope_milli: [*lx, *ly, *lb],
+                        hi_slope_milli: [*hx, *hy, *hb],
+                        dct8_y_base_milli: *d8y,
+                    },
+                ));
+            }
             "--dequant-matrices" => {
                 let Some(value) = rest.next() else {
                     fail(
@@ -1280,6 +1311,9 @@ fn cmd_encode(args: &[String]) -> u8 {
                 lf_channel_dequant = Some([*x, *y, *b]);
             }
             "--final-custom-orders" => final_custom_orders = Some(true),
+            "--rect-dct" => rect_dct = Some(true),
+            "--trim-block-context" => trim_block_context = Some(true),
+            "--multi-preset-bounded" => multi_preset_bounded = Some(true),
             "--epf-iters" => {
                 let Some(value) = rest.next().and_then(|v| v.parse::<u8>().ok()) else {
                     fail("`--epf-iters` needs an integer in 0..=3");
@@ -1307,6 +1341,7 @@ fn cmd_encode(args: &[String]) -> u8 {
                         jpxl_encode_policy::AdaptiveSharpness::default(),
                     ),
                     "edge-border" => jpxl_encode_policy::EpfSharpnessMode::EdgeAndBorderAdaptive,
+                    "masking-coupled" => jpxl_encode_policy::EpfSharpnessMode::MaskingCoupled,
                     _ => {
                         fail(
                             "`--epf-sharpness` needs one of: zero, uniform3..uniform7, adaptive, edge-border",
@@ -1430,6 +1465,9 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "rate-distortion" => jpxl_encode_policy::QuantizerChoiceMode::RateDistortion,
                     "trailing-truncation" => {
                         jpxl_encode_policy::QuantizerChoiceMode::TrailingTruncation
+                    }
+                    "zero-density-trellis" => {
+                        jpxl_encode_policy::QuantizerChoiceMode::ZeroDensityTrellis
                     }
                     _ => {
                         fail(
@@ -1732,9 +1770,13 @@ fn cmd_encode(args: &[String]) -> u8 {
                 epf_iters,
                 epf_sharpness,
                 gaborish,
+                adaptive_lf_smoothing,
                 dequant_matrices,
                 lf_channel_dequant,
                 final_custom_orders,
+                rect_dct,
+                trim_block_context,
+                multi_preset_bounded,
                 cover_size_penalty,
                 cover_frequency_weight,
                 cover_rate_model,
@@ -3455,9 +3497,13 @@ struct LossyOverrides {
     epf_iters: Option<u8>,
     epf_sharpness: Option<jpxl_encode_policy::EpfSharpnessMode>,
     gaborish: Option<bool>,
+    adaptive_lf_smoothing: Option<bool>,
     dequant_matrices: Option<jpxl_encode_policy::DequantMatrixMode>,
     lf_channel_dequant: Option<[f32; 3]>,
     final_custom_orders: Option<bool>,
+    rect_dct: Option<bool>,
+    trim_block_context: Option<bool>,
+    multi_preset_bounded: Option<bool>,
     cover_size_penalty: Option<jpxl_encode_policy::CoverSizePenalty>,
     cover_frequency_weight: Option<jpxl_encode_policy::CoverFrequencyWeight>,
     cover_rate_model: Option<jpxl_encode_policy::CoverRateModel>,
@@ -3493,9 +3539,13 @@ fn encode_lossy_to_target(
         || overrides.epf_iters.is_some()
         || overrides.epf_sharpness.is_some()
         || overrides.gaborish.is_some()
+        || overrides.adaptive_lf_smoothing.is_some()
         || overrides.dequant_matrices.is_some()
         || overrides.lf_channel_dequant.is_some()
         || overrides.final_custom_orders.is_some()
+        || overrides.rect_dct.is_some()
+        || overrides.trim_block_context.is_some()
+        || overrides.multi_preset_bounded.is_some()
         || overrides.cover_size_penalty.is_some()
         || overrides.cover_frequency_weight.is_some()
         || overrides.cover_rate_model.is_some()
@@ -3546,6 +3596,9 @@ fn encode_lossy_to_target(
     if let Some(gab) = overrides.gaborish {
         request.restoration.gaborish = gab;
     }
+    if let Some(als) = overrides.adaptive_lf_smoothing {
+        request.adaptive_lf_smoothing = als;
+    }
     if let Some(dm) = overrides.dequant_matrices {
         request.dequant_matrices = dm;
     }
@@ -3554,6 +3607,15 @@ fn encode_lossy_to_target(
     }
     if let Some(fco) = overrides.final_custom_orders {
         request.final_custom_orders = fco;
+    }
+    if let Some(rd) = overrides.rect_dct {
+        request.rect_dct = rd;
+    }
+    if let Some(tbc) = overrides.trim_block_context {
+        request.trim_block_context = tbc;
+    }
+    if let Some(mpb) = overrides.multi_preset_bounded {
+        request.multi_preset_bounded = mpb;
     }
     if let Some(penalty) = overrides.cover_size_penalty {
         request.cover_size_penalty = penalty;
@@ -3817,6 +3879,37 @@ fn encode_lossy_to_target(
     let image = decoded.into_image()?;
     let (width, height, bits_per_sample, interleaved) = image_to_interleaved16(&image)?;
     drop(image);
+    if channels == 3
+        && bits_per_sample == 16
+        && text_routing
+        && !has_research_override
+        && !interleaved.is_empty()
+        && interleaved.iter().all(|&s| (s >> 8) == (s & 0xFF))
+    {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "checked (s >> 8) == (s & 0xFF) for every sample"
+        )]
+        let rgb8: Vec<u8> = interleaved.iter().map(|&s| (s >> 8) as u8).collect();
+        let target_bytes = target.bytes_for(width, height);
+        let precheck = jpxl::rate_text_precheck_srgb8(
+            width,
+            height,
+            &rgb8,
+            target_bytes,
+            options.resources,
+            options.colour_space,
+        );
+        if let jpxl::RateTextPrecheck::LosslessFits(codestream)
+        | jpxl::RateTextPrecheck::PaletteDirectWin(codestream) = precheck
+        {
+            return Ok(modular_report(
+                codestream,
+                target_bytes,
+                jpxl_encode_policy::RateProbeStats::default(),
+            ));
+        }
+    }
     let mut resolved = request;
     resolved.bits_per_sample = bits_per_sample;
     resolved.b_qm_scale = request.effective_b_qm_scale();

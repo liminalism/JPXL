@@ -439,10 +439,16 @@ pub enum EpfSharpnessMode {
     /// sharpness (`5..7`) so J.4 suppresses flat-side Gibbs ringing without
     /// crossing step edges.
     EdgeAndBorderAdaptive,
+    /// Phase 2A masking-coupled EPF sharpness with verified §J.4.3 polarity
+    /// (`0` = zero blur / sharpest, `7` = maximum smoothing): smooth/flat blocks
+    /// get high index (`5..=6`) to suppress 8x8 blockiness (`blk8`), while fine
+    /// texture and flat-bordered step edges get low index (`0..=2`) to keep
+    /// high-frequency detail crisp under `epf_iters = 2`.
+    MaskingCoupled,
 }
 
 /// Custom I.2.4 dequantization-matrix policy for `HfGlobal`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DequantMatrixMode {
     /// Table I.6 `all_default` (`1`-bit header).
     #[default]
@@ -459,6 +465,9 @@ pub enum DequantMatrixMode {
     /// Chroma-steep `Mult(v)` slopes (`[1.35x X, 1.00x Y, 1.35x B]`):
     /// Table I.6 luma with coarser chroma HF.
     ChromaSteep,
+    /// Clean-room parametric §I.2.4 scaling (base, low-mid slope, HF slope,
+    /// and `DCT8X8` Y base), quantized to exact wire F16.
+    Parametric(jpxl_core::dequant::ParametricDequant),
 }
 
 /// The three constants of [`EpfSharpnessMode::Adaptive`].
@@ -807,6 +816,11 @@ pub enum QuantizerChoiceMode {
     /// `4.0` (SSIMULACRA2 better in 24 of 28 cells, butteraugli in 23 of 28).
     /// Unit-scale trailing truncation remains a research-only regression.
     TrailingTruncation,
+    /// Phase 2B exact reverse-scan Markovian `(k, rem_nz)` §I.4 cascade trellis
+    /// DP: jointly optimizes EOB truncation, interior `±1 -> 0` zeroing,
+    /// `|q| -> |q|-1` HybridUint bucket drops, and the exact `ZeroDensityContext`
+    /// cascade across earlier positions in one L1-resident stack pass.
+    ZeroDensityTrellis,
 }
 
 /// One encode request.
@@ -945,6 +959,17 @@ pub struct EncodeRequest {
     /// When `true` on `BoundedFinal`, runs I.3.1 custom coefficient-order
     /// search once at the finalist (keeping 2-config bounded histogram training).
     pub final_custom_orders: bool,
+    /// Phase 2C: lazy anisotropy-gated rectangular DCTs (`Dct16x8`, `Dct8x16`,
+    /// `Dct32x16`, `Dct16x32`) evaluated strictly on-demand inside tile scratch
+    /// (never added to `PREALLOC_EXTENDED_FAMILIES`) with LF-group min-count
+    /// pruning.
+    pub rect_dct: bool,
+    /// Phase 2C: trim unused transform shape classes from `HfBlockContextPlan`
+    /// before the first census walk on `BoundedFinal` (zero extra walk).
+    pub trim_block_context: bool,
+    /// Phase 2C: enable multi-preset HF histogram splitting on `BoundedFinal`
+    /// (up to 4 presets on multi-group frames with high group-mass variance).
+    pub multi_preset_bounded: bool,
     /// §F.6 2-pass progressive HF coefficient bit-plane splitting (`shift = [2]`).
     pub progressive: bool,
     /// §K.2 `frame_header.upsampling` (`1, 2, 4, 8`).
@@ -1008,6 +1033,9 @@ impl EncodeRequest {
             dequant_matrices: DequantMatrixMode::Default,
             lf_channel_dequant: [1.0 / 32.0, 1.0 / 4.0, 1.0 / 2.0],
             final_custom_orders: false,
+            rect_dct: false,
+            trim_block_context: false,
+            multi_preset_bounded: false,
             progressive: false,
             upsampling: 1,
             enable_patches: false,
@@ -1044,16 +1072,18 @@ impl EncodeRequest {
         request.restoration.epf_iters = 1;
         request.epf_sharpness = EpfSharpnessMode::Uniform7;
         request.cover_frequency_weight = CoverFrequencyWeight::Csf;
-        // Phase 7.2 + Wave 3 + Pass 3B + Pass 4C: trailing truncation at
-        // lambda×4 paired with a frequency-ramped zero-threshold scale (`1.00`
-        // at low-frequency AC to preserve gradients/low-pass fidelity, ramping
-        // linearly to `1.50` at the Nyquist corner to prune noisy high-frequency
-        // coefficients), CSF cover frequency weighting, and coarser X-channel
-        // LF dequantization (`m_x_lf = 0.050` per G.1.2).
+        // Phase 7.2 + Wave 3 + Pass 3B + Pass 4C + v0.5 Phase 2: trailing
+        // truncation at lambda×4 paired with a frequency-ramped zero-threshold
+        // scale (`1.00` at low-frequency AC to preserve gradients/low-pass
+        // fidelity, ramping linearly to `1.50` at the Nyquist corner to prune
+        // noisy high-frequency coefficients), CSF cover frequency weighting,
+        // coarser X-channel LF dequantization (`m_x_lf = 0.050` per G.1.2), and
+        // zero-extra-walk trimmed HF block-context map (`trim_block_context`).
         request.quantizer_choice = QuantizerChoiceMode::TrailingTruncation;
         request.lambda_scale = 4.0;
         request.dead_zone_scale = 1.0;
         request.dead_zone_hi_scale = 1.50;
+        request.trim_block_context = true;
         request.chroma_hf_policy = ChromaHfPolicy::PresetChroma;
         request.cover_rate_model = CoverRateModel::Calibrated;
         request
@@ -1110,7 +1140,11 @@ impl EncodeRequest {
             }
             RateSearchPreset::Balanced => {}
             RateSearchPreset::Quality => {
-                request.restoration.gaborish = true;
+                // Stage 3 proved J.1 Gaborish regresses natural/noisy photos by
+                // +9.4% SSIM2 / +5.4% BA3 even with exact 5x5 inversion; keep
+                // Quality on clean unfiltered VarDCT + full entropy search.
+                request.restoration.gaborish = false;
+                request.final_custom_orders = true;
             }
         }
         request
@@ -1267,6 +1301,7 @@ mod tests {
         assert_eq!(request.budget.aq_mode, crate::field::AqMode::Off);
         assert!((request.dead_zone_scale - 1.0).abs() < 1e-6);
         assert!((request.dead_zone_hi_scale - 1.50).abs() < 1e-6);
+        assert!(request.trim_block_context);
         assert!((request.lf_channel_dequant[0] - 0.050).abs() < 1e-6);
         assert_eq!(request.budget.rate.lf_fill_probes, 0);
         assert!(request.adaptive_lf_smoothing);

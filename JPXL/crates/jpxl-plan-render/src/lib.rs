@@ -162,6 +162,12 @@ impl RenderedFrame {
     fn linear_lut(bits: u32, max: f32) -> Vec<f32> {
         // One transfer-curve evaluation per representable integer, not per
         // sample: the round trip is a table lookup for every real bit depth.
+        if bits == 8 {
+            return jpxl_core::color::srgb8_to_linear_lut().to_vec();
+        }
+        if bits == 16 {
+            return jpxl_core::color::srgb16_to_linear_lut().to_vec();
+        }
         let entries = if bits >= 32 {
             65_536
         } else {
@@ -408,6 +414,22 @@ struct DepthClassifier {
 const DEPTH_GUIDE_END: u32 = 0x4000_0000;
 
 impl DepthClassifier {
+    fn shared(bits: u32) -> std::sync::Arc<Self> {
+        static CLASSIFIER_8: std::sync::OnceLock<std::sync::Arc<DepthClassifier>> =
+            std::sync::OnceLock::new();
+        static CLASSIFIER_16: std::sync::OnceLock<std::sync::Arc<DepthClassifier>> =
+            std::sync::OnceLock::new();
+        match bits {
+            8 => std::sync::Arc::clone(
+                CLASSIFIER_8.get_or_init(|| std::sync::Arc::new(Self::new(8))),
+            ),
+            16 => std::sync::Arc::clone(
+                CLASSIFIER_16.get_or_init(|| std::sync::Arc::new(Self::new(16))),
+            ),
+            _ => std::sync::Arc::new(Self::new(bits)),
+        }
+    }
+
     fn new(bits: u32) -> Self {
         let max = RenderedFrame::full_scale(bits);
         let lut = RenderedFrame::linear_lut(bits, max);
@@ -600,7 +622,7 @@ pub struct PlanRenderer {
     /// The depth quantizer of the last [`Self::render_linear_at_depth_with`]
     /// call, kept so a probe search bisects its thresholds once, not per
     /// probe.
-    depth: Option<DepthClassifier>,
+    depth: Option<std::sync::Arc<DepthClassifier>>,
     /// Frame-sized buffers reused across renders.
     scratch: RenderScratch,
 }
@@ -724,12 +746,12 @@ impl PlanRenderer {
         }
         let classifier = match self.depth.take() {
             Some(classifier) if classifier.bits == bits => classifier,
-            _ => DepthClassifier::new(bits),
+            _ => DepthClassifier::shared(bits),
         };
         let rendered = self.render_inner(
             pixels,
             Some(executor),
-            RenderOutput::LinearAtDepth(&classifier),
+            RenderOutput::LinearAtDepth(classifier.as_ref()),
             false,
         );
         self.depth = Some(classifier);
@@ -774,12 +796,12 @@ impl PlanRenderer {
         }
         let classifier = match self.depth.take() {
             Some(classifier) if classifier.bits == bits => classifier,
-            _ => DepthClassifier::new(bits),
+            _ => DepthClassifier::shared(bits),
         };
         let rendered = self.render_inner(
             pixels,
             Some(executor),
-            RenderOutput::LinearAtDepth(&classifier),
+            RenderOutput::LinearAtDepth(classifier.as_ref()),
             true,
         );
         self.depth = Some(classifier);
@@ -852,12 +874,12 @@ impl PlanRenderer {
         }
         let classifier = match self.depth.take() {
             Some(classifier) if classifier.bits == bits => classifier,
-            _ => DepthClassifier::new(bits),
+            _ => DepthClassifier::shared(bits),
         };
         let rendered = self.render_streamed_inner(
             pixels,
             executor,
-            RenderOutput::LinearAtDepth(&classifier),
+            RenderOutput::LinearAtDepth(classifier.as_ref()),
             &mut on_batch,
         );
         self.depth = Some(classifier);

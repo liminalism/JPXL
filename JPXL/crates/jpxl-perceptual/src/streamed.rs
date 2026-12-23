@@ -998,6 +998,22 @@ impl StreamedScale0Scorer {
 
     /// Flushes the remaining 4 supersteps (`batches - 1 .. batches + 3`) and
     /// returns the normalized terms.
+    /// Certified partial Scale-0 [`ChannelTerms`] dividing accumulated
+    /// non-negative [`MapSums`] by the **fixed full-frame** `width * height`
+    /// (never `rows_seen * width`). Because every SSIMULACRA2 weight is
+    /// non-negative and `MapSums` is monotonically non-decreasing, the
+    /// resulting Scale-0 weighted error is a mathematical lower bound on the
+    /// final full-pyramid error and `remap(...)` is a certified upper bound on
+    /// the final canonical score.
+    pub(crate) fn partial_channel_terms(&self) -> [ChannelTerms; 3] {
+        let pixels = self.width.saturating_mul(self.height);
+        let mut channels = [ChannelTerms::default(); 3];
+        for (out, total) in channels.iter_mut().zip(&self.totals) {
+            *out = ChannelTerms::from_sums(total, pixels);
+        }
+        channels
+    }
+
     pub(crate) fn finish(
         mut self,
         scratch: &mut Scratch,

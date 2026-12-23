@@ -1223,6 +1223,9 @@ pub fn search_frame_with_executor_owned(
         });
     }
 
+    let target_bytes = target.bytes_for(frame.width(), frame.height());
+    frame.prepare_alpha_for_rate_target(target_bytes, executor)?;
+
     let gaborish_preconditions = if request.restoration.gaborish {
         frame.precondition_gaborish_in_place_with(Some(executor));
         1
@@ -1828,17 +1831,11 @@ fn search_frame_two_anchor(
         #[cfg(feature = "g5-bounded-entropy")]
         let second_entropy = if refresh_bounded_entropy {
             EntropySearch::BoundedAnchor
-        } else if reuse_entropy_model {
-            EntropySearch::Reuse
         } else {
-            EntropySearch::Fast
+            EntropySearch::Reuse
         };
         #[cfg(not(feature = "g5-bounded-entropy"))]
-        let second_entropy = if reuse_entropy_model {
-            EntropySearch::Reuse
-        } else {
-            EntropySearch::Fast
-        };
+        let second_entropy = EntropySearch::Reuse;
         let plan = prepared.plan_anchor(
             second_quantizer,
             false,
@@ -1846,7 +1843,7 @@ fn search_frame_two_anchor(
             AnchorReuse::CoverAndCfl(&anchor),
             None,
         )?;
-        if reuse_entropy_model && !refresh_bounded_entropy {
+        if matches!(second_entropy, EntropySearch::Reuse) {
             reuse_entropy(plan, &first_entropy_model)?
         } else {
             plan
@@ -2104,12 +2101,7 @@ fn search_frame_two_anchor(
                 break;
             }
             let correction_quantizer = QuantizerChoice::at(correction_rung, request.quant_lf)?;
-            let correction_entropy =
-                if reuse_entropy_model || refresh_bounded_entropy || attempt >= 1 {
-                    EntropySearch::Reuse
-                } else {
-                    finalist_entropy
-                };
+            let correction_entropy = EntropySearch::Reuse;
             let correction_plan = prepared.plan_anchor(
                 correction_quantizer,
                 true,
@@ -2117,11 +2109,7 @@ fn search_frame_two_anchor(
                 AnchorReuse::CoverAndCfl(anchor),
                 None,
             )?;
-            let correction = if matches!(correction_entropy, EntropySearch::Reuse) {
-                reuse_entropy(correction_plan, &correction_entropy_model)?
-            } else {
-                correction_plan
-            };
+            let correction = reuse_entropy(correction_plan, &correction_entropy_model)?;
             let correction_emission =
                 diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Full, || {
                     emit_codestream_with_executor(&correction, prepared.executor)

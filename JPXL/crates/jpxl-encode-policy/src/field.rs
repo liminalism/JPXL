@@ -97,6 +97,13 @@ pub enum AqMode {
     /// and gradients are never coarsened) modulated by Weber luminance
     /// sensitivity (`mean_xyb[1]`), keeping `BlockInfo` row-1 residuals tiny.
     CompactMasked,
+    /// Phase 2A multi-scale psychovisual spatial masking AQ (`baseline = 8`,
+    /// `HfMul` in `4..=16`): couples 3x3-eroded HF contrast masking, dark/mid-
+    /// tone Weber sensitivity, flat-bordered step-edge protection, smooth-block
+    /// `Y_lp`/`blk8` refinement, and 2D edge-preserving smoothing so `BlockInfo`
+    /// row-1 overhead stays compact while shifting bits from masked texture to
+    /// visible low-frequency luma and clean edges.
+    PsychovisualMasked,
 }
 
 /// The `HfMul` baseline the fine lattice is factored around: `global_scale`
@@ -108,6 +115,11 @@ pub const FINE_BASELINE: u32 = 16;
 /// `3..=12`, keeping `BlockInfo` row-1 Modular residuals compact while giving
 /// ~15–20% step granularity.
 pub const COMPACT_BASELINE: u32 = 6;
+
+/// Psychovisual `HfMul` baseline for [`AqMode::PsychovisualMasked`]: `HfMul`
+/// stays in `2..=8` (`baseline = 4`), balancing fine masking resolution
+/// against compact `BlockInfo` row-1 Modular residuals.
+pub const PSYCHOVISUAL_BASELINE: u32 = 4;
 
 /// The x265-family strength: how many octaves of adjustment one octave of
 /// activity deviation buys. `0.25` keeps the default field inside `+-1`
@@ -261,6 +273,9 @@ impl DesiredQuantField {
             }
             AqMode::CompactMasked => {
                 return Some(Self::build_compact_masked(atlas, tuning));
+            }
+            AqMode::PsychovisualMasked => {
+                return Some(Self::build_psychovisual_masked(atlas, tuning));
             }
         };
         let edge_refine = mode == AqMode::EdgeRefine;
@@ -660,6 +675,141 @@ impl DesiredQuantField {
             adj: smoothed.into_boxed_slice(),
             fine: true,
             preferred_baseline: COMPACT_BASELINE,
+        }
+    }
+
+    /// Builds [`AqMode::PsychovisualMasked`] on the `baseline = 8` lattice
+    /// (`HfMul` in `4..=16`):
+    ///
+    /// - Coarsens ONLY interior stochastic HF texture (`erode_min_3x3(noise_mad_y)`
+    ///   above a noise floor), never clean edges or smooth ramps.
+    /// - Protects dark/mid-tone smooth blocks (`Y_lp` / banding protection) and
+    ///   flat-bordered step edges (`flat_side_asymmetry_y * dynamic_range_y`).
+    /// - Applies light separable 2D (horizontal + vertical) edge-preserving
+    ///   smoothing so `BlockInfo` row-1 residuals compress tightly.
+    fn build_psychovisual_masked(atlas: &AnalysisAtlas, tuning: AqTuning) -> Self {
+        let grid = atlas.grid();
+        let w = usize::try_from(grid.width).unwrap_or(0);
+        let h = usize::try_from(grid.height).unwrap_or(0);
+        let count = w.saturating_mul(h);
+        if count == 0 {
+            return Self {
+                width: grid.width,
+                adj: Box::new([]),
+                fine: true,
+                preferred_baseline: PSYCHOVISUAL_BASELINE,
+            };
+        }
+
+        let mut hf_oct = Vec::with_capacity(count);
+        let mut luma_mean = Vec::with_capacity(count);
+        let mut edge_prot = Vec::with_capacity(count);
+        let mut smooth_flag = Vec::with_capacity(count);
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let Some(f) = atlas.atom(x, y) else {
+                    hf_oct.push(0.0);
+                    luma_mean.push(0.5);
+                    edge_prot.push(0.0);
+                    smooth_flag.push(0.0);
+                    continue;
+                };
+                let mad_var = f.noise_mad_y * f.noise_mad_y * VARIANCE_TO_8BIT;
+                let hf = (1.0 + mad_var).log2();
+                hf_oct.push(hf);
+                luma_mean.push(f.mean_xyb[1].clamp(0.0, 1.0));
+                let amp_8bit = (f.dynamic_range_y * 255.0).clamp(0.0, 255.0);
+                let prot = ((amp_8bit - 12.0).max(0.0) / 56.0).clamp(0.0, 1.2)
+                    * f.flat_side_asymmetry_y
+                        .clamp(0.0, 1.0)
+                        .max(0.30 * f.orientation_coherence_y.clamp(0.0, 1.0));
+                edge_prot.push(prot);
+                // Smooth low-HF block (gradient/skin/sky) sensitive to `Y_lp` / `blk8`.
+                let sm = (1.0 - (hf / 2.2).clamp(0.0, 1.0)) * (1.0 - prot.clamp(0.0, 1.0));
+                smooth_flag.push(sm);
+            }
+        }
+        let eroded_hf = erode_min_3x3(&hf_oct, grid.width, grid.height);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "mean of f32 log2 HF activity stays far inside f32"
+        )]
+        let mean_hf = (eroded_hf.iter().map(|&v| f64::from(v)).sum::<f64>() / count as f64) as f32;
+        let scale = (tuning.strength / AQ_STRENGTH.max(1e-6)).clamp(0.0, 4.0);
+        let cap = (0.45 * scale).min(tuning.clamp);
+
+        let mut raw = Vec::with_capacity(count);
+        for i in 0..count {
+            let hf = eroded_hf.get(i).copied().unwrap_or(0.0);
+            let y_m = luma_mean.get(i).copied().unwrap_or(0.5);
+            let prot = edge_prot.get(i).copied().unwrap_or(0.0);
+            let sm = smooth_flag.get(i).copied().unwrap_or(0.0);
+            // Weber sensitivity: darks/midtones slightly finer, brights absorb slight coarsening.
+            let weber = (y_m - 0.40) * 0.14;
+            // Texture masking: coarsen only interior stochastic texture above baseline.
+            let tex = ((hf - mean_hf.max(1.8)) * 0.11).clamp(-0.20, 0.42);
+            // Protect clean edges and smooth low-HF luma regions.
+            let smooth_refine = -0.10 * sm;
+            let edge_refine = -0.28 * prot;
+            let a = if prot > 0.12 {
+                (edge_refine * scale).clamp(-cap, 0.0)
+            } else {
+                ((tex + weber + smooth_refine) * scale).clamp(-cap, cap)
+            };
+            raw.push(a);
+        }
+
+        // Separable 2D IIR smoothing (horizontal + vertical) keeps `BlockInfo`
+        // row-1 residuals tiny while clamping protected edge valleys `<= 0`.
+        let mut smoothed = raw.clone();
+        const ALPHA_X: f32 = 0.28;
+        const ALPHA_Y: f32 = 0.20;
+        for y in 0..h {
+            let row_start = y * w;
+            for x in 1..w {
+                let prev = smoothed.get(row_start + x - 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA_X) * *cur + ALPHA_X * prev;
+                }
+            }
+            for x in (0..w.saturating_sub(1)).rev() {
+                let next = smoothed.get(row_start + x + 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA_X) * *cur + ALPHA_X * next;
+                }
+            }
+        }
+        for x in 0..w {
+            for y in 1..h {
+                let prev = smoothed.get((y - 1) * w + x).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(y * w + x) {
+                    *cur = (1.0 - ALPHA_Y) * *cur + ALPHA_Y * prev;
+                }
+            }
+            for y in (0..h.saturating_sub(1)).rev() {
+                let next = smoothed.get((y + 1) * w + x).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(y * w + x) {
+                    *cur = (1.0 - ALPHA_Y) * *cur + ALPHA_Y * next;
+                }
+            }
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "mean of clamped f32 octave adjustments stays far inside f32"
+        )]
+        let mean_s = (smoothed.iter().map(|&v| f64::from(v)).sum::<f64>() / count as f64) as f32;
+        for (s, &r) in smoothed.iter_mut().zip(raw.iter()) {
+            *s -= mean_s;
+            if r < -0.04 {
+                *s = s.min(0.0);
+            }
+            *s = s.clamp(-cap, cap);
+        }
+        Self {
+            width: grid.width,
+            adj: smoothed.into_boxed_slice(),
+            fine: true,
+            preferred_baseline: PSYCHOVISUAL_BASELINE,
         }
     }
 }

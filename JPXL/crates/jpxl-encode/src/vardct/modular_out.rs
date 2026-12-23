@@ -52,7 +52,10 @@
 //! channel-index property.
 
 use jpxl_bitstream::{BitWriter, U32Dist, U32Spec};
-use jpxl_core::modular_weighted::narrow_to_i32;
+use jpxl_core::limits::{AllocGuard, Limits};
+use jpxl_core::modular_weighted::{
+    SelfCorrectingNeighbours, WeightedState, WpHeader, narrow_to_i32,
+};
 use jpxl_entropy::HybridUintConfig;
 use jpxl_entropy::encode::{
     CodingMode, ContextMap, ContextMapForm, EncoderPlan, EntropyTables, SymbolEncoder, TokenCensus,
@@ -86,6 +89,12 @@ const PREDICTOR_CANDIDATES: [u32; 5] = [0, 1, 2, 4, 5];
 
 /// Table H.3 row 5: `clamp(W + N - NW, min(W, N), max(W, N))`.
 const PREDICTOR_GRADIENT: u32 = 5;
+
+/// Table H.3 row 6: H.5 self-correcting weighted predictor `(prediction + 3) >> 3`.
+const PREDICTOR_WEIGHTED: u32 = 6;
+
+/// Table H.4 property 15: `max_error` of the self-correcting predictor.
+const PROPERTY_MAX_ERROR: u32 = 15;
 
 /// Table H.4 property 0: the channel index.
 const PROPERTY_CHANNEL: u32 = 0;
@@ -734,6 +743,10 @@ impl CodedChannel {
             .copied()
             .ok_or_else(|| EncodeError::unsupported("a control channel past its list", "H.2"))?;
         let mut properties: Vec<u32> = STATIC_SPLIT_PROPERTIES.to_vec();
+        let use_weighted = predictor == PREDICTOR_WEIGHTED;
+        if use_weighted {
+            properties.push(PROPERTY_MAX_ERROR);
+        }
         let mut previous: Vec<OutChannel<'_>> = Vec::new();
         for earlier in channels.iter().take(index).rev() {
             if previous_channel_properties
@@ -754,6 +767,16 @@ impl CodedChannel {
         let mut prev_row: Option<&[i32]> = None;
         let mut prev2_row: Option<&[i32]> = None;
         let mut other_rows: Vec<(&[i32], Option<&[i32]>)> = Vec::with_capacity(previous.len());
+        let wp_header = WpHeader::default();
+        let mut wp_guard = AllocGuard::new(&Limits::relaxed());
+        let mut wp_state = if use_weighted {
+            Some(
+                WeightedState::new(channel.width, &mut wp_guard)
+                    .map_err(|_| EncodeError::unsupported("weighted state allocation", "H.5.1"))?,
+            )
+        } else {
+            None
+        };
         for (y, row) in channel.samples.chunks_exact(width).enumerate() {
             other_rows.clear();
             for other in &previous {
@@ -766,10 +789,34 @@ impl CodedChannel {
                 other_rows.push((cur, up));
             }
             let mut west_nb: Option<Neighbours> = None;
-            for (x, &sample) in row.iter().enumerate() {
-                let sample = i64::from(sample);
+            for (x, &sample_i32) in row.iter().enumerate() {
+                let sample = i64::from(sample_i32);
                 let nb = Neighbours::gather(row, prev_row, prev2_row, x);
-                let prediction = predict_h3(predictor, &nb);
+                let (prediction, max_err) = if let Some(wp_s) = wp_state.as_mut() {
+                    let nee = if x + 2 < width {
+                        prev_row
+                            .and_then(|p| p.get(x + 2))
+                            .copied()
+                            .map_or(nb.ne, i64::from)
+                    } else {
+                        nb.ne
+                    };
+                    let sc_nb = SelfCorrectingNeighbours {
+                        w: nb.w,
+                        n: nb.n,
+                        nw: nb.nw,
+                        ne: nb.ne,
+                        nn: nb.nn,
+                        nee,
+                        ww: nb.ww,
+                    };
+                    let x_u32 = u32::try_from(x).unwrap_or(u32::MAX);
+                    let wp = wp_s.predict(&wp_header, &sc_nb, x_u32);
+                    wp_s.update(x_u32, &wp, sample_i32);
+                    ((wp.prediction + 3) >> 3, wp.max_error)
+                } else {
+                    (predict_h3(predictor, &nb), 0)
+                };
                 let residual = sample - prediction;
                 let residual =
                     i32::try_from(residual).map_err(|_| EncodeError::ValueOutOfRange {
@@ -792,6 +839,9 @@ impl CodedChannel {
                     narrow_to_i32(nb.n - nb.nn),
                     narrow_to_i32(nb.w - nb.ww),
                 ]);
+                if use_weighted {
+                    props.push(max_err);
+                }
                 for (cur, up) in &other_rows {
                     let at = |r: &[i32], i: usize| r.get(i).copied().map_or(0, i64::from);
                     let rc = at(cur, x);
@@ -806,6 +856,9 @@ impl CodedChannel {
                     props.push(narrow_to_i32((rc - rg).abs()));
                 }
                 west_nb = Some(nb);
+            }
+            if let Some(wp_s) = wp_state.as_mut() {
+                wp_s.advance_row();
             }
             prev2_row = prev_row;
             prev_row = Some(row);
@@ -962,6 +1015,80 @@ fn choose_channel_predictor(channel: &OutChannel<'_>) -> u32 {
         if cost + 4.0 < best_cost {
             best_cost = cost;
             best_pred = pred_id;
+        }
+    }
+
+    // Score Table H.3 row 6 (`Weighted`) on contiguous 2D control planes
+    // (`width >= 8 && height >= 8`, e.g., VarDCT LF/DC channels which form
+    // ~20% of a lossy file) against `best_pred` on the exact same prefix rows.
+    if channel.width >= 8 && channel.height >= 8 && best_pred != 0 {
+        let sample_rows = height.min((LEARN_SAMPLE_TARGET / width).clamp(16, 64));
+        let mut wp_guard = AllocGuard::new(&Limits::relaxed());
+        if let Ok(mut wp_state) = WeightedState::new(channel.width, &mut wp_guard) {
+            let wp_header = WpHeader::default();
+            let mut wp_hist = [0u32; 64];
+            let mut wp_extra = 0.0f64;
+            let mut ref_hist = [0u32; 64];
+            let mut ref_extra = 0.0f64;
+            for y in 0..sample_rows {
+                let Some(row) = channel.samples.get(y * width..(y + 1) * width) else {
+                    break;
+                };
+                let prev = if y > 0 {
+                    channel.samples.get((y - 1) * width..y * width)
+                } else {
+                    None
+                };
+                let prev2 = if y > 1 {
+                    channel.samples.get((y - 2) * width..(y - 1) * width)
+                } else {
+                    None
+                };
+                for (x, &sample_i32) in row.iter().enumerate() {
+                    let s = i64::from(sample_i32);
+                    let nb = Neighbours::gather(row, prev, prev2, x);
+                    let ref_res = narrow_to_i32(s - predict_h3(best_pred, &nb));
+                    let (rt, re) = cheap_token(pack_signed(ref_res));
+                    if let Some(bin) = ref_hist.get_mut(rt.min(63)) {
+                        *bin += 1;
+                    }
+                    ref_extra += f64::from(re);
+
+                    let nee = if x + 2 < width {
+                        prev.and_then(|p| p.get(x + 2))
+                            .copied()
+                            .map_or(nb.ne, i64::from)
+                    } else {
+                        nb.ne
+                    };
+                    let sc_nb = SelfCorrectingNeighbours {
+                        w: nb.w,
+                        n: nb.n,
+                        nw: nb.nw,
+                        ne: nb.ne,
+                        nn: nb.nn,
+                        nee,
+                        ww: nb.ww,
+                    };
+                    let x_u32 = u32::try_from(x).unwrap_or(u32::MAX);
+                    let wp = wp_state.predict(&wp_header, &sc_nb, x_u32);
+                    wp_state.update(x_u32, &wp, sample_i32);
+                    let wp_res = narrow_to_i32(s - ((wp.prediction + 3) >> 3));
+                    let (wt, we) = cheap_token(pack_signed(wp_res));
+                    if let Some(bin) = wp_hist.get_mut(wt.min(63)) {
+                        *bin += 1;
+                    }
+                    wp_extra += f64::from(we);
+                }
+                wp_state.advance_row();
+            }
+            let ref_bits = histogram_bits(&ref_hist, ref_extra);
+            let wp_bits = histogram_bits(&wp_hist, wp_extra);
+            // Require a genuine > 0.5% entropy win (and >= 16 bits on the prefix)
+            // before paying the decoder's self-correcting predictor state.
+            if wp_bits + 16.0 < ref_bits * 0.995 {
+                best_pred = PREDICTOR_WEIGHTED;
+            }
         }
     }
     best_pred

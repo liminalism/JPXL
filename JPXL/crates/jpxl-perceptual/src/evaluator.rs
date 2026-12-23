@@ -185,12 +185,15 @@ impl<'e> PlanRenderEvaluator<'e> {
         }
         let clamped_bits = bits_per_sample.clamp(1, 16);
         let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
-        // Evaluate the transfer curve once per representable value in the
-        // frame's depth (`1 << bits`), falling back to the exact formula for
-        // any out-of-range u16 sample.
-        let lut: Vec<f32> = (0..(1usize << clamped_bits))
-            .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
-            .collect();
+        let owned_lut: Vec<f32>;
+        let lut: &[f32] = if clamped_bits == 16 {
+            jpxl_core::color::srgb16_to_linear_lut()
+        } else {
+            owned_lut = (0..(1usize << clamped_bits))
+                .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
+                .collect();
+            &owned_lut
+        };
         let planes = deinterleave_rgb_with(width, rgb, executor, |v| {
             lut.get(usize::from(v))
                 .copied()
@@ -256,25 +259,15 @@ impl<'e> PlanRenderEvaluator<'e> {
         premultiplied: bool,
         executor: &'e EncodeExecutor,
     ) -> Result<Self, EvaluatorError> {
-        let lut: [f32; 256] =
-            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
-        let pixels = rgba.len() / 4;
-        let mut planes: [Vec<f32>; 3] = [
-            Vec::with_capacity(pixels),
-            Vec::with_capacity(pixels),
-            Vec::with_capacity(pixels),
-        ];
-        let mut alpha = Vec::with_capacity(pixels);
-        for px in rgba.chunks_exact(4) {
-            let [cr, cg, cb, ca] = *px else {
-                continue;
-            };
-            planes[0].push(lut.get(usize::from(cr)).copied().unwrap_or(0.0));
-            planes[1].push(lut.get(usize::from(cg)).copied().unwrap_or(0.0));
-            planes[2].push(lut.get(usize::from(cb)).copied().unwrap_or(0.0));
-            alpha.push(f32::from(ca) / 255.0);
-        }
-        composite_over_checkerboard(width, &mut planes, &alpha, premultiplied);
+        let lut = jpxl_core::color::srgb8_to_linear_lut();
+        let (planes, alpha) = deinterleave_rgba_checkerboard_with(
+            width,
+            rgba,
+            premultiplied,
+            executor,
+            |v| lut.get(usize::from(v)).copied().unwrap_or(0.0),
+            |a| f32::from(a) / 255.0,
+        );
         let mut eval = Self::from_linear_planes(width, height, planes, 8, executor)?;
         eval.alpha_linear = Some((alpha, premultiplied));
         Ok(eval)
@@ -291,31 +284,27 @@ impl<'e> PlanRenderEvaluator<'e> {
     ) -> Result<Self, EvaluatorError> {
         let clamped_bits = bits_per_sample.clamp(1, 16);
         let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
-        let lut: Vec<f32> = (0..(1usize << clamped_bits))
-            .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
-            .collect();
-        let lookup = |v: u16| -> f32 {
-            lut.get(usize::from(v))
-                .copied()
-                .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
+        let owned_lut: Vec<f32>;
+        let lut: &[f32] = if clamped_bits == 16 {
+            jpxl_core::color::srgb16_to_linear_lut()
+        } else {
+            owned_lut = (0..(1usize << clamped_bits))
+                .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
+                .collect();
+            &owned_lut
         };
-        let pixels = rgba.len() / 4;
-        let mut planes: [Vec<f32>; 3] = [
-            Vec::with_capacity(pixels),
-            Vec::with_capacity(pixels),
-            Vec::with_capacity(pixels),
-        ];
-        let mut alpha = Vec::with_capacity(pixels);
-        for px in rgba.chunks_exact(4) {
-            let [cr, cg, cb, ca] = *px else {
-                continue;
-            };
-            planes[0].push(lookup(cr));
-            planes[1].push(lookup(cg));
-            planes[2].push(lookup(cb));
-            alpha.push((f32::from(ca) / max).clamp(0.0, 1.0));
-        }
-        composite_over_checkerboard(width, &mut planes, &alpha, premultiplied);
+        let (planes, alpha) = deinterleave_rgba_checkerboard_with(
+            width,
+            rgba,
+            premultiplied,
+            executor,
+            |v| {
+                lut.get(usize::from(v))
+                    .copied()
+                    .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
+            },
+            |a| (f32::from(a) / max).clamp(0.0, 1.0),
+        );
         let mut eval = Self::from_linear_planes(width, height, planes, bits_per_sample, executor)?;
         eval.alpha_linear = Some((alpha, premultiplied));
         Ok(eval)
@@ -435,8 +424,7 @@ impl<'e> PlanRenderEvaluator<'e> {
         height: u32,
         rgb: &[u8],
     ) -> Result<f64, MetricError> {
-        let lut: [f32; 256] =
-            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        let lut = jpxl_core::color::srgb8_to_linear_lut();
         if self.low_memory && self.hybrid.is_none() {
             if width != self.reference.width() || height != self.reference.height() {
                 return Err(MetricError::DimensionMismatch {
@@ -456,7 +444,7 @@ impl<'e> PlanRenderEvaluator<'e> {
             let executor = self.executor;
             let (s0_terms, scale1_rgb) =
                 self.metric
-                    .score_streamed_srgb8_scale0(&self.reference, rgb, &lut, executor)?;
+                    .score_streamed_srgb8_scale0(&self.reference, rgb, lut, executor)?;
             let result =
                 self.metric
                     .finish_from_scale1(&self.reference, s0_terms, scale1_rgb, executor)?;
@@ -482,6 +470,65 @@ impl<'e> PlanRenderEvaluator<'e> {
         Ok(score)
     }
 
+    /// Boolean-only canonical SSIMULACRA2 check (`score >= floor`) with
+    /// certified Scale-0 partial-error early rejection.
+    ///
+    /// Returns `Ok(Some(exact_score))` when the candidate meets `floor`, or
+    /// `Ok(None)` as soon as Scale-0's partial non-negative error (divided by
+    /// fixed full-frame `W * H`) proves the full-pyramid score cannot reach
+    /// `floor` (or after full evaluation if `score < floor`).
+    ///
+    /// # Errors
+    ///
+    /// [`MetricError`] if dimensions or buffer length do not match.
+    pub fn score_srgb8_candidate_at_least(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+        floor: f64,
+    ) -> Result<Option<f64>, MetricError> {
+        let lut = jpxl_core::color::srgb8_to_linear_lut();
+        if self.low_memory && self.hybrid.is_none() && floor > 0.0 {
+            if width != self.reference.width() || height != self.reference.height() {
+                return Err(MetricError::DimensionMismatch {
+                    reference: (self.reference.width(), self.reference.height()),
+                    candidate: (width, height),
+                });
+            }
+            let w = usize::try_from(width).unwrap_or(usize::MAX);
+            let h = usize::try_from(height).unwrap_or(usize::MAX);
+            let expected = w.saturating_mul(h).saturating_mul(3);
+            if rgb.len() != expected {
+                return Err(MetricError::PlaneLength {
+                    expected: u64::from(width).saturating_mul(u64::from(height)),
+                    found: (rgb.len() / 3) as u64,
+                });
+            }
+            let executor = self.executor;
+            let Some((s0_terms, scale1_rgb)) = self.metric.score_streamed_srgb8_scale0_with_floor(
+                &self.reference,
+                rgb,
+                lut,
+                Some(floor),
+                executor,
+            )?
+            else {
+                self.metric.release_scratch();
+                self.evaluations = self.evaluations.saturating_add(1);
+                return Ok(None);
+            };
+            let result =
+                self.metric
+                    .finish_from_scale1(&self.reference, s0_terms, scale1_rgb, executor)?;
+            self.metric.release_scratch();
+            self.evaluations = self.evaluations.saturating_add(1);
+            return Ok((result.score >= floor).then_some(result.score));
+        }
+        let score = self.score_srgb8_candidate(width, height, rgb)?;
+        Ok((score >= floor).then_some(score))
+    }
+
     /// Fast half-resolution surrogate SSIMULACRA2 score of an 8-bit sRGB
     /// candidate raster (`~4x` faster than [`Self::score_srgb8_candidate`]).
     /// Used only to propose a palette rung; the caller must still canonically
@@ -505,9 +552,8 @@ impl<'e> PlanRenderEvaluator<'e> {
         }
         let w = usize::try_from(width).unwrap_or(usize::MAX);
         let h = usize::try_from(height).unwrap_or(usize::MAX);
-        let lut: [f32; 256] =
-            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
-        let s1 = crate::reference::downscale_srgb8_to_scale1(rgb, &lut, w, h, self.executor);
+        let lut = jpxl_core::color::srgb8_to_linear_lut();
+        let s1 = crate::reference::downscale_srgb8_to_scale1(rgb, lut, w, h, self.executor);
         let w1 = u32::try_from(crate::pyramid::half(w)).unwrap_or(u32::MAX);
         let h1 = u32::try_from(crate::pyramid::half(h)).unwrap_or(u32::MAX);
         let [r, g, b] = &s1;
@@ -546,11 +592,10 @@ impl<'e> PlanRenderEvaluator<'e> {
         }
         let w = usize::try_from(width).unwrap_or(usize::MAX);
         let h = usize::try_from(height).unwrap_or(usize::MAX);
-        let lut: [f32; 256] =
-            core::array::from_fn(|v| jpxl_core::color::srgb_to_linear(v as f32 / 255.0));
+        let lut = jpxl_core::color::srgb8_to_linear_lut();
         let s1 = crate::reference::downscale_mapped_srgb8_to_scale1(
             rgb,
-            &lut,
+            lut,
             w,
             h,
             self.executor,
@@ -1000,6 +1045,91 @@ fn composite_over_checkerboard(
             }
         }
     }
+}
+
+/// Splits interleaved 4-channel RGBA into linear RGB planes composited over the
+/// deterministic dual-tone checkerboard PLUS normalized alpha in one parallel
+/// banded pass over `executor` (bit-identical to serial deinterleave + composite).
+fn deinterleave_rgba_checkerboard_with<T: Copy + Sync>(
+    width: u32,
+    rgba: &[T],
+    premultiplied: bool,
+    executor: &EncodeExecutor,
+    convert_rgb: impl Fn(T) -> f32 + Sync,
+    convert_alpha: impl Fn(T) -> f32 + Sync,
+) -> ([Vec<f32>; 3], Vec<f32>) {
+    let pixels = rgba.len() / 4;
+    let mut r = vec![0.0f32; pixels];
+    let mut g = vec![0.0f32; pixels];
+    let mut b = vec![0.0f32; pixels];
+    let mut a = vec![0.0f32; pixels];
+    if pixels == 0 {
+        return ([r, g, b], a);
+    }
+    let w = usize::try_from(width).unwrap_or(usize::MAX).max(1);
+    let band_len = w.saturating_mul(64);
+    let bands = crate::bands::mutable_bands(vec![&mut r, &mut g, &mut b, &mut a], band_len);
+    let conv_rgb = &convert_rgb;
+    let conv_a = &convert_alpha;
+    let _ = executor.map_ordered(bands.len(), |index| {
+        if let Some(mut outs) = bands.take(index)
+            && outs.len() == 4
+        {
+            let ap = outs.pop().unwrap_or(&mut []);
+            let bp = outs.pop().unwrap_or(&mut []);
+            let gp = outs.pop().unwrap_or(&mut []);
+            let rp = outs.pop().unwrap_or(&mut []);
+            let px0 = index.saturating_mul(band_len);
+            let start = px0.saturating_mul(4);
+            let end = start
+                .saturating_add(rp.len().saturating_mul(4))
+                .min(rgba.len());
+            if let Some(src) = rgba.get(start..end) {
+                for (local_i, ((((px, rv), gv), bv), av)) in src
+                    .chunks_exact(4)
+                    .zip(rp.iter_mut())
+                    .zip(gp.iter_mut())
+                    .zip(bp.iter_mut())
+                    .zip(ap.iter_mut())
+                    .enumerate()
+                {
+                    if let [cr, cg, cb, ca] = *px {
+                        let mut lr = conv_rgb(cr);
+                        let mut lg = conv_rgb(cg);
+                        let mut lb = conv_rgb(cb);
+                        let la = conv_a(ca);
+                        *av = la;
+                        let ac = la.clamp(0.0, 1.0);
+                        if ac < 1.0 {
+                            let abs_idx = px0 + local_i;
+                            let x = abs_idx % w;
+                            let y = abs_idx / w;
+                            let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                                0.25f32
+                            } else {
+                                0.75f32
+                            };
+                            let oma_bg = (1.0 - ac) * bg;
+                            if premultiplied {
+                                lr += oma_bg;
+                                lg += oma_bg;
+                                lb += oma_bg;
+                            } else {
+                                lr = lr * ac + oma_bg;
+                                lg = lg * ac + oma_bg;
+                                lb = lb * ac + oma_bg;
+                            }
+                        }
+                        *rv = lr;
+                        *gv = lg;
+                        *bv = lb;
+                    }
+                }
+            }
+        }
+        Ok::<(), core::convert::Infallible>(())
+    });
+    ([r, g, b], a)
 }
 
 /// Splits interleaved 3-channel RGB into three planes through `convert`,

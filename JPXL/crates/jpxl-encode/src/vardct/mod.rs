@@ -42,11 +42,12 @@ pub use dump::dump;
 pub use error::{PlanError, PlanResult};
 pub use geometry::{BlockGrid, Rect, SectionKind, VardctGeometry};
 pub use plan::{
-    COMPACT_OVERFLOW_SENTINEL, CflGrid, CoeffSlice, EmissionPlan, EntropyModelPlan, EntropyPlan,
-    ExtraChannelDecision, FrameDecision, FrameExtensions, HfBlockContextPlan, HfPassEntropyPlan,
-    HistogramPlan, HybridUintPlan, LfDecision, LfGroupPlan, LfQuantPlanes, OrderSet, PixelPlan,
-    QuantizedFrameIr, QuantizedLfGroup, QuantizerDecision, RestorationDecision, SectionLayout,
-    SharpnessGrid, SpatialPlan, VarblockCoefficients, VarblockDecision,
+    COMPACT_OVERFLOW_SENTINEL, CflGrid, CoeffSlice, EmissionPlan, EncodedBitSlice,
+    EntropyModelPlan, EntropyPlan, ExtraChannelDecision, FrameDecision, FrameExtensions,
+    HfBlockContextPlan, HfPassEntropyPlan, HistogramPlan, HybridUintPlan, LfDecision, LfGroupPlan,
+    LfQuantPlanes, OrderSet, PixelPlan, PreEncodedExtraChannels, QuantizedFrameIr,
+    QuantizedLfGroup, QuantizerDecision, RestorationDecision, SectionLayout, SharpnessGrid,
+    SpatialPlan, VarblockCoefficients, VarblockDecision,
 };
 pub use sink::{CensusSink, HfEventSink};
 pub use size::{CodestreamSizing, Emission, SectionSize};
@@ -61,6 +62,6 @@ pub use walk::{
 pub use write::{
     census_frame, census_frame_with_executor, census_pass_with_executor, check_supported,
     emit_codestream, emit_codestream_with, emit_codestream_with_executor, pass_slice_for,
-    plan_pre_contexts, price_codestream, price_codestream_with, walk_frame, walk_pass,
-    write_codestream, write_codestream_with,
+    plan_pre_contexts, preencode_extra_channels, price_codestream, price_codestream_with,
+    walk_frame, walk_pass, write_codestream, write_codestream_with,
 };

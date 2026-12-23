@@ -133,9 +133,11 @@ const PREDICTOR_CANDIDATES: &[Predictor] = &[
     Predictor::AverageAll,
 ];
 
-/// Static Table H.4 property indices tried for splits (`0` channel index plus
-/// `4..=15` neighbourhood magnitudes, signed gradients, and H.5 `max_error`).
-const SPLIT_PROPERTIES: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+/// Table H.4 property indices tried for splits (`0` channel index, `4..=15`
+/// neighbourhood magnitudes, signed gradients, and H.5 `max_error`, plus
+/// `16, 18` previous-channel magnitude and gradient residual verified across
+/// `jpxl-decode`, `djxl 0.13.0`, and `jxl-oxide 0.12.6`).
+const SPLIT_PROPERTIES: &[u32] = &[0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18];
 
 /// Signed and magnitude thresholds tried for `property > value` decisions.
 const SPLIT_THRESHOLDS: &[i32] = &[-64, -16, -4, -1, 0, 1, 2, 4, 8, 16, 32, 64, 128, 256];
@@ -737,7 +739,7 @@ pub(crate) fn plan_for_with_store(
             let tree = build_palette_ma_tree(&fwd);
             (fwd, tree)
         });
-        let delta_cand = if budget.sort_palette && num_c >= 3 {
+        let delta_cand = if exact_cand.is_none() && budget.sort_palette && num_c >= 3 {
             let inferred_bps = if planes
                 .iter()
                 .flat_map(|p| p.iter().step_by(16))
@@ -1490,11 +1492,22 @@ fn learn_ma_tree_fast(
     thresholds.dedup();
 
     let num_preds = budget.predictors.len();
+    let expected_plane_len = (width as usize).saturating_mul(height as usize);
+    let uniform_multi =
+        score_planes.len() >= 2 && score_planes.iter().all(|p| p.len() == expected_plane_len);
     let active_props: Vec<u32> = budget
         .split_properties
         .iter()
         .copied()
-        .filter(|&p| !(p == 0 && score_planes.len() <= 1))
+        .filter(|&p| {
+            if p == 0 && score_planes.len() <= 1 {
+                return false;
+            }
+            if p >= 16 && !uniform_multi {
+                return false;
+            }
+            true
+        })
         .collect();
     let num_props = active_props.len();
     let num_t_bins = thresholds.len() + 1;
@@ -1523,6 +1536,26 @@ fn learn_ma_tree_fast(
                 )
                 .map_or(0, |&v| i64::from(v))
         };
+        let prev_views: Vec<modular::PrevChannel<'_>> = if uniform_multi && ch_idx > 0 {
+            score_planes
+                .get(..ch_idx)
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+                .map(|p| modular::PrevChannel {
+                    data: p.as_slice(),
+                    stride: width,
+                    rect: modular::Rect {
+                        x0: 0,
+                        y0: 0,
+                        width,
+                        height,
+                    },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let wp_slice = wp_per_plane.get(ch_idx).map_or(&[][..], Vec::as_slice);
         let mut wp_cursor = 0usize;
         for &y in &rows {
@@ -1538,7 +1571,11 @@ fn learn_ma_tree_fast(
                 let props16 = modular::static_properties_at(&at, x, y, env);
                 let pb_base = s_idx * num_props;
                 for (k, &prop_id) in active_props.iter().enumerate() {
-                    let val = props16.get(prop_id as usize).copied().unwrap_or(0);
+                    let val = if prop_id >= 16 {
+                        modular::prev_channel_property(&prev_views, x, y, prop_id)
+                    } else {
+                        props16.get(prop_id as usize).copied().unwrap_or(0)
+                    };
                     let bin = thresholds.partition_point(|&t| t < val);
                     if let Some(slot) = prop_bins.get_mut(pb_base + k) {
                         *slot = bin as u8;
@@ -2183,44 +2220,42 @@ fn plan_adaptive(
     }
 
     // Branch B: continuous-tone / photographic / 16-bit / grayscale.
-    // For 1-channel grayscale, learn directly on `&planes` (zero copy, zero
-    // band seams; `learn_ma_tree_fast` caps its table at 131K samples).
-    // For multi-channel images, extract 2 deep contiguous horizontal bands
-    // (`band_h = 32..=48` rows -> ~97% seam-free interior rows for `Weighted`
-    // state warmup) so RCT screening, `learn_ma_tree_fast`, and mini-band
-    // `tune_wp_header` match `e=8` density in ~30–60 ms with ~1–2.5 MB RAM
-    // and ZERO full-frame plane clones.
+    // Extract 2 deep contiguous horizontal bands (`band_h = 32..=48` rows ->
+    // ~97% seam-free interior rows for `Weighted` state warmup) on ALL channel
+    // counts (including 1-channel grayscale, avoiding full-frame serial
+    // `WeightedState` warmup on `1920x1000` gradients) so RCT screening,
+    // `learn_ma_tree_fast`, and mini-band `tune_wp_header` finish in ~15–35 ms
+    // with ~1–2.5 MB RAM and ZERO full-frame plane clones.
     let w_usize = width as usize;
     let h_usize = height as usize;
     let target_rows = 131_072usize
         .checked_div(w_usize.saturating_mul(num_c.max(1)))
         .map_or(0, |r| r.clamp(64, 96));
-    let (mini_h, mut mini_planes): (u32, Vec<Plane>) =
-        if num_c == 1 || h_usize <= target_rows || w_usize == 0 {
-            (height, Vec::new())
-        } else {
-            const BANDS: usize = 2;
-            let band_h = (target_rows / BANDS).max(32).min(h_usize / 2);
-            let total_rows = BANDS * band_h;
-            let s0 = (h_usize / 4).min(h_usize.saturating_sub(band_h));
-            let s1 = ((h_usize * 3) / 4)
-                .saturating_sub(band_h / 2)
-                .min(h_usize.saturating_sub(band_h));
-            let starts = [s0, s1];
-            let mut out: Vec<Plane> = Vec::with_capacity(num_c);
-            for plane in planes {
-                let mut buf = Vec::with_capacity(total_rows.saturating_mul(w_usize));
-                for &sy in &starts {
-                    let from = sy.saturating_mul(w_usize);
-                    let to = (sy + band_h).saturating_mul(w_usize).min(plane.len());
-                    if let Some(slice) = plane.get(from..to) {
-                        buf.extend_from_slice(slice);
-                    }
+    let (mini_h, mut mini_planes): (u32, Vec<Plane>) = if h_usize <= target_rows || w_usize == 0 {
+        (height, Vec::new())
+    } else {
+        const BANDS: usize = 2;
+        let band_h = (target_rows / BANDS).max(32).min(h_usize / 2);
+        let total_rows = BANDS * band_h;
+        let s0 = (h_usize / 4).min(h_usize.saturating_sub(band_h));
+        let s1 = ((h_usize * 3) / 4)
+            .saturating_sub(band_h / 2)
+            .min(h_usize.saturating_sub(band_h));
+        let starts = [s0, s1];
+        let mut out: Vec<Plane> = Vec::with_capacity(num_c);
+        for plane in planes {
+            let mut buf = Vec::with_capacity(total_rows.saturating_mul(w_usize));
+            for &sy in &starts {
+                let from = sy.saturating_mul(w_usize);
+                let to = (sy + band_h).saturating_mul(w_usize).min(plane.len());
+                if let Some(slice) = plane.get(from..to) {
+                    buf.extend_from_slice(slice);
                 }
-                out.push(buf);
             }
-            (u32::try_from(total_rows).unwrap_or(height), out)
-        };
+            out.push(buf);
+        }
+        (u32::try_from(total_rows).unwrap_or(height), out)
+    };
     let use_source_direct = mini_planes.is_empty();
     let learn_stride: u32 = if use_source_direct {
         effective_cheap_stride(131_072, 4, width, height, num_c)
@@ -2274,6 +2309,10 @@ fn plan_adaptive(
         &mini_planes
     };
 
+    let smooth_plane = quick_gradient_entropy(width, mini_h, learn_view, 1) < 1.25;
+    let adaptive_max_leaves = if smooth_plane { 12 } else { 36 };
+    let adaptive_max_depth = if smooth_plane { 5 } else { 7 };
+
     let learn_budget = ModularSearchBudget {
         predictors: if gcd_step.is_some() {
             ADAPTIVE_GCD_PREDS
@@ -2286,8 +2325,8 @@ fn plan_adaptive(
             SPLIT_PROPERTIES
         },
         split_thresholds: THRESH_FINE,
-        max_tree_depth: 7,
-        max_tree_leaves: 36,
+        max_tree_depth: adaptive_max_depth,
+        max_tree_leaves: adaptive_max_leaves,
         deep_search_sample_cap: u64::MAX,
         refine_leaves: true,
         try_palette: false,
@@ -2308,13 +2347,13 @@ fn plan_adaptive(
         mini_h,
         learn_view,
         &learn_budget,
-        7,
-        36,
+        adaptive_max_depth,
+        adaptive_max_leaves,
         learn_stride,
         workers,
     )?;
 
-    if gcd_step.is_none() && tree.uses_weighted_state() {
+    if gcd_step.is_none() && !smooth_plane && tree.uses_weighted_state() {
         // Tune `WpHeader` on the compact mini-band (for direct 1-ch frames
         // taller than 96 rows, tune on a center 64-row slice to keep < 3 ms).
         let (wp_h, wp_shared): (u32, Vec<modular::SharedPlane>) = if !mini_planes.is_empty()
