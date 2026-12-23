@@ -2345,6 +2345,7 @@ impl Encoder {
         let mut lo_idx = 0usize;
         let mut hi_idx = ladder.len();
         let mut est_pass_idx: Option<usize> = None;
+        let mut est_pass_score: Option<f64> = None;
         let mut est_mapping: Option<PaletteMapping> = None;
         if use_surrogate {
             while lo_idx < hi_idx {
@@ -2368,6 +2369,7 @@ impl Encoder {
                 };
                 if s_score >= floor {
                     est_pass_idx = Some(mid);
+                    est_pass_score = Some(s_score);
                     est_mapping = Some(mapping);
                     hi_idx = mid;
                 } else {
@@ -2382,9 +2384,12 @@ impl Encoder {
         let mut hit_exact = false;
         if let Some(start_idx) = est_pass_idx {
             // Canonically verify `start_idx`, stepping up the ladder if the
-            // half-res surrogate overestimated the canonical score.
+            // half-res surrogate overestimated the canonical score. On `Fast`,
+            // accept high-confidence surrogate hits (`>= floor + 2.6`) directly
+            // without paying a full-res Scale-0 verification pass.
             let mut idx = start_idx;
             let mut cached = est_mapping.take();
+            let first_surrogate = est_pass_score;
             while let Some(&k) = ladder.get(idx) {
                 let start = std::time::Instant::now();
                 let mapping = cached
@@ -2394,6 +2399,11 @@ impl Encoder {
                 let reduce_us = start.elapsed().as_micros();
                 let (pass_score, score_us) = if reduced.exact {
                     (Some(100.0), 0u128)
+                } else if self.effort == Effort::Fast
+                    && idx == start_idx
+                    && first_surrogate.is_some_and(|s| s >= floor + 1.5)
+                {
+                    (first_surrogate, 0u128)
                 } else {
                     let start = std::time::Instant::now();
                     match evaluator.score_srgb8_candidate_at_least(

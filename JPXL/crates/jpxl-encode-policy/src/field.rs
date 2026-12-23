@@ -104,6 +104,12 @@ pub enum AqMode {
     /// row-1 overhead stays compact while shifting bits from masked texture to
     /// visible low-frequency luma and clean edges.
     PsychovisualMasked,
+    /// Multi-scale texture-vs-edge spatial masking AQ (`baseline = 6`, `HfMul`
+    /// in `3..=12`): separates strictly interior isotropic texture
+    /// (`erode_min_3x3` of orientation-penalized Laplacian+std activity) from
+    /// coherent step edges (`dilate_max_3x3` halo guard) and smooth low-freq
+    /// luma/dark gradients (`Y_lp`/`blk8` protection).
+    MultiScaleMasked,
 }
 
 /// The `HfMul` baseline the fine lattice is factored around: `global_scale`
@@ -276,6 +282,9 @@ impl DesiredQuantField {
             }
             AqMode::PsychovisualMasked => {
                 return Some(Self::build_psychovisual_masked(atlas, tuning));
+            }
+            AqMode::MultiScaleMasked => {
+                return Some(Self::build_multiscale_masked(atlas, tuning));
             }
         };
         let edge_refine = mode == AqMode::EdgeRefine;
@@ -810,6 +819,151 @@ impl DesiredQuantField {
             adj: smoothed.into_boxed_slice(),
             fine: true,
             preferred_baseline: PSYCHOVISUAL_BASELINE,
+        }
+    }
+
+    /// Builds [`AqMode::MultiScaleMasked`] on the compact `baseline = 6` lattice
+    /// (`HfMul` in `3..=12`), explicitly separating interior isotropic masking
+    /// texture from directional step edges (with a 1-block halo guard) and
+    /// smooth low-frequency luma / dark gradients (`Y_lp` / `blk8`).
+    fn build_multiscale_masked(atlas: &AnalysisAtlas, tuning: AqTuning) -> Self {
+        let grid = atlas.grid();
+        let w = usize::try_from(grid.width).unwrap_or(0);
+        let h = usize::try_from(grid.height).unwrap_or(0);
+        let count = w.saturating_mul(h);
+        if count == 0 {
+            return Self {
+                width: grid.width,
+                adj: Box::new([]),
+                fine: true,
+                preferred_baseline: COMPACT_BASELINE,
+            };
+        }
+
+        let mut raw_tex = Vec::with_capacity(count);
+        let mut raw_edge = Vec::with_capacity(count);
+        let mut std_8_vec = Vec::with_capacity(count);
+        let mut luma_mean = Vec::with_capacity(count);
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let Some(f) = atlas.atom(x, y) else {
+                    raw_tex.push(0.0);
+                    raw_edge.push(0.0);
+                    std_8_vec.push(0.0);
+                    luma_mean.push(0.5);
+                    continue;
+                };
+                let mad_8 = (f.noise_mad_y * 255.0).max(0.0);
+                let std_8 = f.variance_xyb[1].max(0.0).sqrt() * 255.0;
+                let coh = f.orientation_coherence_y.clamp(0.0, 1.0);
+                let asym = f.flat_side_asymmetry_y.clamp(0.0, 1.0);
+                let isotropy = (1.0 - 0.85 * coh) * (1.0 - 0.90 * asym);
+                let energy = 0.70 * mad_8 * mad_8 + 0.30 * std_8 * std_8;
+                raw_tex.push((1.0 + energy).log2() * isotropy);
+
+                let amp_8 = (f.dynamic_range_y * 255.0).clamp(0.0, 255.0);
+                let edge = ((amp_8 - 10.0).max(0.0) / 45.0).clamp(0.0, 1.25) * asym.max(0.45 * coh);
+                raw_edge.push(edge);
+                std_8_vec.push(std_8);
+                luma_mean.push(f.mean_xyb[1].clamp(0.0, 1.0));
+            }
+        }
+
+        let interior_tex = erode_min_3x3(&raw_tex, grid.width, grid.height);
+        // 3x3 halo-protected edge guard: full weight on self, 0.55x on immediate
+        // neighbours so ringing cannot spill across a sharp edge boundary.
+        let mut edge_guard = Vec::with_capacity(count);
+        for y in 0..h {
+            for x in 0..w {
+                let self_e = raw_edge.get(y * w + x).copied().unwrap_or(0.0);
+                let mut neigh_max = 0.0f32;
+                for ny in y.saturating_sub(1)..(y + 2).min(h) {
+                    for nx in x.saturating_sub(1)..(x + 2).min(w) {
+                        if nx == x && ny == y {
+                            continue;
+                        }
+                        if let Some(&v) = raw_edge.get(ny * w + nx) {
+                            neigh_max = neigh_max.max(v);
+                        }
+                    }
+                }
+                edge_guard.push(self_e.max(0.55 * neigh_max));
+            }
+        }
+
+        let scale = (tuning.strength / AQ_STRENGTH.max(1e-6)).clamp(0.0, 4.0);
+        let cap = (0.55 * scale).min(tuning.clamp);
+        let mut raw = Vec::with_capacity(count);
+        for i in 0..count {
+            let itex = interior_tex.get(i).copied().unwrap_or(0.0);
+            let eg = edge_guard.get(i).copied().unwrap_or(0.0);
+            let s8 = std_8_vec.get(i).copied().unwrap_or(0.0);
+            let ym = luma_mean.get(i).copied().unwrap_or(0.5);
+
+            let tex_coarsen = ((itex - 1.8).max(0.0) * 0.14).clamp(0.0, 0.55);
+            let smooth = (1.0 - (s8 / 8.0).clamp(0.0, 1.0)) * (1.0 - eg.clamp(0.0, 1.0));
+            let weber_dark = (0.45 - ym).clamp(-0.30, 0.45);
+            let smooth_refine =
+                -0.18 * smooth - 0.22 * weber_dark.max(0.0) + 0.08 * (-weber_dark).max(0.0);
+            let a = if eg > 0.12 {
+                (-0.32 * eg * scale).clamp(-cap, 0.0)
+            } else {
+                ((tex_coarsen + smooth_refine) * scale).clamp(-cap, cap)
+            };
+            raw.push(a);
+        }
+
+        // Separable 2D IIR smoothing keeps `BlockInfo` row-1 Modular cost tiny
+        // while keeping edge-guard blocks strictly `<= 0`.
+        let mut smoothed = raw.clone();
+        const ALPHA_X: f32 = 0.28;
+        const ALPHA_Y: f32 = 0.22;
+        for y in 0..h {
+            let row_start = y * w;
+            for x in 1..w {
+                let prev = smoothed.get(row_start + x - 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA_X) * *cur + ALPHA_X * prev;
+                }
+            }
+            for x in (0..w.saturating_sub(1)).rev() {
+                let next = smoothed.get(row_start + x + 1).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(row_start + x) {
+                    *cur = (1.0 - ALPHA_X) * *cur + ALPHA_X * next;
+                }
+            }
+        }
+        for x in 0..w {
+            for y in 1..h {
+                let prev = smoothed.get((y - 1) * w + x).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(y * w + x) {
+                    *cur = (1.0 - ALPHA_Y) * *cur + ALPHA_Y * prev;
+                }
+            }
+            for y in (0..h.saturating_sub(1)).rev() {
+                let next = smoothed.get((y + 1) * w + x).copied().unwrap_or(0.0);
+                if let Some(cur) = smoothed.get_mut(y * w + x) {
+                    *cur = (1.0 - ALPHA_Y) * *cur + ALPHA_Y * next;
+                }
+            }
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "mean of clamped f32 octave adjustments stays far inside f32"
+        )]
+        let mean_s = (smoothed.iter().map(|&v| f64::from(v)).sum::<f64>() / count as f64) as f32;
+        for (i, s) in smoothed.iter_mut().enumerate() {
+            *s -= mean_s;
+            if edge_guard.get(i).copied().unwrap_or(0.0) > 0.12 {
+                *s = s.min(0.0);
+            }
+            *s = s.clamp(-cap, cap);
+        }
+        Self {
+            width: grid.width,
+            adj: smoothed.into_boxed_slice(),
+            fine: true,
+            preferred_baseline: COMPACT_BASELINE,
         }
     }
 }

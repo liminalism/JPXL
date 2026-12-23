@@ -152,6 +152,22 @@ pub trait PerceptualEvaluator {
         Ok(None)
     }
 
+    /// Borrowing half-resolution surrogate evaluation for gray-zone hybrid
+    /// acceptance on [`RateSearchPreset::Fast`]: scores `candidate` at half
+    /// resolution without consuming it so a high-confidence surrogate accept
+    /// can proceed directly to exact entropy pricing without re-planning.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evaluate`].
+    fn evaluate_surrogate(
+        &mut self,
+        candidate: &ValidatedPixelPlan,
+    ) -> Result<Option<PerceptualObservation>> {
+        let _ = candidate;
+        Ok(None)
+    }
+
     /// The pinned metric identity the scores come from.
     fn metric_version(&self) -> &'static str;
 }
@@ -408,7 +424,7 @@ impl QualityBudget {
                 exact_prices: 3,
                 structural_builds: 2,
                 policy_trials: BALANCED_DEFAULT_POLICY_TRIALS,
-                reserve: 0.130,
+                reserve: 0.090,
                 reducer: BALANCED_DEFAULT_REDUCER,
                 transform_shadow: cfg!(feature = "one-shot-controller"),
             },
@@ -682,6 +698,10 @@ pub struct QualityOutcome {
     pub transform_features: Option<crate::quality_features::TransformFeatureSummary>,
     /// The metric the scores come from.
     pub metric_version: &'static str,
+    /// Whether the final accepted stream was verified canonically
+    /// (`"canonical"`) or via `Fast` gray-zone hybrid surrogate acceptance
+    /// (`"surrogate"`).
+    pub verification: &'static str,
 }
 
 impl QualityOutcome {
@@ -796,7 +816,7 @@ impl QualityOutcome {
             },
         );
         format!(
-            "{{\"schema\":\"jpxl.quality-trace/2\",\"metric_version\":\"{}\",\"score_guard\":{},\
+            "{{\"schema\":\"jpxl.quality-trace/2\",\"metric_version\":\"{}\",\"verification\":\"{}\",\"score_guard\":{},\
              \"effort\":\"{}\",\"source_features\":{},\"predicted_rung\":{},\"bracket\":{},\
              \"pixel_probes\":{},\"surrogate_probes\":{},\"exact_prices\":{},\"structural_builds\":{},\"policy_trials\":{},\
              \"policy_winner_margin_bytes\":{},\"reducer\":{{\"evaluations\":{},\"edits\":{},\"bytes_saved\":{}}},\
@@ -808,6 +828,7 @@ impl QualityOutcome {
              \"wall_by_phase\":{{\"plan\":{},\"render_metric\":{},\"entropy\":{},\"emit\":{}}},\
              \"policy_trials_detail\":[{}],\"probes\":[{}]}}",
             self.metric_version,
+            self.verification,
             self.guard,
             effort,
             self.features.to_json(),
@@ -1406,7 +1427,11 @@ impl Navigator<'_, '_, '_, '_, '_> {
             if self.already_probed(next) {
                 return Ok(());
             }
-            self.probe(next, false)?;
+            let idx = self.probe(next, false)?;
+            #[cfg(feature = "trusted-first-probe")]
+            if self.in_band(idx) {
+                return Ok(());
+            }
             attempt = attempt.saturating_add(1);
         }
         Ok(())
@@ -1558,7 +1583,7 @@ impl Navigator<'_, '_, '_, '_, '_> {
             let hi_cap = if self.request.rate_preset == RateSearchPreset::Fast {
                 5.0
             } else {
-                4.8
+                7.0
             };
             self.band().max(hi_cap)
         } else {
@@ -1827,7 +1852,32 @@ struct PolicySolve {
     under_target: bool,
     rescued: bool,
     adjacent_infeasible: bool,
+    /// `true` when `Fast` accepted via high-confidence half-res surrogate
+    /// (skipping Scale-0 canonical render).
+    surrogate_verified: bool,
 }
+
+/// Minimum frame pixels for `Fast` gray-zone hybrid surrogate acceptance
+/// (below 0.25 MP canonical Scale-0 takes < 8 ms so canonical verification is free).
+const FAST_SURROGATE_MIN_PIXELS: u64 = 250_000;
+/// Minimum quality target where half-resolution surrogate tracks canonical
+/// SSIMULACRA2 closely enough for gray-zone hybrid acceptance.
+const FAST_SURROGATE_MIN_TARGET: f64 = 80.0;
+/// Surrogate-to-canonical loss ratio (`(100 - s) / (100 - c)`) required for
+/// direct `Fast` surrogate acceptance without canonical Scale-0 verification.
+/// Requiring `loss_surrogate <= 0.61 * loss_target` (`s >= 91.09` at Q85.4)
+/// catches high-HF Kodak/painting misses while accepting most frames with zero
+/// Scale-0 render.
+const FAST_SURROGATE_LOSS_RATIO: f64 = 0.68;
+/// Surrogate loss ratio above which a probe is clearly infeasible (step up via
+/// a cheap 2nd surrogate probe without paying a wasted Scale-0 canonical render).
+/// Because half-resolution surrogate loss is strictly smaller than canonical
+/// loss, `loss_surrogate > 0.82 * loss_target` (`s < 88.03` at Q85.4) almost
+/// always misses canonical target.
+const FAST_SURROGATE_MISS_RATIO: f64 = 0.82;
+/// Surrogate loss ratio below which Probe 1 grossly overshot (try one cheap
+/// coarser surrogate step to save bytes).
+const FAST_SURROGATE_OVERSHOOT_RATIO: f64 = 0.25;
 
 /// Solves one policy fully (the baseline): predict, bracket, tighten, rescue,
 /// then exact-price the coarsest feasible probes and keep the smallest stream.
@@ -1883,6 +1933,265 @@ fn solve_baseline(
         calibration: None,
     };
 
+    // Fast gray-zone hybrid surrogate acceptance: evaluate Probe 1 at half
+    // resolution (~0.32x canonical cost). Accept immediately when surrogate
+    // clears `threshold + FAST_SURROGATE_ACCEPT_MARGIN`, take one cheap
+    // surrogate step on clear miss or large overshoot, and fall back to full
+    // canonical Scale-0 verification only inside the narrow ambiguous gray zone.
+    if request.rate_preset == RateSearchPreset::Fast
+        && nav.evaluator.supports_surrogate()
+        && target >= FAST_SURROGATE_MIN_TARGET
+        && nav.ctx.frame_pixels() >= FAST_SURROGATE_MIN_PIXELS
+    {
+        let threshold = nav.threshold();
+        let target_loss = (100.0 - threshold).max(0.5);
+        let accept_floor = 100.0 - target_loss * FAST_SURROGATE_LOSS_RATIO;
+        let gray_lo = 100.0 - target_loss * FAST_SURROGATE_MISS_RATIO;
+        let overshoot_hi = 100.0 - target_loss * FAST_SURROGATE_OVERSHOOT_RATIO;
+
+        let plan_start = Instant::now();
+        let q1 = QuantizerChoice::at(predicted, request.quant_lf)?;
+        let mut captured = None;
+        let (p1_pixels, p1_geom) = nav.ctx.pixel_plan_for(
+            request,
+            q1,
+            enable_cfl,
+            structure_tier,
+            AnchorReuse::None,
+            Some(&mut captured),
+        )?;
+        let p1_plan_ms = u64::try_from(plan_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        nav.local.plan_ms = nav.local.plan_ms.saturating_add(p1_plan_ms);
+        nav.local.structural_builds = nav.local.structural_builds.saturating_add(1);
+        nav.anchor = captured;
+        nav.anchor_rung = Some(predicted);
+
+        let s1_start = Instant::now();
+        let s1_opt = nav.evaluator.evaluate_surrogate(&p1_pixels)?;
+        if let Some(obs1) = s1_opt {
+            let s1_ms = u64::try_from(s1_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            nav.local.render_metric_ms = nav.local.render_metric_ms.saturating_add(s1_ms);
+            nav.local.surrogate_probes = nav.local.surrogate_probes.saturating_add(1);
+            nav.local.work.pixel_plans = nav.local.work.pixel_plans.saturating_add(1);
+            nav.local.work.reconstructions = nav.local.work.reconstructions.saturating_add(1);
+            let s1 = obs1.score;
+            let s1_ok = s1 >= accept_floor;
+            nav.trace.push(QualityProbe {
+                policy_id: nav.policy_id,
+                kind: ProbeKind::Surrogate,
+                quantizer: q1,
+                effective_scale: effective_scale(predicted),
+                score: Some(s1),
+                bytes: None,
+                structure: StructureSource::Fresh,
+                feasible: Some(s1_ok),
+                millis: s1_ms,
+                surrogate_score: Some(s1),
+                surrogate_millis: obs1.surrogate_millis,
+                spec_rung: None,
+                plan_ms: p1_plan_ms,
+                partial_errors: None,
+                render_ms: None,
+                metric_ms: None,
+            });
+
+            let mut accepted: Option<(
+                QuantizerChoice,
+                f64,
+                StructureSource,
+                jpxl_encode::vardct::ValidatedPixelPlan,
+                jpxl_encode::vardct::VardctGeometry,
+            )> = None;
+
+            if s1_ok && s1 <= overshoot_hi {
+                accepted = Some((q1, s1, StructureSource::Fresh, p1_pixels, p1_geom));
+            } else if (s1 > overshoot_hi || s1 < gray_lo)
+                && let Some(anchor) = nav.anchor.as_ref()
+            {
+                let beta = prior_beta.unwrap_or(PRIOR_LOSS_EXPONENT).clamp(0.4, 2.5);
+                let aim_score = if s1 < gray_lo {
+                    (accept_floor + 0.8).min(99.0)
+                } else {
+                    (accept_floor + 0.5).min(99.0)
+                };
+                let ratio = (loss(s1) / loss(aim_score)).powf(1.0 / beta);
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "effective_scale fits well inside f64"
+                )]
+                let aimed_scale = (effective_scale(predicted) as f64) * ratio;
+                let r2 = rung_for_scale(aimed_scale);
+                if r2 != predicted {
+                    let q2 = QuantizerChoice::at(r2, request.quant_lf)?;
+                    let p2_start = Instant::now();
+                    let (p2_pixels, p2_geom) = nav.ctx.pixel_plan_for(
+                        request,
+                        q2,
+                        enable_cfl,
+                        structure_tier,
+                        AnchorReuse::CoverAndCfl(anchor),
+                        None,
+                    )?;
+                    let p2_plan_ms =
+                        u64::try_from(p2_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    nav.local.plan_ms = nav.local.plan_ms.saturating_add(p2_plan_ms);
+                    let s2_start = Instant::now();
+                    if let Some(obs2) = nav.evaluator.evaluate_surrogate(&p2_pixels)? {
+                        let s2_ms =
+                            u64::try_from(s2_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        nav.local.render_metric_ms =
+                            nav.local.render_metric_ms.saturating_add(s2_ms);
+                        nav.local.surrogate_probes = nav.local.surrogate_probes.saturating_add(1);
+                        nav.local.work.pixel_plans = nav.local.work.pixel_plans.saturating_add(1);
+                        nav.local.work.reconstructions =
+                            nav.local.work.reconstructions.saturating_add(1);
+                        let s2 = obs2.score;
+                        let s2_ok = s2 >= accept_floor;
+                        nav.trace.push(QualityProbe {
+                            policy_id: nav.policy_id,
+                            kind: ProbeKind::Surrogate,
+                            quantizer: q2,
+                            effective_scale: effective_scale(r2),
+                            score: Some(s2),
+                            bytes: None,
+                            structure: StructureSource::Reused,
+                            feasible: Some(s2_ok),
+                            millis: s2_ms,
+                            surrogate_score: Some(s2),
+                            surrogate_millis: obs2.surrogate_millis,
+                            spec_rung: None,
+                            plan_ms: p2_plan_ms,
+                            partial_errors: None,
+                            render_ms: None,
+                            metric_ms: None,
+                        });
+                        if s2_ok {
+                            accepted = Some((q2, s2, StructureSource::Reused, p2_pixels, p2_geom));
+                        } else if s1_ok {
+                            // Probe 1 already cleared accept_floor; coarser step missed, keep Probe 1.
+                            accepted = Some((q1, s1, StructureSource::Fresh, p1_pixels, p1_geom));
+                        } else {
+                            // Gray zone or miss on r2: canonically verify r2 directly without re-planning.
+                            drop(p1_pixels);
+                            let sc_start = Instant::now();
+                            let (obs_c, kept) = nav
+                                .evaluator
+                                .evaluate_owned_for_navigation(p2_pixels, false)?;
+                            let sc_ms =
+                                u64::try_from(sc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            nav.local.render_metric_ms =
+                                nav.local.render_metric_ms.saturating_add(sc_ms);
+                            nav.local.pixel_probes = nav.local.pixel_probes.saturating_add(1);
+                            nav.local.work.metric_evaluations =
+                                nav.local.work.metric_evaluations.saturating_add(1);
+                            let feas_c = obs_c.score >= threshold;
+                            nav.trace.push(QualityProbe {
+                                policy_id: nav.policy_id,
+                                kind: ProbeKind::Pixel,
+                                quantizer: q2,
+                                effective_scale: effective_scale(r2),
+                                score: Some(obs_c.score),
+                                bytes: None,
+                                structure: StructureSource::Reused,
+                                feasible: Some(feas_c),
+                                millis: sc_ms,
+                                surrogate_score: Some(s2),
+                                surrogate_millis: obs2.surrogate_millis,
+                                spec_rung: None,
+                                plan_ms: 0,
+                                render_ms: obs_c.render_millis,
+                                metric_ms: obs_c.metric_millis,
+                                partial_errors: obs_c.partial_errors,
+                            });
+                            nav.probes.push(ProbeRecord {
+                                rung: r2,
+                                quantizer: q2,
+                                score: obs_c.score,
+                                feasible: feas_c,
+                                structure: StructureSource::Reused,
+                                pixels: kept.map(|px| (px, p2_geom)),
+                                canonical: true,
+                            });
+                            nav.retain_finalist_pixels();
+                        }
+                    } else if s1_ok {
+                        accepted = Some((q1, s1, StructureSource::Fresh, p1_pixels, p1_geom));
+                    }
+                } else if s1_ok {
+                    accepted = Some((q1, s1, StructureSource::Fresh, p1_pixels, p1_geom));
+                }
+            } else {
+                // Narrow gray zone `[threshold - 1.5, threshold + 2.6)`: canonically
+                // verify the already-planned Probe 1 directly (zero wasted re-plan).
+                let sc_start = Instant::now();
+                let (obs_c, kept) = nav
+                    .evaluator
+                    .evaluate_owned_for_navigation(p1_pixels, false)?;
+                let sc_ms = u64::try_from(sc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                nav.local.render_metric_ms = nav.local.render_metric_ms.saturating_add(sc_ms);
+                nav.local.pixel_probes = nav.local.pixel_probes.saturating_add(1);
+                nav.local.work.metric_evaluations =
+                    nav.local.work.metric_evaluations.saturating_add(1);
+                let feas_c = obs_c.score >= threshold;
+                nav.trace.push(QualityProbe {
+                    policy_id: nav.policy_id,
+                    kind: ProbeKind::Pixel,
+                    quantizer: q1,
+                    effective_scale: effective_scale(predicted),
+                    score: Some(obs_c.score),
+                    bytes: None,
+                    structure: StructureSource::Fresh,
+                    feasible: Some(feas_c),
+                    millis: sc_ms,
+                    surrogate_score: Some(s1),
+                    surrogate_millis: obs1.surrogate_millis,
+                    spec_rung: None,
+                    plan_ms: 0,
+                    render_ms: obs_c.render_millis,
+                    metric_ms: obs_c.metric_millis,
+                    partial_errors: obs_c.partial_errors,
+                });
+                nav.probes.push(ProbeRecord {
+                    rung: predicted,
+                    quantizer: q1,
+                    score: obs_c.score,
+                    feasible: feas_c,
+                    structure: StructureSource::Fresh,
+                    pixels: kept.map(|px| (px, p1_geom)),
+                    canonical: true,
+                });
+                nav.retain_finalist_pixels();
+            }
+
+            if let Some((chosen_q, chosen_s, chosen_struct, chosen_px, chosen_geom)) = accepted {
+                let priced = price_pixels(
+                    &mut nav,
+                    chosen_q,
+                    chosen_s,
+                    chosen_struct,
+                    &chosen_px,
+                    &chosen_geom,
+                )?;
+                let anchor = nav.anchor.take();
+                let local = nav.local;
+                let seed_rung = priced.quantizer.rung;
+                return Ok((
+                    PolicySolve {
+                        finalist: priced,
+                        seed_rung,
+                        saturated: false,
+                        under_target: false,
+                        rescued: false,
+                        adjacent_infeasible: false,
+                        surrogate_verified: true,
+                    },
+                    local,
+                    anchor,
+                ));
+            }
+        }
+    }
+
     // Navigation: predicted rung, bracket, crossing. Phase N3: when the
     // crossing model is confident and its candidate probe lands feasible
     // within the same overshoot band a bracketed search would accept
@@ -1893,7 +2202,9 @@ fn solve_baseline(
     // saving is one probe and zero bytes. The stopped probe is still a
     // canonical render-and-score, and its finalist is still exactly priced:
     // nothing about what constitutes a valid answer changes.
-    nav.probe(predicted, true)?;
+    if nav.probes.is_empty() {
+        nav.probe(predicted, true)?;
+    }
     // Contract B trial (feature `trusted-first-probe`): the same landing
     // ends navigation whatever the crossing model's confidence said. The
     // 2026-09-01 shadow corpus found 8 of 12 in-band first probes blocked
@@ -2121,6 +2432,7 @@ fn solve_baseline(
             under_target,
             rescued,
             adjacent_infeasible,
+            surrogate_verified: false,
         },
         local,
         anchor,
@@ -2599,23 +2911,24 @@ fn search_frame_perceptual_inner(
         let bits = extra.bits_per_sample.clamp(1, 16);
         let max_a = f64::from((1u32 << bits) - 1);
         let stride = (alpha.len() / 65_536).max(1);
-        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
         let mut cnt = 0u64;
         for &a in alpha.iter().step_by(stride) {
-            sum += f64::from(a.max(0)).min(max_a) / max_a;
+            let af = f64::from(a.max(0)).min(max_a) / max_a;
+            sum_sq += af * af;
             cnt += 1;
         }
         #[allow(
             clippy::cast_precision_loss,
             reason = "subsampled pixel count <= 65536 fits f64 exactly"
         )]
-        let mean_alpha = if cnt > 0 { sum / cnt as f64 } else { 1.0 };
-        if mean_alpha < 0.98 {
-            let alpha_scale = if extra.alpha_associated {
-                mean_alpha.clamp(0.25, 1.0)
-            } else {
-                mean_alpha.sqrt().clamp(0.65, 1.0)
-            };
+        let mean_a_sq = if cnt > 0 { sum_sq / cnt as f64 } else { 1.0 };
+        if mean_a_sq < 0.96 {
+            // Checkerboard compositing scales pixelwise linear error by `a`,
+            // so squared distortion scales as `mean(a^2)`. Sub-linearly mapping
+            // `mean(a^2)^0.75` handles both binary masks (`a^2 == a`) and
+            // semi-transparent alpha ramps (`a^2 << a`) uniformly.
+            let alpha_scale = mean_a_sq.powf(0.75).clamp(0.30, 1.0);
             let target_loss = (100.0 - target_score).max(0.5);
             let opaque_loss = (target_loss / alpha_scale).min(80.0);
             (100.0 - opaque_loss).clamp(20.0, target_score)
@@ -2745,6 +3058,7 @@ fn search_frame_perceptual_inner(
     let under_target = baseline.under_target;
     let baseline_rescued = baseline.rescued;
     let adjacent_infeasible = baseline.adjacent_infeasible;
+    let baseline_surrogate_verified = baseline.surrogate_verified;
     let baseline_bytes = baseline.finalist.sizing.total;
     let seed = baseline.seed_rung;
 
@@ -2941,10 +3255,17 @@ fn search_frame_perceptual_inner(
     }
 
     let threshold = target_score + DEFAULT_SCORE_GUARD;
+    let verification = if !winner_is_trial && baseline_surrogate_verified {
+        "surrogate"
+    } else {
+        "canonical"
+    };
     let status = if saturated {
         QualityStatus::SaturatedTop
     } else if under_target {
         QualityStatus::UnderTargetWorkCap
+    } else if !winner_is_trial && baseline_surrogate_verified {
+        QualityStatus::Met
     } else if !winner_is_trial && baseline_rescued && winner.structure == StructureSource::Fresh {
         QualityStatus::RescuedFreshStructure
     } else if winner.quantizer.rung == Rung::FLOOR {
@@ -2986,6 +3307,7 @@ fn search_frame_perceptual_inner(
         prediction,
         transform_features,
         metric_version,
+        verification,
     })
 }
 

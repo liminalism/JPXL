@@ -233,12 +233,34 @@ fn exhaustive_status_is_reserved_for_an_explicit_quality_request() {
     let target = RateTarget::Bytes(900);
     let mut request = EncodeRequest::for_target(target);
     request.rate_preset = RateSearchPreset::Quality;
+    request.exhaustive_rate = true;
 
     let outcome = encode_srgb8_to_target(width, height, &source, &request, target)
-        .expect("Quality reference search");
+        .expect("Quality exhaustive reference search");
     assert_eq!(outcome.status, RateStatus::ExhaustiveReference);
     assert_eq!(outcome.stats.fresh_structure_rescues, 0);
     assert_eq!(outcome.stats.rescue_prices, 0);
+}
+
+#[cfg(feature = "anchor-sketch")]
+#[test]
+fn default_quality_preset_uses_bounded_rate_and_empirical_trellis() {
+    let (width, height) = (128u32, 128u32);
+    let source = test_image(width, height);
+    let target = RateTarget::BitsPerPixel(1.0);
+    let mut request = EncodeRequest::for_target(target);
+    request.rate_preset = RateSearchPreset::Quality;
+
+    let outcome = encode_srgb8_to_target(width, height, &source, &request, target)
+        .expect("bounded Quality target-rate search");
+    assert!(
+        outcome.achieved() <= target.bytes_for(width, height),
+        "Quality stream exceeds its target"
+    );
+    assert_ne!(outcome.status, RateStatus::ExhaustiveReference);
+    assert!(outcome.stats.exact_candidates <= 6);
+    let image = decode(&outcome.codestream, &Limits::default()).expect("Quality stream decodes");
+    assert_eq!((image.width, image.height), (width, height));
 }
 
 #[test]

@@ -601,6 +601,8 @@ impl Ssimulacra2 {
         height: usize,
         executor: &dyn BandExecutor,
     ) -> [ChannelTerms; 3] {
+        #[cfg(not(feature = "evaluator"))]
+        let _ = reference;
         #[cfg(feature = "evaluator")]
         if scale == 0
             && let Some(compact) = reference.compact_scale0()

@@ -18,12 +18,17 @@ const COST_ONE: u32 = 1 << COST_FRAC_BITS;
 const UNSEEN_FLOOR_Q8: u32 = 12 * COST_ONE;
 const UNSEEN_PENALTY_Q8: u32 = 2 * COST_ONE;
 
+const SMALL_VALUE_LUT_LEN: usize = 32;
+
 #[derive(Debug, Clone)]
 struct ClusterCost {
     total_log2_q8: u32,
     /// `Some(log2_q8(count))` when `count > 0`, `None` for zero-count bins.
     count_log2_q8: Box<[Option<u32>]>,
     hybrid: jpxl_entropy::HybridUintConfig,
+    /// Precomputed bit costs in `f32` for packed values `0..32` (`|q| <= 16`)
+    /// so the inner empirical §I.4 trellis DP pays a single L1 table lookup.
+    small_bits: [f32; SMALL_VALUE_LUT_LEN],
 }
 
 /// A fixed-point pricing view of one trained HF entropy model.
@@ -64,15 +69,41 @@ impl EntropyCostView {
             .map_err(|_| PolicyError::Unsupported {
                 what: "an invalid trained hybrid-uint configuration",
             })?;
+            let total_log2_q8 = log2_q8(total);
+            let count_log2_q8: Box<[Option<u32>]> = histogram
+                .counts()
+                .iter()
+                .map(|&count| (count > 0).then(|| log2_q8(u64::from(count))))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let mut small_bits = [0.0f32; SMALL_VALUE_LUT_LEN];
+            for (v, slot) in small_bits.iter_mut().enumerate() {
+                let q8 = if let Ok(split) = hybrid.tokenize(u32::try_from(v).unwrap_or(0)) {
+                    let token = usize::try_from(split.token).unwrap_or(usize::MAX);
+                    let tok_q8 = match count_log2_q8.get(token).copied().flatten() {
+                        Some(cl2) => total_log2_q8.saturating_sub(cl2),
+                        None => total_log2_q8
+                            .max(UNSEEN_FLOOR_Q8)
+                            .saturating_add(UNSEEN_PENALTY_Q8),
+                    };
+                    tok_q8.saturating_add(split.extra_bits.saturating_mul(COST_ONE))
+                } else {
+                    total_log2_q8
+                        .max(UNSEEN_FLOOR_Q8)
+                        .saturating_add(UNSEEN_PENALTY_Q8)
+                };
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "Q8 bit costs are well below 2^20; exact in f32"
+                )]
+                let bits = q8 as f32 * (1.0 / 256.0);
+                *slot = bits;
+            }
             clusters.push(ClusterCost {
-                total_log2_q8: log2_q8(total),
-                count_log2_q8: histogram
-                    .counts()
-                    .iter()
-                    .map(|&count| (count > 0).then(|| log2_q8(u64::from(count))))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
+                total_log2_q8,
+                count_log2_q8,
                 hybrid,
+                small_bits,
             });
         }
         let context_map = model
@@ -123,6 +154,38 @@ impl EntropyCostView {
                 .saturating_add(UNSEEN_PENALTY_Q8),
         };
         Ok(token_bits_q8.saturating_add(split.extra_bits.saturating_mul(COST_ONE)))
+    }
+
+    /// Fast `f32` bit-cost lookup for empirical §I.4 trellis DP.
+    ///
+    /// Uses the L1-resident `small_bits` table for packed values `< 32`
+    /// (`|q| <= 16`) and falls back to exact `cost_q8` for larger values.
+    #[must_use]
+    #[inline]
+    pub fn cost_bits_f32(&self, context: u64, value: u32) -> f32 {
+        let Some(&cluster_index) = usize::try_from(context)
+            .ok()
+            .and_then(|c| self.context_map.get(c))
+        else {
+            return 14.0;
+        };
+        let Some(cluster) = self.clusters.get(cluster_index) else {
+            return 14.0;
+        };
+        if let Some(&bits) = cluster.small_bits.get(value as usize) {
+            return bits;
+        }
+        let q8 = u32::try_from(context)
+            .ok()
+            .and_then(|c| self.cost_q8(PreContextId::new(c), value).ok())
+            .unwrap_or(UNSEEN_FLOOR_Q8 + UNSEEN_PENALTY_Q8);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Q8 bit costs are well below 2^20; exact in f32"
+        )]
+        {
+            q8 as f32 * (1.0 / 256.0)
+        }
     }
 }
 

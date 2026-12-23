@@ -340,6 +340,10 @@ pub(crate) enum EntropySearch {
     /// the default context map, and at most two frame-ranked hybrid-uint
     /// configurations per context.
     #[cfg(feature = "g5-bounded-entropy")]
+    #[allow(
+        dead_code,
+        reason = "retained for bounded-anchor navigation experiments"
+    )]
     BoundedAnchor,
     /// The same bounded model rebuilt at the exact finalist, separately
     /// attributed from anchor navigation.
@@ -617,10 +621,12 @@ fn plan_at_with_cfl_workspace(
     quant_workspace: &mut QuantizationWorkspace,
 ) -> Result<ValidatedEmissionPlan> {
     debug_assert!(
-        request.rate_preset != RateSearchPreset::Quality || matches!(reuse, AnchorReuse::None),
-        "Quality rate search must not receive a globally frozen structural anchor"
+        !request.exhaustive_rate
+            || request.rate_preset != RateSearchPreset::Quality
+            || matches!(reuse, AnchorReuse::None),
+        "Exhaustive Quality rate search must not receive a globally frozen structural anchor"
     );
-    let (pixels, geometry) = build_pixel_plan(
+    let (pixels, geometry, baseline_mul) = build_pixel_plan_with_baseline(
         frame,
         atlas,
         request,
@@ -634,7 +640,45 @@ fn plan_at_with_cfl_workspace(
         capture,
         quant_workspace,
     )?;
-    attach_entropy(&pixels, &geometry, request, entropy_search, executor)
+    let run_empirical_trellis = request.use_empirical_trellis()
+        && geometry.num_passes() == 1
+        && (matches!(entropy_search, EntropySearch::Full)
+            || (request.empirical_trellis == Some(true)
+                && !matches!(entropy_search, EntropySearch::Fast | EntropySearch::Reuse)));
+    if !run_empirical_trellis {
+        return attach_entropy(&pixels, &geometry, request, entropy_search, executor);
+    }
+    // Pass 1: train a single fast empirical HF entropy model (default block
+    // context, natural orders) to obtain per-cluster ANS bit costs in ~5 ms
+    // without paying for multi-config / multi-preset / custom-order search twice.
+    let pass1_plan = attach_entropy(&pixels, &geometry, request, EntropySearch::Fast, executor)?;
+    let precond_owned;
+    let transform_frame: &PreparedFrame = if let Some(tf) = transform_override {
+        tf
+    } else if request.restoration.gaborish {
+        precond_owned = prepare_gaborish_frame_with(frame, executor)?;
+        &precond_owned
+    } else {
+        frame
+    };
+    let refined_pixels = refine_pixels_with_empirical_trellis(
+        &pixels,
+        &pass1_plan,
+        &geometry,
+        transform_frame,
+        request,
+        baseline_mul,
+        cache,
+        executor,
+        quant_workspace,
+    )?;
+    attach_entropy(
+        &refined_pixels,
+        &geometry,
+        request,
+        entropy_search,
+        executor,
+    )
 }
 
 /// Everything a decoder's pixels depend on: source preparation, cover, CfL,
@@ -659,6 +703,41 @@ fn build_pixel_plan(
     capture: Option<&mut Option<StructuralAnchor>>,
     quant_workspace: &mut QuantizationWorkspace,
 ) -> Result<(PixelPlan, jpxl_encode::vardct::VardctGeometry)> {
+    let (pixels, geometry, _) = build_pixel_plan_with_baseline(
+        frame,
+        atlas,
+        request,
+        quantizer,
+        enable_cfl,
+        transform_override,
+        cache,
+        entropy_search,
+        executor,
+        reuse,
+        capture,
+        quant_workspace,
+    )?;
+    Ok((pixels, geometry))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal plumbing returning baseline HfMul alongside PixelPlan for empirical Pass-2 trellis"
+)]
+fn build_pixel_plan_with_baseline(
+    frame: &PreparedFrame,
+    atlas: &AnalysisAtlas,
+    request: &EncodeRequest,
+    quantizer: QuantizerChoice,
+    enable_cfl: bool,
+    transform_override: Option<&PreparedFrame>,
+    cache: &mut CandidateForwardCache,
+    entropy_search: EntropySearch,
+    executor: Option<&jpxl_encode::EncodeExecutor>,
+    reuse: AnchorReuse<'_>,
+    capture: Option<&mut Option<StructuralAnchor>>,
+    quant_workspace: &mut QuantizationWorkspace,
+) -> Result<(PixelPlan, jpxl_encode::vardct::VardctGeometry, HfMul)> {
     // Phase-0: one clean snapshot per plan_at (rate probes overwrite; last wins).
     diagnostics::reset_encode_diag();
     if request.restoration.epf_iters > 3 {
@@ -1392,7 +1471,547 @@ fn build_pixel_plan(
         };
         pixel_plan = pixel_plan.with_extensions(ext);
     }
-    Ok((pixel_plan, geometry))
+    Ok((pixel_plan, geometry, aq.baseline))
+}
+
+/// Two-pass empirical-histogram §I.4 trellis AC refinement.
+///
+/// Consumes Pass 1's trained `EntropyPlan` (exact per-cluster ANS histograms,
+/// hybrid-uint configs, context map, custom §I.3.1 coefficient orders, and
+/// block-context model), re-quantizes every varblock's HF AC coefficients in
+/// parallel across 256×256 pass groups with exact `NonZerosGrid` prediction
+/// and CfL-coupled `Y -> X, B` reconstruction, and returns the refined
+/// [`PixelPlan`] ready for final entropy training.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pass-2 trellis consumes Pass-1 plan, geometry, transform source, forward cache, and workspace"
+)]
+fn refine_pixels_with_empirical_trellis(
+    pixels: &PixelPlan,
+    pass1_plan: &ValidatedEmissionPlan,
+    geometry: &VardctGeometry,
+    transform_frame: &PreparedFrame,
+    request: &EncodeRequest,
+    baseline_mul: HfMul,
+    cache: &CandidateForwardCache,
+    executor: Option<&jpxl_encode::EncodeExecutor>,
+    quant_workspace: &mut QuantizationWorkspace,
+) -> Result<PixelPlan> {
+    use jpxl_encode::vardct::walk::{OrderTables, block_context};
+
+    let pass0 = pass1_plan
+        .plan()
+        .entropy
+        .passes
+        .first()
+        .ok_or(PolicyError::Unsupported {
+            what: "a Pass-1 entropy plan without pass 0",
+        })?;
+    let cost_view = crate::entropy_cost::EntropyCostView::from_model(&pass0.distributions)?;
+    let orders = OrderTables::from_order_set(&pass0.orders);
+    let bc_plan = &pass1_plan.plan().entropy.block_context;
+    let nb_block_ctx = bc_plan.nb_block_ctx();
+    let group_presets = &pass0.group_presets;
+
+    // Collect distinct wire HfMul values so HfQuantizers builds exact tables
+    // for every varblock in the frame.
+    let mut muls = vec![baseline_mul];
+    for lg in pixels.spatial.lf_groups.iter() {
+        for vb in lg.blocks.iter() {
+            if !muls.contains(&vb.hf_mul) {
+                muls.push(vb.hf_mul);
+            }
+        }
+    }
+    let cover_mode = request.budget.cover_mode;
+    let extended_cover = request.rate_preset != RateSearchPreset::Fast
+        && (request.quantizer_choice != QuantizerChoiceMode::Nearest
+            || request.cover_frequency_weight != CoverFrequencyWeight::Flat);
+    let quantizer_transforms = if cover_mode == CoverMode::FixedDct8x8 {
+        &FAST_TRANSFORMS[..]
+    } else if !extended_cover {
+        &SQUARE_TRANSFORMS[..]
+    } else if request.rect_dct {
+        &EXTENDED_RECT_COVER_TRANSFORMS[..]
+    } else {
+        &EXTENDED_COVER_TRANSFORMS[..]
+    };
+    let tables = quant_workspace.hf_tables(
+        quantizer_transforms,
+        request.dequant_matrices,
+        request.cover_frequency_weight,
+    )?;
+    let qdec = pixels.spatial.quantizer;
+    let hf_quants = HfQuantizers::from_tables(
+        qdec.global_scale.get(),
+        baseline_mul,
+        &muls,
+        qdec.x_qm_scale.get(),
+        qdec.b_qm_scale.get(),
+        request.cover_size_penalty,
+        QuantizerChoiceMode::TrailingTruncation,
+        request.lambda_scale,
+        tables,
+        AnchorReuse::None,
+    )?
+    .with_rate_model(request.cover_rate_model);
+
+    let lambda_lo = request.empirical_trellis_lambda_scale;
+    let lambda_hi = request.empirical_trellis_lambda_hi_scale;
+    let groups_x = geometry.frame_blocks().width.div_ceil(32);
+
+    // Partition every LF group's varblock indices into independent 256×256
+    // pass-group jobs (preserving exact raster order within each pass group).
+    struct PassGroupJob {
+        lg_idx: usize,
+        group_id: usize,
+        origin_x: u32,
+        origin_y: u32,
+        vb_indices: Vec<usize>,
+    }
+    let mut jobs: Vec<PassGroupJob> = Vec::new();
+    for (lg_idx, lg) in pixels.spatial.lf_groups.iter().enumerate() {
+        let lf_rect = geometry
+            .lf_group_rect(lg.id)
+            .ok_or(PolicyError::Unsupported {
+                what: "an LF group outside the frame geometry during empirical trellis",
+            })?;
+        let lf_bx0 = lf_rect.x0 / 8;
+        let lf_by0 = lf_rect.y0 / 8;
+        let sub_gx = lf_rect.width.div_ceil(256) as usize;
+        let sub_gy = lf_rect.height.div_ceil(256) as usize;
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); sub_gx.saturating_mul(sub_gy).max(1)];
+        for (vb_idx, vb) in lg.blocks.iter().enumerate() {
+            let sx = (vb.origin.bx() / 32) as usize;
+            let sy = (vb.origin.by() / 32) as usize;
+            let b = sy * sub_gx + sx;
+            if let Some(bucket) = buckets.get_mut(b) {
+                bucket.push(vb_idx);
+            }
+        }
+        for (b, vb_indices) in buckets.into_iter().enumerate() {
+            if vb_indices.is_empty() {
+                continue;
+            }
+            let sx = u32::try_from(b % sub_gx.max(1)).unwrap_or(0);
+            let sy = u32::try_from(b / sub_gx.max(1)).unwrap_or(0);
+            let gx = lf_bx0 / 32 + sx;
+            let gy = lf_by0 / 32 + sy;
+            let group_id =
+                usize::try_from(u64::from(gy) * u64::from(groups_x) + u64::from(gx)).unwrap_or(0);
+            jobs.push(PassGroupJob {
+                lg_idx,
+                group_id,
+                origin_x: lf_rect.x0,
+                origin_y: lf_rect.y0,
+                vb_indices,
+            });
+        }
+    }
+
+    type RefinedPassGroup = (usize, Vec<(usize, Vec<i32>)>);
+
+    let process_job = |job_idx: usize| -> Result<RefinedPassGroup> {
+        let job = jobs.get(job_idx).ok_or(PolicyError::Unsupported {
+            what: "a missing pass-group job during empirical trellis",
+        })?;
+        let lg = pixels
+            .spatial
+            .lf_groups
+            .get(job.lg_idx)
+            .ok_or(PolicyError::Unsupported {
+                what: "a missing LF group spatial plan during empirical trellis",
+            })?;
+        let qlg = pixels
+            .quantized
+            .lf_groups
+            .get(job.lg_idx)
+            .ok_or(PolicyError::Unsupported {
+                what: "a missing LF group quantized plan during empirical trellis",
+            })?;
+        let lf_blocks_w = geometry.lf_group_blocks(lg.id).map_or(0, |b| b.width);
+        let preset = group_presets
+            .get(job.group_id)
+            .copied()
+            .unwrap_or(PresetId::new(0));
+        let ctx_offset = 495u64
+            .saturating_mul(nb_block_ctx)
+            .saturating_mul(u64::from(preset.get()));
+
+        // Pass-group-local 32x32 NonZeros grid per channel (exact §I.4 scope).
+        let mut nz_grid = [[0u32; 32 * 32]; NUM_CHANNELS];
+        let predicted_nz =
+            |grid: &[[u32; 32 * 32]; NUM_CHANNELS], ch: usize, x: usize, y: usize| -> u32 {
+                match (x, y) {
+                    (0, 0) => 32,
+                    (0, _) => grid
+                        .get(ch)
+                        .and_then(|g| g.get((y - 1) * 32 + x))
+                        .copied()
+                        .unwrap_or(0),
+                    (_, 0) => grid
+                        .get(ch)
+                        .and_then(|g| g.get(y * 32 + (x - 1)))
+                        .copied()
+                        .unwrap_or(0),
+                    _ => {
+                        let top = grid
+                            .get(ch)
+                            .and_then(|g| g.get((y - 1) * 32 + x))
+                            .copied()
+                            .unwrap_or(0);
+                        let left = grid
+                            .get(ch)
+                            .and_then(|g| g.get(y * 32 + (x - 1)))
+                            .copied()
+                            .unwrap_or(0);
+                        (top + left + 1) >> 1
+                    }
+                }
+            };
+
+        let bank_guard = if cache.is_empty() {
+            None
+        } else {
+            Some(
+                cache
+                    .group(job.lg_idx)?
+                    .read()
+                    .map_err(|_| PolicyError::Unsupported {
+                        what: "a poisoned LF-group forward bank during empirical trellis",
+                    })?,
+            )
+        };
+        let mut fwd_scratch = ForwardScratch::new();
+        let mut d_y_hf = Vec::<f32>::new();
+        let mut chroma_targets = Vec::<f32>::new();
+        let mut out_blocks = Vec::with_capacity(job.vb_indices.len());
+
+        for &vb_idx in &job.vb_indices {
+            let vb = lg.blocks.get(vb_idx).ok_or(PolicyError::Unsupported {
+                what: "a missing varblock during empirical trellis",
+            })?;
+            let transform = vb.transform;
+            let (b_rows, b_cols) = transform.block_dims();
+            let (llf_rows, llf_cols) = (b_rows.min(b_cols), b_rows.max(b_cols));
+            let lf_cells = b_rows.saturating_mul(b_cols);
+            let c_rows = transform.coeff_rows();
+            let c_cols = transform.coeff_cols();
+            let cells = c_rows.saturating_mul(c_cols);
+            let order_id = transform.order_id();
+            let (bx, by) = (vb.origin.bx(), vb.origin.by());
+            let local_x = (bx % 32) as usize;
+            let local_y = (by % 32) as usize;
+            let px = job.origin_x.saturating_add(bx.saturating_mul(8));
+            let py = job.origin_y.saturating_add(by.saturating_mul(8));
+
+            let coeffs_ref: [&[f32]; NUM_CHANNELS] = if let Some(cached) =
+                bank_guard.as_ref().and_then(|b| b.get(transform, px, py))
+            {
+                cached.coeffs
+            } else {
+                let n = forward_varblock_all(transform_frame, transform, px, py, &mut fwd_scratch)?;
+                [
+                    fwd_scratch.coeffs[0].get(..n).unwrap_or(&[]),
+                    fwd_scratch.coeffs[1].get(..n).unwrap_or(&[]),
+                    fwd_scratch.coeffs[2].get(..n).unwrap_or(&[]),
+                ]
+            };
+
+            let qdc_idx = usize::try_from(u64::from(by) * u64::from(lf_blocks_w) + u64::from(bx))
+                .unwrap_or(usize::MAX);
+            let qdc = [
+                qlg.lf
+                    .plane(0)
+                    .and_then(|p| p.get(qdc_idx))
+                    .copied()
+                    .unwrap_or(0),
+                qlg.lf
+                    .plane(1)
+                    .and_then(|p| p.get(qdc_idx))
+                    .copied()
+                    .unwrap_or(0),
+                qlg.lf
+                    .plane(2)
+                    .and_then(|p| p.get(qdc_idx))
+                    .copied()
+                    .unwrap_or(0),
+            ];
+            let hf_quant = hf_quants.get(transform, vb.hf_mul)?;
+            let cfl = varblock_cfl(&pixels.spatial.lf.correlation, &lg.cfl, bx, by);
+
+            let mut vb_quant = vec![0i32; cells * NUM_CHANNELS];
+            d_y_hf.resize(cells, 0.0);
+            chroma_targets.resize(cells, 0.0);
+
+            // --- Y (channel 1) first so updated d_y_hf feeds X and B ---
+            let y_coeff = coeffs_ref[1];
+            {
+                let qy = vb_quant
+                    .get_mut(cells..cells * 2)
+                    .ok_or(PolicyError::Unsupported {
+                        what: "Y coefficient slice out of bounds",
+                    })?;
+                hf_quant.quantize_rect_unit_dead_zone(
+                    1, y_coeff, qy, c_rows, c_cols, llf_rows, llf_cols,
+                )?;
+                for cell in 0..cells {
+                    if let Some(slot) = d_y_hf.get_mut(cell) {
+                        *slot = hf_quant.reconstruct(qy.get(cell).copied().unwrap_or(0), 1, cell);
+                    }
+                }
+                let order_y = orders
+                    .order(order_id, 1)
+                    .filter(|o| o.len() == cells)
+                    .unwrap_or_else(|| transform.natural_coeff_order_ref());
+                let bctx = block_context(bc_plan, 1, order_id, vb.hf_mul.get(), qdc)
+                    .map_err(jpxl_encode::EncodeError::from)?;
+                let pred = predicted_nz(&nz_grid, 1, local_x, local_y);
+                hf_quant.trellis_empirical_i4(
+                    1,
+                    qy,
+                    order_y,
+                    lf_cells,
+                    &cost_view,
+                    ctx_offset,
+                    bctx,
+                    nb_block_ctx,
+                    pred,
+                    c_rows,
+                    c_cols,
+                    lambda_lo,
+                    lambda_hi,
+                    |cell| y_coeff.get(cell).copied().unwrap_or(0.0),
+                    |cell, new_q| {
+                        if let Some(slot) = d_y_hf.get_mut(cell) {
+                            *slot = hf_quant.reconstruct(new_q, 1, cell);
+                        }
+                    },
+                );
+                let mut nz = 0u32;
+                for &cell_u32 in order_y.iter().skip(lf_cells) {
+                    if qy.get(cell_u32 as usize).copied().unwrap_or(0) != 0 {
+                        nz += 1;
+                    }
+                }
+                let per_blk = nz.div_ceil(u32::try_from(lf_cells).unwrap_or(1).max(1));
+                for dy in 0..b_rows {
+                    for dx in 0..b_cols {
+                        if local_y + dy < 32
+                            && local_x + dx < 32
+                            && let Some(slot) =
+                                nz_grid[1].get_mut((local_y + dy) * 32 + local_x + dx)
+                        {
+                            *slot = per_blk;
+                        }
+                    }
+                }
+            }
+
+            // --- X (channel 0) and B (channel 2) against updated d_y_hf ---
+            for channel in [0usize, 2usize] {
+                let k_hf = if channel == 0 { cfl.k_x_hf } else { cfl.k_b_hf };
+                let src = coeffs_ref.get(channel).copied().unwrap_or(&[]);
+                let q_range = if channel == 0 {
+                    0..cells
+                } else {
+                    cells * 2..cells * 3
+                };
+                let qch = vb_quant.get_mut(q_range).ok_or(PolicyError::Unsupported {
+                    what: "chroma coefficient slice out of bounds",
+                })?;
+                let target_slice: &[f32] = if k_hf == 0.0 {
+                    src
+                } else {
+                    for row in 0..c_rows {
+                        let first_hf = if row < llf_rows {
+                            llf_cols.min(c_cols)
+                        } else {
+                            0
+                        };
+                        let row_base = row * c_cols;
+                        for col in 0..first_hf {
+                            if let Some(slot) = chroma_targets.get_mut(row_base + col) {
+                                *slot = 0.0;
+                            }
+                        }
+                        for col in first_hf..c_cols {
+                            let cell = row_base + col;
+                            if let Some(slot) = chroma_targets.get_mut(cell) {
+                                *slot = src.get(cell).copied().unwrap_or(0.0)
+                                    - k_hf * d_y_hf.get(cell).copied().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                    chroma_targets.get(..cells).unwrap_or(&[])
+                };
+                hf_quant.quantize_rect_unit_dead_zone(
+                    channel,
+                    target_slice,
+                    qch,
+                    c_rows,
+                    c_cols,
+                    llf_rows,
+                    llf_cols,
+                )?;
+                let order_ch = orders
+                    .order(order_id, channel)
+                    .filter(|o| o.len() == cells)
+                    .unwrap_or_else(|| transform.natural_coeff_order_ref());
+                let bctx = block_context(bc_plan, channel, order_id, vb.hf_mul.get(), qdc)
+                    .map_err(jpxl_encode::EncodeError::from)?;
+                let pred = predicted_nz(&nz_grid, channel, local_x, local_y);
+                hf_quant.trellis_empirical_i4(
+                    channel,
+                    qch,
+                    order_ch,
+                    lf_cells,
+                    &cost_view,
+                    ctx_offset,
+                    bctx,
+                    nb_block_ctx,
+                    pred,
+                    c_rows,
+                    c_cols,
+                    lambda_lo,
+                    lambda_hi,
+                    |cell| target_slice.get(cell).copied().unwrap_or(0.0),
+                    |_, _| {},
+                );
+                let mut nz = 0u32;
+                for &cell_u32 in order_ch.iter().skip(lf_cells) {
+                    if qch.get(cell_u32 as usize).copied().unwrap_or(0) != 0 {
+                        nz += 1;
+                    }
+                }
+                let per_blk = nz.div_ceil(u32::try_from(lf_cells).unwrap_or(1).max(1));
+                for dy in 0..b_rows {
+                    for dx in 0..b_cols {
+                        if local_y + dy < 32
+                            && local_x + dx < 32
+                            && let Some(slot) = nz_grid
+                                .get_mut(channel)
+                                .and_then(|g| g.get_mut((local_y + dy) * 32 + local_x + dx))
+                        {
+                            *slot = per_blk;
+                        }
+                    }
+                }
+            }
+
+            out_blocks.push((vb_idx, vb_quant));
+        }
+
+        Ok((job.lg_idx, out_blocks))
+    };
+
+    let job_results: Vec<RefinedPassGroup> = if let Some(executor) = executor
+        && executor.resources().parallel_groups()
+        && jobs.len() > 1
+    {
+        executor.map_ordered(jobs.len(), process_job)?
+    } else {
+        (0..jobs.len())
+            .map(process_job)
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    // Reassemble compact coefficient arenas per LF group in deterministic raster order.
+    let n_lg = pixels.spatial.lf_groups.len();
+    let mut per_lg: Vec<Vec<Option<Vec<i32>>>> = pixels
+        .spatial
+        .lf_groups
+        .iter()
+        .map(|lg| vec![None; lg.blocks.len()])
+        .collect();
+    for (lg_idx, blocks) in job_results {
+        if let Some(slots) = per_lg.get_mut(lg_idx) {
+            for (vb_idx, qvec) in blocks {
+                if let Some(slot) = slots.get_mut(vb_idx) {
+                    *slot = Some(qvec);
+                }
+            }
+        }
+    }
+
+    let mut new_qlgs = Vec::with_capacity(n_lg);
+    for lg_idx in 0..n_lg {
+        let lg = pixels
+            .spatial
+            .lf_groups
+            .get(lg_idx)
+            .ok_or(PolicyError::Unsupported {
+                what: "missing spatial LF group during empirical trellis reassembly",
+            })?;
+        let total_cap: usize = lg
+            .blocks
+            .iter()
+            .map(|vb| {
+                vb.transform
+                    .coeff_rows()
+                    .saturating_mul(vb.transform.coeff_cols())
+                    .saturating_mul(NUM_CHANNELS)
+            })
+            .sum();
+        let mut arena_vec = vec![0i16; total_cap];
+        let mut overflow = Vec::<(u32, i32)>::new();
+        let mut starts = Vec::with_capacity(lg.blocks.len());
+        let mut cursor = 0usize;
+        for (vb_idx, vb) in lg.blocks.iter().enumerate() {
+            let ch_cells = vb
+                .transform
+                .coeff_rows()
+                .saturating_mul(vb.transform.coeff_cols());
+            let span = ch_cells.saturating_mul(NUM_CHANNELS);
+            let qvec = per_lg
+                .get_mut(lg_idx)
+                .and_then(|s| s.get_mut(vb_idx))
+                .and_then(Option::take)
+                .ok_or(PolicyError::Unsupported {
+                    what: "a missing refined varblock during empirical trellis reassembly",
+                })?;
+            let slot =
+                arena_vec
+                    .get_mut(cursor..cursor + span)
+                    .ok_or(PolicyError::Unsupported {
+                        what: "empirical trellis arena ran short of capacity",
+                    })?;
+            pack_compact_coeffs(&qvec, slot, cursor, &mut overflow);
+            starts.push([cursor, cursor + ch_cells, cursor + ch_cells * 2]);
+            cursor += span;
+        }
+        let arena: Arc<[i16]> = arena_vec.into();
+        let overflow: Arc<[(u32, i32)]> = overflow.into();
+        let mut new_coeffs = Vec::with_capacity(lg.blocks.len());
+        for (vb, ch_starts) in lg.blocks.iter().zip(starts) {
+            new_coeffs.push(VarblockCoefficients::from_compact_arena(
+                vb.transform,
+                Arc::clone(&arena),
+                Arc::clone(&overflow),
+                ch_starts,
+            )?);
+        }
+        let old_qlg = pixels
+            .quantized
+            .lf_groups
+            .get(lg_idx)
+            .ok_or(PolicyError::Unsupported {
+                what: "missing quantized LF group during empirical trellis reassembly",
+            })?;
+        new_qlgs.push(QuantizedLfGroup {
+            id: old_qlg.id,
+            lf: old_qlg.lf.clone(),
+            coefficients: new_coeffs.into_boxed_slice(),
+        });
+    }
+
+    Ok(PixelPlan {
+        spatial: Arc::clone(&pixels.spatial),
+        quantized: Arc::new(QuantizedFrameIr {
+            lf_groups: new_qlgs.into_boxed_slice(),
+        }),
+        extensions: pixels.extensions.clone(),
+    })
 }
 
 /// Trains the entropy models for a pixel plan and adopts the entropy
@@ -1505,6 +2124,12 @@ pub(crate) fn attach_entropy(
     // when the writer's exact price is strictly smaller. Flat / constant-mul
     // content proposes Default and skips the second walk.
     let mut best = with_default;
+    let winning_orders = best
+        .plan()
+        .entropy
+        .passes
+        .first()
+        .map_or_else(OrderSet::natural, |p| p.orders.clone());
     let candidate_bc = entropy::propose_block_context(
         best.plan().spatial.as_ref(),
         best.plan().quantized.as_ref(),
@@ -1513,16 +2138,19 @@ pub(crate) fn attach_entropy(
         diagnostics::note_block_context_candidate();
         let mut custom_walk = provisional.clone();
         custom_walk.entropy = entropy_plan(geometry, placeholder_histograms(), candidate_bc)?;
-        let mut with_custom = diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
-            train_entropy_with_orders(
+        let custom_plan = diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
+            diagnostics::note_census();
+            diagnostics::note_entropy_training();
+            train_entropy_for_orders(
                 custom_walk,
                 geometry,
+                winning_orders.clone(),
                 EntropySearch::Full,
                 executor,
                 false,
-                false,
             )
         })?;
+        let mut with_custom = TrainedEntropyCandidate::unpriced(custom_plan);
         let best_size = best.exact_size(executor)?;
         let custom_size = with_custom.exact_size(executor)?;
         if custom_size < best_size {
@@ -1555,18 +2183,19 @@ pub(crate) fn attach_entropy(
             pass.group_presets = gp_boxed.clone();
             pass.distributions.context_map = cmap.clone();
         }
-        if let Ok(mut with_presets) =
-            diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
-                train_entropy_with_orders(
-                    multi,
-                    geometry,
-                    EntropySearch::Full,
-                    executor,
-                    false,
-                    false,
-                )
-            })
-        {
+        if let Ok(multi_plan) = diagnostics::time_stage(diagnostics::StageTimer::Entropy, || {
+            diagnostics::note_census();
+            diagnostics::note_entropy_training();
+            train_entropy_for_orders(
+                multi,
+                geometry,
+                winning_orders,
+                EntropySearch::Full,
+                executor,
+                false,
+            )
+        }) {
+            let mut with_presets = TrainedEntropyCandidate::unpriced(multi_plan);
             let best_size = best.exact_size(executor)?;
             let multi_size = with_presets.exact_size(executor)?;
             if multi_size < best_size {
@@ -5464,8 +6093,23 @@ fn pack_compact_coeffs(
     overflow: &mut Vec<(u32, i32)>,
 ) {
     use jpxl_encode::vardct::COMPACT_OVERFLOW_SENTINEL;
+    let lo = i32::from(COMPACT_OVERFLOW_SENTINEL);
+    let hi = i32::from(i16::MAX);
+    let has_overflow = src.iter().any(|&v| v <= lo || v > hi);
+    if !has_overflow {
+        for (&val, out) in src.iter().zip(dst.iter_mut()) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "all values in `src` were verified inside i16::MIN + 1..=i16::MAX"
+            )]
+            {
+                *out = val as i16;
+            }
+        }
+        return;
+    }
     for (i, (&val, out)) in src.iter().zip(dst.iter_mut()).enumerate() {
-        if val > i32::from(COMPACT_OVERFLOW_SENTINEL) && val <= i32::from(i16::MAX) {
+        if val > lo && val <= hi {
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "val is range-checked to i16::MIN + 1..=i16::MAX"

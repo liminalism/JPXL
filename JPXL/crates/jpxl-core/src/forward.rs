@@ -392,6 +392,13 @@ impl B8 {
 
     fn from_samples(s: &SampleView<'_>) -> Self {
         let mut b = Self::zeros();
+        if s.rows() >= 8 && s.cols() >= 8 {
+            for y in 0..8 {
+                let src = s.row(y);
+                b.v[y * 8..y * 8 + 8].copy_from_slice(&src[..8]);
+            }
+            return b;
+        }
         for y in 0..8 {
             for x in 0..8 {
                 b.v[y * 8 + x] = s.at(x, y);
@@ -409,6 +416,13 @@ impl B8 {
     }
 
     fn write_to(&self, out: &mut CoeffViewMut<'_>) {
+        if out.rows() >= 8 && out.cols() >= 8 {
+            for y in 0..8 {
+                let dst = out.row_mut(y);
+                dst[..8].copy_from_slice(&self.v[y * 8..y * 8 + 8]);
+            }
+            return;
+        }
         for y in 0..8 {
             for x in 0..8 {
                 out.set(x, y, self.v[y * 8 + x]);

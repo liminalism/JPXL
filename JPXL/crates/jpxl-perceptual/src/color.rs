@@ -108,13 +108,16 @@ pub fn planes_to_positive_xyb(
     planes_to_positive_xyb_impl(r, g, b, x, y, bb);
 }
 
-/// [`planes_to_positive_xyb`] compiled for AVX2.
-///
-/// Calling it is `unsafe` unless the host supports AVX2 (see
-/// [`crate::cpu::has_avx2`]); that is the whole contract.
+/// [`planes_to_positive_xyb`] compiled for AVX2 (exact IEEE-754 mul/add/div
+/// order, no FMA contraction — bit-identical to scalar [`planes_to_positive_xyb_impl`]).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn planes_to_positive_xyb_avx2(
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    reason = "AVX2 intrinsics on verified in-bounds slices and fixed 3072-entry seed table"
+)]
+unsafe fn planes_to_positive_xyb_avx2(
     r: &[f32],
     g: &[f32],
     b: &[f32],
@@ -122,7 +125,193 @@ fn planes_to_positive_xyb_avx2(
     y: &mut [f32],
     bb: &mut [f32],
 ) {
-    planes_to_positive_xyb_impl(r, g, b, x, y, bb);
+    use core::arch::x86_64::{
+        _mm256_add_ps, _mm256_castps128_ps256, _mm256_castps256_ps128, _mm256_extractf128_ps,
+        _mm256_insertf128_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(x.len())
+        .min(y.len())
+        .min(bb.len());
+    let table = cbrt_seed_table();
+    let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
+    let ml0 = _mm256_set1_ps(ml[0]);
+    let ml1 = _mm256_set1_ps(ml[1]);
+    let ml2 = _mm256_set1_ps(ml[2]);
+    let mm0 = _mm256_set1_ps(mm[0]);
+    let mm1 = _mm256_set1_ps(mm[1]);
+    let mm2 = _mm256_set1_ps(mm[2]);
+    let ms0 = _mm256_set1_ps(ms[0]);
+    let ms1 = _mm256_set1_ps(ms[1]);
+    let ms2 = _mm256_set1_ps(ms[2]);
+    let bias = _mm256_set1_ps(OPSIN_BIAS);
+    let bias_cbrt = _mm256_set1_ps(OPSIN_BIAS_CBRT);
+    let half = _mm256_set1_ps(0.5);
+    let x_mul = _mm256_set1_ps(14.0);
+    let x_add = _mm256_set1_ps(0.42);
+    let y_add = _mm256_set1_ps(0.01);
+    let b_add = _mm256_set1_ps(0.55);
+
+    let whole = n - (n % 8);
+    let mut i = 0usize;
+    while i < whole {
+        // SAFETY: `i + 8 <= whole <= n <= min(all 6 slice lengths)`.
+        unsafe {
+            let rv = _mm256_loadu_ps(r.as_ptr().add(i));
+            let gv = _mm256_loadu_ps(g.as_ptr().add(i));
+            let bv = _mm256_loadu_ps(b.as_ptr().add(i));
+            let lm = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(ml0, rv), _mm256_mul_ps(ml1, gv)),
+                    _mm256_mul_ps(ml2, bv),
+                ),
+                bias,
+            );
+            let mm_ = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(mm0, rv), _mm256_mul_ps(mm1, gv)),
+                    _mm256_mul_ps(mm2, bv),
+                ),
+                bias,
+            );
+            let sm = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(ms0, rv), _mm256_mul_ps(ms1, gv)),
+                    _mm256_mul_ps(ms2, bv),
+                ),
+                bias,
+            );
+            let lc_lo = reproducible_cbrt_4_avx2(_mm256_castps256_ps128(lm), table);
+            let lc_hi = reproducible_cbrt_4_avx2(_mm256_extractf128_ps::<1>(lm), table);
+            let mc_lo = reproducible_cbrt_4_avx2(_mm256_castps256_ps128(mm_), table);
+            let mc_hi = reproducible_cbrt_4_avx2(_mm256_extractf128_ps::<1>(mm_), table);
+            let sc_lo = reproducible_cbrt_4_avx2(_mm256_castps256_ps128(sm), table);
+            let sc_hi = reproducible_cbrt_4_avx2(_mm256_extractf128_ps::<1>(sm), table);
+
+            let lg = _mm256_sub_ps(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lc_lo), lc_hi),
+                bias_cbrt,
+            );
+            let mg = _mm256_sub_ps(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(mc_lo), mc_hi),
+                bias_cbrt,
+            );
+            let sg = _mm256_sub_ps(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(sc_lo), sc_hi),
+                bias_cbrt,
+            );
+
+            let xv = _mm256_mul_ps(half, _mm256_sub_ps(lg, mg));
+            let yv = _mm256_mul_ps(half, _mm256_add_ps(lg, mg));
+            _mm256_storeu_ps(
+                x.as_mut_ptr().add(i),
+                _mm256_add_ps(_mm256_mul_ps(xv, x_mul), x_add),
+            );
+            _mm256_storeu_ps(y.as_mut_ptr().add(i), _mm256_add_ps(yv, y_add));
+            _mm256_storeu_ps(
+                bb.as_mut_ptr().add(i),
+                _mm256_add_ps(_mm256_sub_ps(sg, yv), b_add),
+            );
+        }
+        i += 8;
+    }
+    for (((((&rv, &gv), &bv), xp), yp), bp) in r[whole..n]
+        .iter()
+        .zip(&g[whole..n])
+        .zip(&b[whole..n])
+        .zip(&mut x[whole..n])
+        .zip(&mut y[whole..n])
+        .zip(&mut bb[whole..n])
+    {
+        let [px, py, pb] = linear_srgb_to_positive_xyb([rv, gv, bv]);
+        *xp = px;
+        *yp = py;
+        *bp = pb;
+    }
+}
+
+/// 4-wide AVX2 Halley cube root, bit-identical to [`reproducible_cbrt`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::indexing_slicing,
+    reason = "AVX2 intrinsics on fixed 4-lane registers and 3072-entry seed table"
+)]
+unsafe fn reproducible_cbrt_4_avx2(
+    v: core::arch::x86_64::__m128,
+    table: &[f64; 3 * 1024],
+) -> core::arch::x86_64::__m128 {
+    use core::arch::x86_64::{
+        _mm_castps_si128, _mm_loadu_ps, _mm_storeu_ps, _mm_storeu_si128, _mm256_add_pd,
+        _mm256_and_si256, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmpgt_epi64,
+        _mm256_cvtpd_ps, _mm256_cvtps_pd, _mm256_div_pd, _mm256_loadu_si256, _mm256_mul_pd,
+        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_testz_si256,
+    };
+
+    let mut bits_arr = [0u32; 4];
+    // SAFETY: `bits_arr` is 16 bytes; `_mm_storeu_si128` accepts any alignment.
+    unsafe {
+        _mm_storeu_si128(bits_arr.as_mut_ptr().cast(), _mm_castps_si128(v));
+    }
+    let bad = (bits_arr[0].wrapping_sub(0x0080_0000) >= 0x7F00_0000)
+        | (bits_arr[1].wrapping_sub(0x0080_0000) >= 0x7F00_0000)
+        | (bits_arr[2].wrapping_sub(0x0080_0000) >= 0x7F00_0000)
+        | (bits_arr[3].wrapping_sub(0x0080_0000) >= 0x7F00_0000);
+    if !bad {
+        let mut seed_bits = [0u64; 4];
+        for i in 0..4 {
+            let bits = bits_arr[i];
+            let shifted = (bits >> 23) - 1;
+            let q_pos = (shifted.wrapping_mul(0xAAAB)) >> 17;
+            let r = (shifted - q_pos * 3) as usize;
+            let q = (q_pos as i32) - 42;
+            let m = ((bits >> 13) & 0x3FF) as usize;
+            seed_bits[i] = table[r * 1024 + m]
+                .to_bits()
+                .wrapping_add(((q as i64) << 52) as u64);
+        }
+        // SAFETY: `seed_bits` is 32 bytes; AVX2 is enabled by `#[target_feature]`.
+        let y = unsafe { _mm256_castsi256_pd(_mm256_loadu_si256(seed_bits.as_ptr().cast())) };
+        let a = _mm256_cvtps_pd(v);
+        let y2 = _mm256_mul_pd(y, y);
+        let y3 = _mm256_mul_pd(y2, y);
+        let two = _mm256_set1_pd(2.0);
+        let num = _mm256_mul_pd(y, _mm256_add_pd(y3, _mm256_mul_pd(two, a)));
+        let den = _mm256_add_pd(_mm256_mul_pd(two, y3), a);
+        let refined = _mm256_div_pd(num, den);
+
+        let ref_bits = _mm256_castpd_si256(refined);
+        let frac = _mm256_and_si256(ref_bits, _mm256_set1_epi64x(0x1FFF_FFFF));
+        // `abs_diff(frac, 0x1000_0000) <= 0x0001_0000` iff `0x0FFF_0000 <= frac <= 0x1001_0000`.
+        let lo_ok = _mm256_cmpgt_epi64(frac, _mm256_set1_epi64x(0x0FFE_FFFF));
+        let hi_ok = _mm256_cmpgt_epi64(_mm256_set1_epi64x(0x1001_0001), frac);
+        let near_half = _mm256_and_si256(lo_ok, hi_ok);
+        if _mm256_testz_si256(near_half, near_half) != 0 {
+            return _mm256_cvtpd_ps(refined);
+        }
+    }
+    let mut vals = [0.0f32; 4];
+    // SAFETY: `vals` is 16 bytes.
+    unsafe {
+        _mm_storeu_ps(vals.as_mut_ptr(), v);
+    }
+    let out = [
+        reproducible_cbrt(vals[0]),
+        reproducible_cbrt(vals[1]),
+        reproducible_cbrt(vals[2]),
+        reproducible_cbrt(vals[3]),
+    ];
+    // SAFETY: `out` is 16 bytes.
+    unsafe { _mm_loadu_ps(out.as_ptr()) }
 }
 
 /// Exact integer division `bits / 3` using 128-bit multiply-high, avoiding
@@ -244,9 +433,112 @@ pub fn planes_to_positive_xyb_in_place(r: &mut [f32], g: &mut [f32], b: &mut [f3
 }
 
 #[cfg(all(feature = "evaluator", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-fn planes_to_positive_xyb_in_place_avx2(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
-    planes_to_positive_xyb_in_place_impl(r, g, b);
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    reason = "AVX2 intrinsics on verified in-bounds slices and fixed 3072-entry seed table"
+)]
+unsafe fn planes_to_positive_xyb_in_place_avx2(r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
+    use core::arch::x86_64::{
+        _mm256_add_ps, _mm256_castps128_ps256, _mm256_castps256_ps128, _mm256_extractf128_ps,
+        _mm256_insertf128_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+
+    let n = r.len().min(g.len()).min(b.len());
+    let table = cbrt_seed_table();
+    let [ml, mm, ms] = OPSIN_ABSORBANCE_MATRIX;
+    let ml0 = _mm256_set1_ps(ml[0]);
+    let ml1 = _mm256_set1_ps(ml[1]);
+    let ml2 = _mm256_set1_ps(ml[2]);
+    let mm0 = _mm256_set1_ps(mm[0]);
+    let mm1 = _mm256_set1_ps(mm[1]);
+    let mm2 = _mm256_set1_ps(mm[2]);
+    let ms0 = _mm256_set1_ps(ms[0]);
+    let ms1 = _mm256_set1_ps(ms[1]);
+    let ms2 = _mm256_set1_ps(ms[2]);
+    let bias = _mm256_set1_ps(OPSIN_BIAS);
+    let bias_cbrt = _mm256_set1_ps(OPSIN_BIAS_CBRT);
+    let half = _mm256_set1_ps(0.5);
+    let x_mul = _mm256_set1_ps(14.0);
+    let x_add = _mm256_set1_ps(0.42);
+    let y_add = _mm256_set1_ps(0.01);
+    let b_add = _mm256_set1_ps(0.55);
+
+    let whole = n - (n % 8);
+    let mut i = 0usize;
+    while i < whole {
+        // SAFETY: `i + 8 <= whole <= n <= min(r.len(), g.len(), b.len())`.
+        unsafe {
+            let rv = _mm256_loadu_ps(r.as_ptr().add(i));
+            let gv = _mm256_loadu_ps(g.as_ptr().add(i));
+            let bv = _mm256_loadu_ps(b.as_ptr().add(i));
+            let lm = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(ml0, rv), _mm256_mul_ps(ml1, gv)),
+                    _mm256_mul_ps(ml2, bv),
+                ),
+                bias,
+            );
+            let mm_ = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(mm0, rv), _mm256_mul_ps(mm1, gv)),
+                    _mm256_mul_ps(mm2, bv),
+                ),
+                bias,
+            );
+            let sm = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(ms0, rv), _mm256_mul_ps(ms1, gv)),
+                    _mm256_mul_ps(ms2, bv),
+                ),
+                bias,
+            );
+            let lc_lo = reproducible_cbrt_4_avx2(_mm256_castps256_ps128(lm), table);
+            let lc_hi = reproducible_cbrt_4_avx2(_mm256_extractf128_ps::<1>(lm), table);
+            let mc_lo = reproducible_cbrt_4_avx2(_mm256_castps256_ps128(mm_), table);
+            let mc_hi = reproducible_cbrt_4_avx2(_mm256_extractf128_ps::<1>(mm_), table);
+            let sc_lo = reproducible_cbrt_4_avx2(_mm256_castps256_ps128(sm), table);
+            let sc_hi = reproducible_cbrt_4_avx2(_mm256_extractf128_ps::<1>(sm), table);
+
+            let lg = _mm256_sub_ps(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lc_lo), lc_hi),
+                bias_cbrt,
+            );
+            let mg = _mm256_sub_ps(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(mc_lo), mc_hi),
+                bias_cbrt,
+            );
+            let sg = _mm256_sub_ps(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(sc_lo), sc_hi),
+                bias_cbrt,
+            );
+
+            let xv = _mm256_mul_ps(half, _mm256_sub_ps(lg, mg));
+            let yv = _mm256_mul_ps(half, _mm256_add_ps(lg, mg));
+            _mm256_storeu_ps(
+                r.as_mut_ptr().add(i),
+                _mm256_add_ps(_mm256_mul_ps(xv, x_mul), x_add),
+            );
+            _mm256_storeu_ps(g.as_mut_ptr().add(i), _mm256_add_ps(yv, y_add));
+            _mm256_storeu_ps(
+                b.as_mut_ptr().add(i),
+                _mm256_add_ps(_mm256_sub_ps(sg, yv), b_add),
+            );
+        }
+        i += 8;
+    }
+    for ((rp, gp), bp) in r[whole..n]
+        .iter_mut()
+        .zip(&mut g[whole..n])
+        .zip(&mut b[whole..n])
+    {
+        let [px, py, pb] = linear_srgb_to_positive_xyb([*rp, *gp, *bp]);
+        *rp = px;
+        *gp = py;
+        *bp = pb;
+    }
 }
 
 #[cfg(feature = "evaluator")]

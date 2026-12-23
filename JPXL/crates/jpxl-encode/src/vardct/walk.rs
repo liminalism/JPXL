@@ -213,7 +213,7 @@ impl NonZerosGrid {
 ///
 /// `channel` is the clause's `c` in Table I.1 numbering (`0 = X`, `1 = Y`,
 /// `2 = B`) — the Y/X swap lives here, not in the caller's loop order.
-fn block_context(
+pub fn block_context(
     model: &HfBlockContextPlan,
     channel: usize,
     order_id: usize,
@@ -268,7 +268,8 @@ fn block_context(
 static EMPTY_LF_THRESHOLDS: [Vec<i32>; NUM_CHANNELS] = [Vec::new(), Vec::new(), Vec::new()];
 
 /// I.4's `NonZerosContext(predicted)`, without the preset offset.
-const fn non_zeros_context(block_ctx: u64, nb_block_ctx: u64, predicted: u32) -> u64 {
+#[must_use]
+pub const fn non_zeros_context(block_ctx: u64, nb_block_ctx: u64, predicted: u32) -> u64 {
     let predicted = if predicted > 64 { 64 } else { predicted } as u64;
     let multiplier = if predicted < 8 {
         predicted
@@ -280,7 +281,7 @@ const fn non_zeros_context(block_ctx: u64, nb_block_ctx: u64, predicted: u32) ->
 
 /// I.4's `CoefficientContext(k, non_zeros, num_blocks, size, prev)`, without
 /// the preset offset.
-fn coefficient_context(
+pub fn coefficient_context(
     block_ctx: u64,
     nb_block_ctx: u64,
     k: usize,
@@ -372,6 +373,9 @@ pub fn walk_pass_group_sliced(
 ) -> PlanResult<()> {
     let nb_block_ctx = walk.block_context.nb_block_ctx();
     let mut grid = NonZerosGrid::new(walk.blocks_w as usize, walk.blocks_h as usize);
+    let mut hf_stack = [0i32; 1024];
+    let mut hf_heap: Vec<i32> = Vec::new();
+    let base_coeff_offset = NON_ZEROS_CONTEXTS * nb_block_ctx + walk.offset;
 
     for vb in varblocks {
         let (bx, by) = (vb.bx as usize, vb.by as usize);
@@ -386,6 +390,7 @@ pub fn walk_pass_group_sliced(
         let order_id = vb.transform.order_id();
         let num_blocks = vb.transform.num_blocks();
         let size = vb.transform.coeff_rows() * vb.transform.coeff_cols();
+        let hf_len = size.saturating_sub(num_blocks);
         sink.varblock(vb.transform, vb.hf_mul);
 
         for &channel in &CHANNEL_WALK_ORDER {
@@ -410,25 +415,43 @@ pub fn walk_pass_group_sliced(
                     PlanError::out_of_range("coefficient order length", "I.3.1", order_id as i64)
                 })?;
 
+            let hf_buf: &mut [i32] = if hf_len <= hf_stack.len() {
+                hf_stack.get_mut(..hf_len).unwrap_or(&mut [])
+            } else {
+                hf_heap.resize(hf_len, 0);
+                hf_heap.as_mut_slice()
+            };
+
             // I.4 counts the non-zero coefficients at the HF order positions
             // in *this pass's* projected coefficient slice.
-            let mut non_zeros = 0u32;
-            let mut last_nonzero: Option<usize> = None;
-            for k in num_blocks..size {
-                let cell = order.get(k).copied().unwrap_or(0) as usize;
-                let value = slice.slice_coeff(coefficients.get(cell).unwrap_or(0));
-                if value != 0 {
-                    non_zeros += 1;
-                    last_nonzero = Some(k);
+            let (non_zeros, last_nonzero) = if matches!(slice, PassSlice::All) {
+                coefficients.unpack_ordered_hf(order, num_blocks, hf_buf)
+            } else {
+                let mut nz = 0u32;
+                let mut last_nz: Option<usize> = None;
+                for (dst_idx, slot) in hf_buf.iter_mut().enumerate() {
+                    let k = num_blocks + dst_idx;
+                    let cell = order.get(k).copied().unwrap_or(0) as usize;
+                    let value = slice.slice_coeff(coefficients.get(cell).unwrap_or(0));
+                    *slot = value;
+                    if value != 0 {
+                        nz += 1;
+                        last_nz = Some(k);
+                    }
                 }
-            }
+                (nz, last_nz)
+            };
 
             let predicted = grid.predicted(channel, bx, by);
             let ctx = non_zeros_context(block_ctx, nb_block_ctx, predicted) + walk.offset;
             sink.nonzeros(pre_context(ctx)?, non_zeros);
 
             let num_blocks_u32 = u32::try_from(num_blocks).unwrap_or(1);
-            let per_block = non_zeros.div_ceil(num_blocks_u32.max(1));
+            let per_block = if num_blocks == 1 {
+                non_zeros
+            } else {
+                non_zeros.div_ceil(num_blocks_u32.max(1))
+            };
             for j in 0..block_rows {
                 for i in 0..block_cols {
                     grid.set(channel, bx + i, by + j, per_block);
@@ -439,21 +462,70 @@ pub fn walk_pass_group_sliced(
                 continue;
             };
 
+            let ch_base_u64 = block_ctx * COEFFICIENT_CONTEXTS + base_coeff_offset;
+            // Verify once that the highest context for this channel fits `u32`.
+            let ch_base = u32::try_from(ch_base_u64)
+                .ok()
+                .filter(|&b| b.checked_add(458).is_some())
+                .ok_or_else(|| PlanError::out_of_range("HF context index", "I.3.3", i64::MAX))?;
+
             let mut remaining = non_zeros;
             let size_u32 = u32::try_from(size).unwrap_or(u32::MAX);
             let mut previous_was_nonzero = non_zeros <= size_u32 / 16;
-            for k in num_blocks..=last {
-                let prev = u64::from(previous_was_nonzero);
-                let ctx =
-                    coefficient_context(block_ctx, nb_block_ctx, k, remaining, num_blocks, prev)?
-                        + walk.offset;
-                let cell = order.get(k).copied().unwrap_or(0) as usize;
-                let value = slice.slice_coeff(coefficients.get(cell).unwrap_or(0));
-                sink.coefficient(pre_context(ctx)?, pack_signed(value));
-                if value != 0 {
-                    remaining -= 1;
+            let active = hf_buf
+                .get(..=last.saturating_sub(num_blocks))
+                .unwrap_or(&[]);
+
+            if num_blocks == 1 {
+                // Fast path for 8x8 blocks (majority of all varblocks): `nz == remaining`
+                // and `kk == k` with no division.
+                if (remaining as usize) >= COEFF_NUM_NONZERO_CONTEXT.len()
+                    || last >= COEFF_FREQ_CONTEXT.len()
+                {
+                    return Err(PlanError::out_of_range(
+                        "non_zeros",
+                        "I.4",
+                        i64::from(remaining),
+                    ));
                 }
-                previous_was_nonzero = value != 0;
+                for (dst_idx, &value) in active.iter().enumerate() {
+                    let k = 1 + dst_idx;
+                    let a = COEFF_NUM_NONZERO_CONTEXT
+                        .get(remaining as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    let b = COEFF_FREQ_CONTEXT.get(k).copied().unwrap_or(0);
+                    let ctx_id = ch_base + ((a + b) << 1) + u32::from(previous_was_nonzero);
+                    sink.coefficient(PreContextId::new(ctx_id), pack_signed(value));
+                    if value != 0 {
+                        remaining -= 1;
+                    }
+                    previous_was_nonzero = value != 0;
+                }
+            } else {
+                let nb_nz = num_blocks.max(1);
+                if (remaining as usize).div_ceil(nb_nz) >= COEFF_NUM_NONZERO_CONTEXT.len()
+                    || (last / nb_nz) >= COEFF_FREQ_CONTEXT.len()
+                {
+                    return Err(PlanError::out_of_range(
+                        "non_zeros",
+                        "I.4",
+                        i64::from(remaining),
+                    ));
+                }
+                for (dst_idx, &value) in active.iter().enumerate() {
+                    let k = num_blocks + dst_idx;
+                    let nz = (remaining as usize).div_ceil(nb_nz);
+                    let kk = k / nb_nz;
+                    let a = COEFF_NUM_NONZERO_CONTEXT.get(nz).copied().unwrap_or(0);
+                    let b = COEFF_FREQ_CONTEXT.get(kk).copied().unwrap_or(0);
+                    let ctx_id = ch_base + ((a + b) << 1) + u32::from(previous_was_nonzero);
+                    sink.coefficient(PreContextId::new(ctx_id), pack_signed(value));
+                    if value != 0 {
+                        remaining -= 1;
+                    }
+                    previous_was_nonzero = value != 0;
+                }
             }
         }
     }

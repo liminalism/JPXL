@@ -33,7 +33,7 @@ use crate::{LinearRgbView, MIN_DIMENSION, MetricError, SCALES, color, pyramid};
 /// `+16 MiB` at 1080p) and eliminate 40% of scale `1..5` recursive IIR blur
 /// work on every probe and surrogate call bit-identically.
 #[cfg(feature = "evaluator")]
-pub(crate) const SCALE1_MOMENTS_PIXEL_CAP: u64 = 8_000_000;
+pub(crate) const SCALE1_MOMENTS_PIXEL_CAP: u64 = 2_500_000;
 
 /// Pixel count at or above which the evaluator switches to the lifetime-first,
 /// release-early and strip-streamed path instead of retaining full-resolution
@@ -95,6 +95,23 @@ pub(crate) enum CompactScale0 {
         bits_per_sample: u32,
         lut: std::borrow::Cow<'static, [f32]>,
     },
+    /// Interleaved 8-bit sRGBA samples composited on-the-fly over the
+    /// deterministic dual-tone 8x8 neutral checkerboard (`0.25` / `0.75`).
+    Rgba8 {
+        rgba: std::sync::Arc<[u8]>,
+        width: usize,
+        premultiplied: bool,
+        lut: Box<[f32; 256]>,
+    },
+    /// Interleaved `1..=16`-bit sRGBA samples composited on-the-fly over the
+    /// deterministic dual-tone 8x8 neutral checkerboard (`0.25` / `0.75`).
+    Rgba16 {
+        rgba: std::sync::Arc<[u16]>,
+        width: usize,
+        bits_per_sample: u32,
+        premultiplied: bool,
+        lut: std::borrow::Cow<'static, [f32]>,
+    },
 }
 
 #[cfg(feature = "evaluator")]
@@ -104,6 +121,8 @@ impl CompactScale0 {
             Self::Srgb8 { rgb, .. } => rgb.len(),
             Self::Gray8 { gray, .. } => gray.len(),
             Self::Srgb16 { rgb, .. } => rgb.len().saturating_mul(core::mem::size_of::<u16>()),
+            Self::Rgba8 { rgba, .. } => rgba.len(),
+            Self::Rgba16 { rgba, .. } => rgba.len().saturating_mul(core::mem::size_of::<u16>()),
         }
     }
 
@@ -193,6 +212,123 @@ impl CompactScale0 {
                             *rv = lookup(cr);
                             *gv = lookup(cg);
                             *bv = lookup(cb);
+                        }
+                    }
+                }
+            }
+            Self::Rgba8 {
+                rgba,
+                width,
+                premultiplied,
+                lut,
+            } => {
+                let w = (*width).max(1);
+                let s0 = px_off.saturating_mul(4);
+                let s1 = s0
+                    .saturating_add(rp.len().saturating_mul(4))
+                    .min(rgba.len());
+                if let Some(src) = rgba.get(s0..s1) {
+                    let lut = lut.as_ref();
+                    let premul = *premultiplied;
+                    for (local_i, (((px, rv), gv), bv)) in src
+                        .chunks_exact(4)
+                        .zip(rp.iter_mut())
+                        .zip(gp.iter_mut())
+                        .zip(bp.iter_mut())
+                        .enumerate()
+                    {
+                        if let [cr, cg, cb, ca] = *px {
+                            let r = lut[usize::from(cr)];
+                            let g = lut[usize::from(cg)];
+                            let b = lut[usize::from(cb)];
+                            if ca == 255 {
+                                *rv = r;
+                                *gv = g;
+                                *bv = b;
+                            } else {
+                                let a = (f32::from(ca) / 255.0).clamp(0.0, 1.0);
+                                let abs_i = px_off + local_i;
+                                let x = abs_i % w;
+                                let y = abs_i / w;
+                                let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                                    0.25f32
+                                } else {
+                                    0.75f32
+                                };
+                                let oma = (1.0 - a) * bg;
+                                if premul {
+                                    *rv = r + oma;
+                                    *gv = g + oma;
+                                    *bv = b + oma;
+                                } else {
+                                    *rv = r * a + oma;
+                                    *gv = g * a + oma;
+                                    *bv = b * a + oma;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Rgba16 {
+                rgba,
+                width,
+                bits_per_sample,
+                premultiplied,
+                lut,
+            } => {
+                let w = (*width).max(1);
+                let clamped_bits = (*bits_per_sample).clamp(1, 16);
+                let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+                let max_u16 = u16::try_from(((1u32 << clamped_bits) - 1).min(u32::from(u16::MAX)))
+                    .unwrap_or(u16::MAX);
+                let s0 = px_off.saturating_mul(4);
+                let s1 = s0
+                    .saturating_add(rp.len().saturating_mul(4))
+                    .min(rgba.len());
+                if let Some(src) = rgba.get(s0..s1) {
+                    let premul = *premultiplied;
+                    for (local_i, (((px, rv), gv), bv)) in src
+                        .chunks_exact(4)
+                        .zip(rp.iter_mut())
+                        .zip(gp.iter_mut())
+                        .zip(bp.iter_mut())
+                        .enumerate()
+                    {
+                        if let [cr, cg, cb, ca] = *px {
+                            let lookup = |v: u16| {
+                                lut.get(usize::from(v)).copied().unwrap_or_else(|| {
+                                    jpxl_core::color::srgb_to_linear(f32::from(v) / max)
+                                })
+                            };
+                            let r = lookup(cr);
+                            let g = lookup(cg);
+                            let b = lookup(cb);
+                            if ca >= max_u16 {
+                                *rv = r;
+                                *gv = g;
+                                *bv = b;
+                            } else {
+                                let a = (f32::from(ca) / max).clamp(0.0, 1.0);
+                                let abs_i = px_off + local_i;
+                                let x = abs_i % w;
+                                let y = abs_i / w;
+                                let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                                    0.25f32
+                                } else {
+                                    0.75f32
+                                };
+                                let oma = (1.0 - a) * bg;
+                                if premul {
+                                    *rv = r + oma;
+                                    *gv = g + oma;
+                                    *bv = b + oma;
+                                } else {
+                                    *rv = r * a + oma;
+                                    *gv = g * a + oma;
+                                    *bv = b * a + oma;
+                                }
+                            }
                         }
                     }
                 }
@@ -556,6 +692,88 @@ impl PrecomputedReference {
         let compact = CompactScale0::Srgb16 {
             rgb,
             bits_per_sample,
+            lut,
+        };
+        Self::from_compact_scale0(width, height, compact, s1, executor)
+    }
+
+    /// Prepares a compact `PlanesOnly` reference directly from interleaved
+    /// 8-bit sRGBA (composited on-the-fly over the deterministic checkerboard)
+    /// without retaining full-resolution `f32` scale-0 planes.
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn from_rgba8_compact(
+        width: u32,
+        height: u32,
+        rgba: std::sync::Arc<[u8]>,
+        premultiplied: bool,
+        executor: &dyn BandExecutor,
+    ) -> Result<Self, MetricError> {
+        if width < MIN_DIMENSION || height < MIN_DIMENSION {
+            return Err(MetricError::TooSmall { width, height });
+        }
+        let expected_pixels = u64::from(width).saturating_mul(u64::from(height));
+        if rgba.len() as u64 != expected_pixels.saturating_mul(4) {
+            return Err(MetricError::PlaneLength {
+                expected: expected_pixels,
+                found: (rgba.len() / 4) as u64,
+            });
+        }
+        let lut: Box<[f32; 256]> = Box::new(core::array::from_fn(|v| {
+            jpxl_core::color::srgb_to_linear(v as f32 / 255.0)
+        }));
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let s1 = downscale_rgba8_to_scale1(&rgba, &lut, premultiplied, w, h, executor);
+        let compact = CompactScale0::Rgba8 {
+            rgba,
+            width: w,
+            premultiplied,
+            lut,
+        };
+        Self::from_compact_scale0(width, height, compact, s1, executor)
+    }
+
+    /// Prepares a compact `PlanesOnly` reference directly from interleaved
+    /// `1..=16`-bit sRGBA (composited on-the-fly over the deterministic
+    /// checkerboard) without retaining full-resolution `f32` scale-0 planes.
+    #[cfg(feature = "evaluator")]
+    pub(crate) fn from_rgba16_compact(
+        width: u32,
+        height: u32,
+        rgba: std::sync::Arc<[u16]>,
+        bits_per_sample: u32,
+        premultiplied: bool,
+        executor: &dyn BandExecutor,
+    ) -> Result<Self, MetricError> {
+        if width < MIN_DIMENSION || height < MIN_DIMENSION {
+            return Err(MetricError::TooSmall { width, height });
+        }
+        let expected_pixels = u64::from(width).saturating_mul(u64::from(height));
+        if rgba.len() as u64 != expected_pixels.saturating_mul(4) {
+            return Err(MetricError::PlaneLength {
+                expected: expected_pixels,
+                found: (rgba.len() / 4) as u64,
+            });
+        }
+        let clamped_bits = bits_per_sample.clamp(1, 16);
+        let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+        let lut: std::borrow::Cow<'static, [f32]> = if clamped_bits == 16 {
+            std::borrow::Cow::Borrowed(jpxl_core::color::srgb16_to_linear_lut().as_slice())
+        } else {
+            std::borrow::Cow::Owned(
+                (0..(1usize << clamped_bits))
+                    .map(|v| jpxl_core::color::srgb_to_linear(v as f32 / max))
+                    .collect(),
+            )
+        };
+        let w = usize::try_from(width).unwrap_or(usize::MAX);
+        let h = usize::try_from(height).unwrap_or(usize::MAX);
+        let s1 = downscale_rgba16_to_scale1(&rgba, &lut, max, premultiplied, w, h, executor);
+        let compact = CompactScale0::Rgba16 {
+            rgba,
+            width: w,
+            bits_per_sample,
+            premultiplied,
             lut,
         };
         Self::from_compact_scale0(width, height, compact, s1, executor)
@@ -1286,6 +1504,212 @@ fn downscale_srgb16_to_scale1(
                 if let Some(slot) = bp.get_mut(out_idx) {
                     *slot =
                         (sample(i00, 2) + sample(i01, 2) + sample(i10, 2) + sample(i11, 2)) * 0.25;
+                }
+            }
+        }
+    });
+    dst
+}
+
+/// Directly box-downscales interleaved 8-bit sRGBA (composited over the
+/// deterministic 8x8 neutral checkerboard) into scale-1 linear-RGB planes.
+#[cfg(feature = "evaluator")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "u8 index into [f32; 256] LUT is statically in bounds"
+)]
+fn downscale_rgba8_to_scale1(
+    rgba: &[u8],
+    lut: &[f32; 256],
+    premultiplied: bool,
+    in_w: usize,
+    in_h: usize,
+    executor: &dyn BandExecutor,
+) -> [Vec<f32>; 3] {
+    let out_w = pyramid::half(in_w);
+    let out_h = pyramid::half(in_h);
+    let out_len = out_w.saturating_mul(out_h);
+    let mut dst: [Vec<f32>; 3] = [
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+    ];
+    if in_w == 0 || in_h == 0 {
+        return dst;
+    }
+    let last_x = in_w - 1;
+    let last_y = in_h - 1;
+    let band_rows = BAND_ROWS;
+    let band_len = out_w.saturating_mul(band_rows);
+    let [r, g, b] = &mut dst;
+    let bands = mutable_bands(
+        vec![r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+        band_len,
+    );
+    executor.run(bands.len(), &|index| {
+        let Some(mut outs) = bands.take(index) else {
+            return;
+        };
+        if outs.len() != 3 {
+            return;
+        }
+        let bp = outs.pop().unwrap_or(&mut []);
+        let gp = outs.pop().unwrap_or(&mut []);
+        let rp = outs.pop().unwrap_or(&mut []);
+        let oy0 = index.saturating_mul(band_rows);
+        let rows = rp.len() / out_w.max(1);
+        let comp_px = |x: usize, y: usize| -> [f32; 3] {
+            let base = y.saturating_mul(in_w).saturating_add(x).saturating_mul(4);
+            let Some(px) = rgba.get(base..base + 4) else {
+                return [0.0; 3];
+            };
+            let cr = lut[usize::from(px[0])];
+            let cg = lut[usize::from(px[1])];
+            let cb = lut[usize::from(px[2])];
+            let ca = px[3];
+            if ca == 255 {
+                return [cr, cg, cb];
+            }
+            let a = (f32::from(ca) / 255.0).clamp(0.0, 1.0);
+            let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                0.25f32
+            } else {
+                0.75f32
+            };
+            let oma = (1.0 - a) * bg;
+            if premultiplied {
+                [cr + oma, cg + oma, cb + oma]
+            } else {
+                [cr * a + oma, cg * a + oma, cb * a + oma]
+            }
+        };
+        for local_y in 0..rows {
+            let oy = oy0 + local_y;
+            let y0 = (oy * 2).min(last_y);
+            let y1 = (oy * 2 + 1).min(last_y);
+            let out_base = local_y.saturating_mul(out_w);
+            for ox in 0..out_w {
+                let x0 = (ox * 2).min(last_x);
+                let x1 = (ox * 2 + 1).min(last_x);
+                let p00 = comp_px(x0, y0);
+                let p01 = comp_px(x1, y0);
+                let p10 = comp_px(x0, y1);
+                let p11 = comp_px(x1, y1);
+                let out_idx = out_base + ox;
+                if let Some(slot) = rp.get_mut(out_idx) {
+                    *slot = (p00[0] + p01[0] + p10[0] + p11[0]) * 0.25;
+                }
+                if let Some(slot) = gp.get_mut(out_idx) {
+                    *slot = (p00[1] + p01[1] + p10[1] + p11[1]) * 0.25;
+                }
+                if let Some(slot) = bp.get_mut(out_idx) {
+                    *slot = (p00[2] + p01[2] + p10[2] + p11[2]) * 0.25;
+                }
+            }
+        }
+    });
+    dst
+}
+
+/// Directly box-downscales interleaved `1..=16`-bit sRGBA (composited over the
+/// deterministic 8x8 neutral checkerboard) into scale-1 linear-RGB planes.
+#[cfg(feature = "evaluator")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors downscale_srgb16_to_scale1 plus premultiplied alpha flag"
+)]
+fn downscale_rgba16_to_scale1(
+    rgba: &[u16],
+    lut: &[f32],
+    max: f32,
+    premultiplied: bool,
+    in_w: usize,
+    in_h: usize,
+    executor: &dyn BandExecutor,
+) -> [Vec<f32>; 3] {
+    let out_w = pyramid::half(in_w);
+    let out_h = pyramid::half(in_h);
+    let out_len = out_w.saturating_mul(out_h);
+    let mut dst: [Vec<f32>; 3] = [
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+        vec![0.0f32; out_len],
+    ];
+    if in_w == 0 || in_h == 0 {
+        return dst;
+    }
+    let last_x = in_w - 1;
+    let last_y = in_h - 1;
+    let band_rows = BAND_ROWS;
+    let band_len = out_w.saturating_mul(band_rows);
+    let [r, g, b] = &mut dst;
+    let bands = mutable_bands(
+        vec![r.as_mut_slice(), g.as_mut_slice(), b.as_mut_slice()],
+        band_len,
+    );
+    executor.run(bands.len(), &|index| {
+        let Some(mut outs) = bands.take(index) else {
+            return;
+        };
+        if outs.len() != 3 {
+            return;
+        }
+        let bp = outs.pop().unwrap_or(&mut []);
+        let gp = outs.pop().unwrap_or(&mut []);
+        let rp = outs.pop().unwrap_or(&mut []);
+        let oy0 = index.saturating_mul(band_rows);
+        let rows = rp.len() / out_w.max(1);
+        let lookup = |v: u16| -> f32 {
+            lut.get(usize::from(v))
+                .copied()
+                .unwrap_or_else(|| jpxl_core::color::srgb_to_linear(f32::from(v) / max))
+        };
+        let comp_px = |x: usize, y: usize| -> [f32; 3] {
+            let base = y.saturating_mul(in_w).saturating_add(x).saturating_mul(4);
+            let Some(px) = rgba.get(base..base + 4) else {
+                return [0.0; 3];
+            };
+            let cr = lookup(px.first().copied().unwrap_or(0));
+            let cg = lookup(px.get(1).copied().unwrap_or(0));
+            let cb = lookup(px.get(2).copied().unwrap_or(0));
+            let ca = px.get(3).copied().unwrap_or(u16::MAX);
+            let a = (f32::from(ca) / max).clamp(0.0, 1.0);
+            if a >= 1.0 {
+                return [cr, cg, cb];
+            }
+            let bg = if ((x / 8) + (y / 8)).is_multiple_of(2) {
+                0.25f32
+            } else {
+                0.75f32
+            };
+            let oma = (1.0 - a) * bg;
+            if premultiplied {
+                [cr + oma, cg + oma, cb + oma]
+            } else {
+                [cr * a + oma, cg * a + oma, cb * a + oma]
+            }
+        };
+        for local_y in 0..rows {
+            let oy = oy0 + local_y;
+            let y0 = (oy * 2).min(last_y);
+            let y1 = (oy * 2 + 1).min(last_y);
+            let out_base = local_y.saturating_mul(out_w);
+            for ox in 0..out_w {
+                let x0 = (ox * 2).min(last_x);
+                let x1 = (ox * 2 + 1).min(last_x);
+                let p00 = comp_px(x0, y0);
+                let p01 = comp_px(x1, y0);
+                let p10 = comp_px(x0, y1);
+                let p11 = comp_px(x1, y1);
+                let out_idx = out_base + ox;
+                if let Some(slot) = rp.get_mut(out_idx) {
+                    *slot = (p00[0] + p01[0] + p10[0] + p11[0]) * 0.25;
+                }
+                if let Some(slot) = gp.get_mut(out_idx) {
+                    *slot = (p00[1] + p01[1] + p10[1] + p11[1]) * 0.25;
+                }
+                if let Some(slot) = bp.get_mut(out_idx) {
+                    *slot = (p00[2] + p01[2] + p10[2] + p11[2]) * 0.25;
                 }
             }
         }

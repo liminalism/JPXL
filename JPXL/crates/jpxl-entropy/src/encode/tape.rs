@@ -310,7 +310,7 @@ impl<'a> TokenTapeRecorder<'a> {
                 .iter()
                 .map(|config| (*config, config.split()))
                 .collect(),
-            counts: vec![Vec::new(); num_clusters],
+            counts: vec![vec![0u64; 32]; num_clusters],
             tape: TokenTape::new(),
         })
     }
@@ -366,7 +366,12 @@ impl<'a> TokenTapeRecorder<'a> {
 
     /// The accumulated per-cluster token counts.
     #[must_use]
-    pub fn into_counts(self) -> Vec<Vec<u64>> {
+    pub fn into_counts(mut self) -> Vec<Vec<u64>> {
+        for slot in &mut self.counts {
+            while slot.last() == Some(&0) {
+                slot.pop();
+            }
+        }
         self.counts
     }
 }

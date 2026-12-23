@@ -980,6 +980,25 @@ pub struct EncodeRequest {
     pub enable_splines: bool,
     /// §K.5 automatic flat-region photon-noise LUT estimation (`upsampling == 1`).
     pub enable_noise: bool,
+    /// When `true`, forces the exhaustive rate controller
+    /// ([`crate::RateStatus::ExhaustiveReference`]) instead of the bounded
+    /// controller. Default `false` so `RateSearchPreset::Quality` uses the
+    /// bounded high-accuracy rate controller (`~0.4-0.7x cjxl -e 7`).
+    pub exhaustive_rate: bool,
+    /// Two-pass empirical-histogram §I.4 trellis AC quantizer override.
+    /// `None` enables it automatically on [`RateSearchPreset::Quality`] and
+    /// leaves `Fast` / `Balanced` off; `Some(true|false)` overrides explicitly.
+    pub empirical_trellis: Option<bool>,
+    /// Low-frequency (DC/low-AC) multiplier applied to CSF distortion weights
+    /// during 2-pass empirical-histogram §I.4 trellis (`1.0` uses baseline
+    /// `lambda`; `> 1.0` protects low-frequency luma `Y_lp` / SSIMULACRA2).
+    pub empirical_trellis_lambda_scale: f32,
+    /// High-frequency (Nyquist corner) multiplier applied to CSF distortion
+    /// weights during 2-pass empirical-histogram §I.4 trellis. When equal to
+    /// `empirical_trellis_lambda_scale`, weighting is flat across frequencies;
+    /// setting `< empirical_trellis_lambda_scale` lets exact ANS trellis prune
+    /// noisy HF tokens more aggressively while protecting low-frequency AC.
+    pub empirical_trellis_lambda_hi_scale: f32,
 }
 
 impl EncodeRequest {
@@ -1041,6 +1060,20 @@ impl EncodeRequest {
             enable_patches: false,
             enable_splines: false,
             enable_noise: false,
+            exhaustive_rate: false,
+            empirical_trellis: None,
+            empirical_trellis_lambda_scale: 1.6,
+            empirical_trellis_lambda_hi_scale: 0.35,
+        }
+    }
+
+    /// Whether this request runs the 2-pass empirical-histogram §I.4 trellis
+    /// refinement pass on its final entropy plan.
+    #[must_use]
+    pub const fn use_empirical_trellis(self) -> bool {
+        match self.empirical_trellis {
+            Some(v) => v,
+            None => matches!(self.rate_preset, RateSearchPreset::Quality),
         }
     }
 

@@ -935,6 +935,509 @@ impl HfQuantizer {
         changed
     }
 
+    /// Plain nearest-reconstruction quantization ignoring any heuristic
+    /// `dead_zone_hi_scale` ramp, used as the clean starting point for 2-pass
+    /// empirical-histogram §I.4 trellis DP so the exact ANS model decides every
+    /// zeroing and magnitude-decrement choice itself.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors quantize_rect_lane dimensions for block-level Pass-2 initialization"
+    )]
+    pub(crate) fn quantize_rect_unit_dead_zone(
+        &self,
+        channel: usize,
+        coeffs: &[f32],
+        out: &mut [i32],
+        rows: usize,
+        cols: usize,
+        llf_rows: usize,
+        llf_cols: usize,
+    ) -> Result<()> {
+        let bias = self.quant_bias.get(channel).copied().unwrap_or(1.0);
+        for row in 0..rows {
+            let first_hf = if row < llf_rows {
+                llf_cols.min(cols)
+            } else {
+                0
+            };
+            let row_base = row.saturating_mul(cols);
+            if let Some(llf) = out.get_mut(row_base..row_base + first_hf) {
+                llf.fill(0);
+            }
+            for col in first_hf..cols {
+                let cell = row_base.saturating_add(col);
+                let target = coeffs.get(cell).copied().unwrap_or(0.0);
+                let step = self.step_at(channel, cell);
+                let q = if step == 0.0 || target.abs() <= 0.5 * bias * step {
+                    0
+                } else {
+                    self.choose_exact_nearest(target, channel, cell, step)?
+                };
+                if let Some(slot) = out.get_mut(cell) {
+                    *slot = q;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact nearest-reconstruction integer for a non-zero candidate (same
+    /// arithmetic as `choose` without `rd_choose` or scaled `zero_threshold`).
+    fn choose_exact_nearest(
+        &self,
+        target: f32,
+        channel: usize,
+        cell: usize,
+        step: f32,
+    ) -> Result<i32> {
+        let scaled = target / step;
+        if !scaled.is_finite() {
+            return Err(PolicyError::Unsupported {
+                what: "a non-finite HF coefficient during quantization",
+            });
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "clamped into [-MAX_QUANT, MAX_QUANT] before narrowing"
+        )]
+        let est = scaled.round().clamp(-(MAX_QUANT as f32), MAX_QUANT as f32) as i32;
+        let candidates = [
+            0,
+            est.saturating_sub(1).clamp(-MAX_QUANT, MAX_QUANT),
+            est,
+            est.saturating_add(1).clamp(-MAX_QUANT, MAX_QUANT),
+        ];
+        let mut best_q = 0i32;
+        let mut best_err = f32::INFINITY;
+        for q in candidates {
+            let recon = self.reconstruct(q, channel, cell);
+            let err = (recon - target).abs();
+            if err < best_err || (err == best_err && q.unsigned_abs() < best_q.unsigned_abs()) {
+                best_err = err;
+                best_q = q;
+            }
+        }
+        Ok(best_q)
+    }
+
+    /// Two-pass empirical-histogram §I.4 exact Markovian `(k, rem_nz, prev)`
+    /// trellis DP.
+    ///
+    /// Prices every `non_zeros` header symbol, interior zero token, and
+    /// non-zero `pack_signed(q)` token using Pass 1's actual trained ANS
+    /// [`crate::entropy_cost::EntropyCostView`], exact ISO §I.4 context IDs
+    /// (`non_zeros_context`, `coefficient_context(k, rem_nz, nb, prev)`), and
+    /// Pass 1's exact coefficient scan `order` (including custom §I.3.1 orders).
+    /// Jointly optimizes unlimited trailing EOB truncation, interior `±1 -> 0`
+    /// drops (with `ZeroDensityContext` + `prev` cascade), and `|q| -> |q|-1` /
+    /// `|q|-2` HybridUint bucket transitions.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::indexing_slicing,
+        reason = "fixed-width 32-state DP over bounded scan slice with explicit length guards"
+    )]
+    pub(crate) fn trellis_empirical_i4(
+        &self,
+        channel: usize,
+        quant: &mut [i32],
+        order: &[u32],
+        num_blocks: usize,
+        cost_view: &crate::entropy_cost::EntropyCostView,
+        ctx_offset: u64,
+        block_ctx: u64,
+        nb_block_ctx: u64,
+        predicted_nnz: u32,
+        rows: usize,
+        cols: usize,
+        lambda_lo: f32,
+        lambda_hi: f32,
+        mut target_at: impl FnMut(usize) -> f32,
+        mut on_change: impl FnMut(usize, i32),
+    ) -> usize {
+        use jpxl_encode::vardct::walk::{coefficient_context, non_zeros_context};
+
+        #[inline]
+        const fn pack_signed(v: i32) -> u32 {
+            if v >= 0 {
+                (v as u32).wrapping_mul(2)
+            } else {
+                v.unsigned_abs().wrapping_mul(2).wrapping_sub(1)
+            }
+        }
+
+        let Some(rd) = &self.rd else {
+            return 0;
+        };
+        let Some(weights) = rd.get(channel) else {
+            return 0;
+        };
+        let size = order.len().min(quant.len());
+        if num_blocks >= size {
+            return 0;
+        }
+        let mut last_pos = None;
+        for pos in (num_blocks..size).rev() {
+            let cell = order[pos] as usize;
+            if cell < quant.len() && quant[cell] != 0 {
+                last_pos = Some(pos);
+                break;
+            }
+        }
+        let Some(last_pos) = last_pos else {
+            return 0;
+        };
+        let active_len = last_pos + 1 - num_blocks;
+        let nb = num_blocks.max(1);
+        let size_u32 = u32::try_from(size).unwrap_or(u32::MAX);
+        let lam_lo = if lambda_lo.is_finite() && lambda_lo > 0.0 {
+            lambda_lo
+        } else {
+            1.0
+        };
+        let lam_hi = if lambda_hi.is_finite() && lambda_hi > 0.0 {
+            lambda_hi
+        } else {
+            lam_lo
+        };
+        let cols_nz = cols.max(1);
+        let ry = rows.saturating_sub(1);
+        let rx = cols.saturating_sub(1);
+        let inv_ry = if ry > 0 { 1.0 / (ry as f32) } else { 0.0 };
+        let inv_rx = if rx > 0 { 1.0 / (rx as f32) } else { 0.0 };
+        // Smooth monotone ramp from `lam_lo` at low-freq AC (`r = 0`) to
+        // `lam_hi` at the Nyquist corner (`r = 1`) using branchless fast
+        // quadratic interpolation (zero `powf`/`sqrt` calls in the inner DP).
+        let radial_lambda = |cell: usize| -> f32 {
+            if (lam_hi - lam_lo).abs() < 1e-6 {
+                return lam_lo;
+            }
+            let y = cell / cols_nz;
+            let x = cell % cols_nz;
+            let ny = (y as f32) * inv_ry;
+            let nx = (x as f32) * inv_rx;
+            let r2 = (0.5 * (nx * nx + ny * ny)).clamp(0.0, 1.0);
+            // `r = sqrt(r2)` approximated cleanly by `t = r2.sqrt()`, then
+            // convex blend weighted toward `lam_hi` at mid-to-high frequencies.
+            let t = r2.sqrt();
+            let u = t * (2.0 - t); // concave in r -> steeper drop into HF
+            lam_lo + (lam_hi - lam_lo) * u
+        };
+
+        // 8 slots: `0..7` = exact/saturated interior drop count `d`,
+        // `7` (`EOB_SLOT`) = exact EOB (`rem_nz == 0`). Each slot carries
+        // `prev in {0, 1}` = 16 total states (~2.5x faster than 32 states while
+        // keeping exact `sat_r` tracking on `d = 6` for unlimited interior drops).
+        const NUM_SLOTS: usize = 8;
+        const MAX_DROPS: usize = 7; // d in 0..=6
+        const EOB_SLOT: usize = 7;
+        const NUM_STATES: usize = NUM_SLOTS * 2;
+        const INF: f32 = 1.0e30;
+
+        // Backtrack entry per `(t, state = slot * 2 + prev)`:
+        // packed `(action << 4) | next_slot`, where `action` is:
+        // 0 = set 0 (next_prev = 0), 1 = keep q0 (next_prev = 1),
+        // 2 = q0 - sign(q0) (next_prev = 1), 3 = q0 - 2*sign(q0) (next_prev = 1).
+        let mut stack_bt = [0u8; DCT8X8_CELLS * NUM_STATES];
+        let mut heap_bt: Vec<u8> = Vec::new();
+        let bt: &mut [u8] = if active_len <= DCT8X8_CELLS {
+            &mut stack_bt[..active_len * NUM_STATES]
+        } else {
+            heap_bt.resize(active_len * NUM_STATES, 0);
+            &mut heap_bt
+        };
+
+        let mut dp_next = [[INF; 2]; NUM_SLOTS];
+        let mut sat_r_next = [0usize; 2];
+        dp_next[0] = [0.0, 0.0];
+        dp_next[EOB_SLOT] = [0.0, 0.0];
+        let mut orig_nz_after = 0usize;
+
+        for t in (0..active_len).rev() {
+            let pos = num_blocks + t;
+            let cell = order[pos] as usize;
+            let q0 = quant[cell];
+            let mut dp_cur = [[INF; 2]; NUM_SLOTS];
+            let mut sat_r_cur = [0usize; 2];
+            let bt_row = &mut bt[t * NUM_STATES..(t + 1) * NUM_STATES];
+
+            if q0 == 0 {
+                // Originally zero: stays 0, so `next_prev = 0`.
+                let eob_cost = dp_next[EOB_SLOT][0];
+                dp_cur[EOB_SLOT] = [eob_cost, eob_cost];
+                bt_row[EOB_SLOT * 2] = EOB_SLOT as u8;
+                bt_row[EOB_SLOT * 2 + 1] = EOB_SLOT as u8;
+
+                for d in 0..MAX_DROPS {
+                    if d > orig_nz_after || dp_next[d][0] >= INF * 0.5 {
+                        continue;
+                    }
+                    let r = if d == MAX_DROPS - 1 {
+                        sat_r_next[0]
+                    } else {
+                        orig_nz_after - d
+                    };
+                    if r == 0 {
+                        let c = dp_next[d][0];
+                        dp_cur[d] = [c, c];
+                        bt_row[d * 2] = d as u8;
+                        bt_row[d * 2 + 1] = d as u8;
+                        if d == MAX_DROPS - 1 {
+                            sat_r_cur = [0, 0];
+                        }
+                    } else {
+                        let r_u32 = u32::try_from(r).unwrap_or(u32::MAX);
+                        let ctx0 = coefficient_context(block_ctx, nb_block_ctx, pos, r_u32, nb, 0)
+                            .map_or(u64::MAX, |c| c + ctx_offset);
+                        let ctx1 = coefficient_context(block_ctx, nb_block_ctx, pos, r_u32, nb, 1)
+                            .map_or(u64::MAX, |c| c + ctx_offset);
+                        let z0 = cost_view.cost_bits_f32(ctx0, 0);
+                        let z1 = cost_view.cost_bits_f32(ctx1, 0);
+                        dp_cur[d][0] = dp_next[d][0] + z0;
+                        dp_cur[d][1] = dp_next[d][0] + z1;
+                        bt_row[d * 2] = d as u8;
+                        bt_row[d * 2 + 1] = d as u8;
+                        if d == MAX_DROPS - 1 {
+                            sat_r_cur = [r, r];
+                        }
+                    }
+                }
+            } else {
+                let target = target_at(cell);
+                let w = weights.get(cell).copied().unwrap_or(0.0) * radial_lambda(cell);
+                let dist_zero = w * target * target;
+                let recon_keep = self.reconstruct(q0, channel, cell);
+                let err_keep = recon_keep - target;
+                let dist_keep = w * err_keep * err_keep;
+                let abs_q0 = q0.unsigned_abs();
+                let sgn = q0.signum();
+                let packed_keep = pack_signed(q0);
+                let (has_d1, packed_d1, dist_d1) = if abs_q0 >= 2 {
+                    let q1 = q0 - sgn;
+                    let e1 = self.reconstruct(q1, channel, cell) - target;
+                    (true, pack_signed(q1), w * e1 * e1)
+                } else {
+                    (false, 0, INF)
+                };
+                let (has_d2, packed_d2, dist_d2) = if abs_q0 >= 3 {
+                    let q2 = q0 - 2 * sgn;
+                    let e2 = self.reconstruct(q2, channel, cell) - target;
+                    (true, pack_signed(q2), w * e2 * e2)
+                } else {
+                    (false, 0, INF)
+                };
+
+                // 1) Stay in EOB (`r_cur = 0`): drop q0 -> 0 from EOB.
+                if dp_next[EOB_SLOT][0] < INF * 0.5 {
+                    let c = dp_next[EOB_SLOT][0] + dist_zero;
+                    dp_cur[EOB_SLOT] = [c, c];
+                    bt_row[EOB_SLOT * 2] = EOB_SLOT as u8;
+                    bt_row[EOB_SLOT * 2 + 1] = EOB_SLOT as u8;
+                }
+
+                // Helper: evaluate keeping non-zero (`q0`, `q0-sgn`, `q0-2*sgn`)
+                // at `(pos, r_keep, prev)` transitioning to `next_cost = dp_next[next_slot][1]`.
+                let eval_nz = |r_keep: usize, prev: u64, next_cost: f32| -> (f32, u8) {
+                    let r_u32 = u32::try_from(r_keep).unwrap_or(u32::MAX);
+                    let ctx = coefficient_context(block_ctx, nb_block_ctx, pos, r_u32, nb, prev)
+                        .map_or(u64::MAX, |c| c + ctx_offset);
+                    let mut best_c =
+                        next_cost + dist_keep + cost_view.cost_bits_f32(ctx, packed_keep);
+                    let mut best_act = 1u8;
+                    if has_d1 {
+                        let c1 = next_cost + dist_d1 + cost_view.cost_bits_f32(ctx, packed_d1);
+                        if c1 < best_c {
+                            best_c = c1;
+                            best_act = 2u8;
+                        }
+                    }
+                    if has_d2 {
+                        let c2 = next_cost + dist_d2 + cost_view.cost_bits_f32(ctx, packed_d2);
+                        if c2 < best_c {
+                            best_c = c2;
+                            best_act = 3u8;
+                        }
+                    }
+                    (best_c, best_act)
+                };
+
+                // 2) Transitions from active `dp_next[d_next]`.
+                let orig_nz_cur = orig_nz_after + 1;
+                for d_next in 0..MAX_DROPS {
+                    if d_next > orig_nz_after {
+                        continue;
+                    }
+
+                    // Option A: emit non-zero -> `next_prev = 1`, `d_cur = d_next`, `r_cur = r_after + 1`.
+                    let next_nz = dp_next[d_next][1];
+                    if next_nz < INF * 0.5 {
+                        let r_after_nz = if d_next == MAX_DROPS - 1 {
+                            sat_r_next[1]
+                        } else {
+                            orig_nz_after - d_next
+                        };
+                        let r_keep = r_after_nz + 1;
+                        for prev in 0..2usize {
+                            let (c_nz, act) = eval_nz(r_keep, prev as u64, next_nz);
+                            if c_nz < dp_cur[d_next][prev] {
+                                dp_cur[d_next][prev] = c_nz;
+                                bt_row[d_next * 2 + prev] = (act << 4) | (d_next as u8);
+                                if d_next == MAX_DROPS - 1 {
+                                    sat_r_cur[prev] = r_keep;
+                                }
+                            }
+                        }
+                    }
+
+                    // Option B: drop q0 -> 0 -> `next_prev = 0`, `r_cur = r_after`.
+                    let next_z = dp_next[d_next][0];
+                    if next_z < INF * 0.5 {
+                        let r_after_z = if d_next == MAX_DROPS - 1 {
+                            sat_r_next[0]
+                        } else {
+                            orig_nz_after - d_next
+                        };
+                        let d_drop = if r_after_z == 0 {
+                            EOB_SLOT
+                        } else {
+                            (d_next + 1).min(MAX_DROPS - 1)
+                        };
+                        if r_after_z == 0 {
+                            let c_drop = next_z + dist_zero;
+                            for prev in 0..2usize {
+                                if c_drop < dp_cur[EOB_SLOT][prev] {
+                                    dp_cur[EOB_SLOT][prev] = c_drop;
+                                    bt_row[EOB_SLOT * 2 + prev] = d_next as u8;
+                                }
+                            }
+                        } else {
+                            let r_u32 = u32::try_from(r_after_z).unwrap_or(u32::MAX);
+                            for prev in 0..2usize {
+                                let ctx = coefficient_context(
+                                    block_ctx,
+                                    nb_block_ctx,
+                                    pos,
+                                    r_u32,
+                                    nb,
+                                    prev as u64,
+                                )
+                                .map_or(u64::MAX, |c| c + ctx_offset);
+                                let c_drop = next_z + dist_zero + cost_view.cost_bits_f32(ctx, 0);
+                                if c_drop < dp_cur[d_drop][prev] {
+                                    dp_cur[d_drop][prev] = c_drop;
+                                    bt_row[d_drop * 2 + prev] = d_next as u8;
+                                    if d_drop == MAX_DROPS - 1 {
+                                        sat_r_cur[prev] = r_after_z;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3) First surviving non-zero right before EOB (`r_after = 0 -> r_cur = 1`).
+                //    Lands at `d_cur = (orig_nz_after).min(MAX_DROPS - 1)`.
+                let eob_after = dp_next[EOB_SLOT][1];
+                if eob_after < INF * 0.5 {
+                    let d_cur = orig_nz_after.min(MAX_DROPS - 1);
+                    for prev in 0..2usize {
+                        let (c_nz, act) = eval_nz(1, prev as u64, eob_after);
+                        if c_nz < dp_cur[d_cur][prev] {
+                            dp_cur[d_cur][prev] = c_nz;
+                            bt_row[d_cur * 2 + prev] = (act << 4) | (EOB_SLOT as u8);
+                            if d_cur == MAX_DROPS - 1 {
+                                sat_r_cur[prev] = 1;
+                            }
+                        }
+                    }
+                }
+
+                orig_nz_after = orig_nz_cur;
+            }
+            dp_next = dp_cur;
+            sat_r_next = sat_r_cur;
+        }
+
+        // Select globally optimal initial state using exact `non_zeros` header
+        // cost AND exact §I.4 initial `previous_was_nonzero = (r <= size / 16)`.
+        let nnz_ctx = non_zeros_context(block_ctx, nb_block_ctx, predicted_nnz) + ctx_offset;
+        let mut best_slot = 0usize;
+        let mut best_prev =
+            usize::from(u32::try_from(orig_nz_after).unwrap_or(u32::MAX) <= size_u32 / 16);
+        let mut best_total = INF;
+        for (d, &costs) in dp_next.iter().enumerate().take(MAX_DROPS) {
+            if d <= orig_nz_after {
+                if d == MAX_DROPS - 1 {
+                    for init_prev in 0..2usize {
+                        let r = sat_r_next[init_prev];
+                        let r_u32 = u32::try_from(r).unwrap_or(u32::MAX);
+                        if usize::from(r_u32 <= size_u32 / 16) != init_prev {
+                            continue;
+                        }
+                        let c = costs[init_prev];
+                        if c < INF * 0.5 {
+                            let total = c + cost_view.cost_bits_f32(nnz_ctx, r_u32);
+                            if total < best_total {
+                                best_total = total;
+                                best_slot = d;
+                                best_prev = init_prev;
+                            }
+                        }
+                    }
+                } else {
+                    let r = orig_nz_after - d;
+                    let r_u32 = u32::try_from(r).unwrap_or(u32::MAX);
+                    let init_prev = usize::from(r_u32 <= size_u32 / 16);
+                    let c = costs[init_prev];
+                    if c < INF * 0.5 {
+                        let total = c + cost_view.cost_bits_f32(nnz_ctx, r_u32);
+                        if total < best_total {
+                            best_total = total;
+                            best_slot = d;
+                            best_prev = init_prev;
+                        }
+                    }
+                }
+            }
+        }
+        if dp_next[EOB_SLOT][1] < INF * 0.5 {
+            let total_eob = dp_next[EOB_SLOT][1] + cost_view.cost_bits_f32(nnz_ctx, 0);
+            if total_eob < best_total {
+                best_slot = EOB_SLOT;
+                best_prev = 1;
+            }
+        }
+
+        // Backtrack and apply optimal quantized coefficients.
+        let mut cur_slot = best_slot;
+        let mut cur_prev = best_prev;
+        let mut changed = 0usize;
+        for t in 0..active_len {
+            let packed = bt[t * NUM_STATES + cur_slot * 2 + cur_prev];
+            let action = packed >> 4;
+            let next_slot = (packed & 0xF) as usize;
+            let cell = order[num_blocks + t] as usize;
+            let q0 = quant[cell];
+            if q0 != 0 {
+                let new_q = match action {
+                    0 => 0,
+                    2 => q0 - q0.signum(),
+                    3 => q0 - 2 * q0.signum(),
+                    _ => q0,
+                };
+                if new_q != q0 {
+                    quant[cell] = new_q;
+                    on_change(cell, new_q);
+                    changed += 1;
+                }
+            }
+            cur_prev = usize::from(action != 0);
+            cur_slot = next_slot;
+        }
+        changed
+    }
+
     /// I.5.3's bias adjustment.
     fn bias_adjust(&self, q: i32, channel: usize) -> f32 {
         #[allow(
@@ -2064,24 +2567,27 @@ impl HfQuantizer {
             .get(channel)
             .and_then(|t| t.get(cell).copied())
             .unwrap_or(0.0);
-        if target.abs() <= thr {
+        let abs_target = target.abs();
+        if abs_target <= thr {
             let t = f64::from(target);
             return Ok((0, t * t));
         }
-        // Guaranteed nonzero: mirror `clamp_round`'s MAX_QUANT check on the
-        // same linear estimate `choose` would compute, so a target `choose`
-        // would refuse is refused here too — never silently treated as a
-        // cheap, legal bound.
-        let estimate = (target / step).round();
+        // Guaranteed nonzero: fast range guard avoids the scalar `target / step`
+        // division on 99.999%+ of coefficients where `|target| << MAX_QUANT * step`,
+        // falling back to exact `round` near the boundary to preserve identical
+        // error semantics.
         #[allow(
             clippy::cast_precision_loss,
             reason = "MAX_QUANT == 2^20, exact in f32"
         )]
         let max_quant_f = MAX_QUANT as f32;
-        if estimate.abs() > max_quant_f {
-            return Err(PolicyError::Unsupported {
-                what: "a coefficient outside the quantizer's working range",
-            });
+        if abs_target > (max_quant_f - 1.0) * step {
+            let estimate = (target / step).round();
+            if estimate.abs() > max_quant_f {
+                return Err(PolicyError::Unsupported {
+                    what: "a coefficient outside the quantizer's working range",
+                });
+            }
         }
         Ok((2, 0.0))
     }

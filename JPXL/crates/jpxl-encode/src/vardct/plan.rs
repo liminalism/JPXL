@@ -597,6 +597,90 @@ impl CoeffSlice<'_> {
             }
         }
     }
+
+    /// Unpacks HF coefficients at natural-order positions `num_blocks..order.len()`
+    /// into `out[..order.len() - num_blocks]`, returning `(non_zeros, last_nonzero_k)`
+    /// while dispatching `Wide` vs `Compact` once per channel rather than per cell.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "order indices are bounded by `len()` before indexing"
+    )]
+    pub(crate) fn unpack_ordered_hf(
+        self,
+        order: &[u32],
+        num_blocks: usize,
+        out: &mut [i32],
+    ) -> (u32, Option<usize>) {
+        let size = order.len();
+        let hf_len = size.saturating_sub(num_blocks);
+        if hf_len == 0 || out.len() < hf_len {
+            return (0, None);
+        }
+        let mut non_zeros = 0u32;
+        let mut last_nonzero: Option<usize> = None;
+        match self {
+            Self::Wide(s) => {
+                let slen = s.len();
+                for (dst_idx, &raw_cell) in order[num_blocks..size].iter().enumerate() {
+                    let cell = raw_cell as usize;
+                    let v = if cell < slen { s[cell] } else { 0 };
+                    out[dst_idx] = v;
+                    if v != 0 {
+                        non_zeros += 1;
+                        last_nonzero = Some(num_blocks + dst_idx);
+                    }
+                }
+            }
+            Self::Compact {
+                values,
+                overflow,
+                start,
+            } => {
+                let vlen = values.len();
+                if overflow.is_empty() {
+                    for (dst_idx, &raw_cell) in order[num_blocks..size].iter().enumerate() {
+                        let cell = raw_cell as usize;
+                        let v = if cell < vlen {
+                            i32::from(values[cell])
+                        } else {
+                            0
+                        };
+                        out[dst_idx] = v;
+                        if v != 0 {
+                            non_zeros += 1;
+                            last_nonzero = Some(num_blocks + dst_idx);
+                        }
+                    }
+                } else {
+                    for (dst_idx, &raw_cell) in order[num_blocks..size].iter().enumerate() {
+                        let cell = raw_cell as usize;
+                        let v = if cell < vlen {
+                            let raw = values[cell];
+                            if raw != COMPACT_OVERFLOW_SENTINEL {
+                                i32::from(raw)
+                            } else {
+                                let key =
+                                    u32::try_from(start.saturating_add(cell)).unwrap_or(u32::MAX);
+                                overflow
+                                    .binary_search_by_key(&key, |&(idx, _)| idx)
+                                    .ok()
+                                    .and_then(|pos| overflow.get(pos).map(|&(_, val)| val))
+                                    .unwrap_or(i32::from(COMPACT_OVERFLOW_SENTINEL))
+                            }
+                        } else {
+                            0
+                        };
+                        out[dst_idx] = v;
+                        if v != 0 {
+                            non_zeros += 1;
+                            last_nonzero = Some(num_blocks + dst_idx);
+                        }
+                    }
+                }
+            }
+        }
+        (non_zeros, last_nonzero)
+    }
 }
 
 /// Storage for one channel of a varblock's coefficients.

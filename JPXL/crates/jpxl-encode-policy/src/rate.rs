@@ -1254,7 +1254,7 @@ fn search_frame_with_frames(
 ) -> Result<RateOutcome> {
     #[cfg(feature = "anchor-sketch")]
     {
-        if request.rate_preset == RateSearchPreset::Quality {
+        if request.exhaustive_rate {
             return search_frame_exhaustive(
                 frame,
                 transform_frame,
@@ -1263,6 +1263,17 @@ fn search_frame_with_frames(
                 target,
                 executor,
                 None,
+                gaborish_preconditions,
+            );
+        }
+        if request.rate_preset == RateSearchPreset::Quality {
+            return search_frame_quality_bounded(
+                frame,
+                transform_frame,
+                atlas,
+                request,
+                target,
+                executor,
                 gaborish_preconditions,
             );
         }
@@ -1408,21 +1419,72 @@ const SECOND_ANCHOR_EXPONENT: f64 = 2.0;
 #[cfg(feature = "anchor-sketch")]
 const MAX_ANCHOR_CORRECTIONS: u32 = 1;
 
-/// The byte ratio between the first anchor and the target beyond which the
-/// anchor's structure is rebuilt at the second anchor. `INFINITY` disables
-/// the rebuild (see [`SECOND_ANCHOR_EXPONENT`]); the Phase Q5 screen used 2.
+/// Physics-based initial anchor rung from target bpp and `AnalysisAtlas`
+/// luma activity so Anchor 1 builds its hierarchical cover and CfL close to
+/// the real operating point instead of always at `global_scale = 32_768` (~2.5 bpp).
+///
+/// Only fires when the caller left the request at the default unpinned
+/// `(global_scale = 32_768, hf_mul = 1)`.
 #[cfg(feature = "anchor-sketch")]
-const STRUCTURE_REBUILD_RATIO: f64 = f64::INFINITY;
+fn smart_anchor_start_rung(
+    atlas: &crate::AnalysisAtlas,
+    request: &EncodeRequest,
+    target_bytes: u64,
+    width: u32,
+    height: u32,
+) -> Rung {
+    let default_start = QuantizerChoice::from_request(request).rung;
+    if request.global_scale.get() != 32_768 || request.hf_mul.get() != 1 {
+        return default_start;
+    }
+    let pixels = (u64::from(width) * u64::from(height)).max(1);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "pixel and byte counts stay well inside f64 exact-integer range"
+    )]
+    let bpp = ((target_bytes.max(1) as f64) * 8.0 / (pixels as f64)).clamp(0.05, 8.0);
+    let atoms = atlas.atoms();
+    let mean_act = if atoms.is_empty() {
+        5.5
+    } else {
+        let sum: f64 = atoms
+            .iter()
+            .map(|a| (1.0 + f64::from(a.variance_xyb[1].max(0.0)) * (255.0 * 255.0)).ln())
+            .sum();
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "atom count stays well inside f64 exact-integer range"
+        )]
+        let mean = sum / (atoms.len() as f64);
+        mean.clamp(0.5, 9.5)
+    };
+    let est_scale = 24_000.0 * bpp.powf(1.50) * (-0.42 * (mean_act - 5.5)).exp();
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "est_scale is explicitly clamped to [1024.0, 512000.0]"
+    )]
+    let clamped = est_scale.clamp(1_024.0, 512_000.0) as u64;
+    rung_for_effective_scale(clamped)
+}
+
+/// The byte ratio between the first anchor and the target beyond which the
+/// anchor's structure is rebuilt at the second anchor on `Balanced`.
+#[cfg(feature = "anchor-sketch")]
+const BALANCED_STRUCTURE_REBUILD_RATIO: f64 = 3.8;
 
 /// Whether the first anchor's structure is too far from the target to carry.
 #[cfg(feature = "anchor-sketch")]
-fn structure_is_stale(anchor_bytes: u64, target: u64) -> bool {
+fn structure_is_stale(anchor_bytes: u64, target: u64, preset: RateSearchPreset) -> bool {
+    if preset == RateSearchPreset::Fast {
+        return false;
+    }
     #[allow(
         clippy::cast_precision_loss,
         reason = "byte counts are far below f64's exact-integer range"
     )]
     let ratio = target.max(1) as f64 / anchor_bytes.max(1) as f64;
-    !(1.0 / STRUCTURE_REBUILD_RATIO..=STRUCTURE_REBUILD_RATIO).contains(&ratio)
+    !(1.0 / BALANCED_STRUCTURE_REBUILD_RATIO..=BALANCED_STRUCTURE_REBUILD_RATIO).contains(&ratio)
 }
 
 #[cfg(feature = "anchor-sketch")]
@@ -1742,7 +1804,8 @@ fn search_frame_two_anchor(
 ) -> Result<RateOutcome> {
     diagnostics::reset_search_diag();
     let target_bytes = target.bytes_for(frame.width(), frame.height());
-    let start = QuantizerChoice::from_request(request).rung;
+    let start =
+        smart_anchor_start_rung(atlas, request, target_bytes, frame.width(), frame.height());
 
     let stats = RateProbeStats {
         gaborish_preconditions,
@@ -1809,7 +1872,7 @@ fn search_frame_two_anchor(
     // exhaustive controller). Rebuild the structure at the second anchor in
     // that case and let the finalist reuse *that*; near the target the first
     // anchor is kept, so the standing cells are untouched.
-    let rebuild_structure = structure_is_stale(first_size.total, target_bytes);
+    let rebuild_structure = structure_is_stale(first_size.total, target_bytes, request.rate_preset);
     #[cfg(feature = "g5-bounded-entropy")]
     let refresh_bounded_entropy = request.rate_preset == RateSearchPreset::Balanced;
     #[cfg(not(feature = "g5-bounded-entropy"))]
@@ -1828,26 +1891,18 @@ fn search_frame_two_anchor(
             Some(&mut second_captured),
         )?
     } else {
-        #[cfg(feature = "g5-bounded-entropy")]
-        let second_entropy = if refresh_bounded_entropy {
-            EntropySearch::BoundedAnchor
-        } else {
-            EntropySearch::Reuse
-        };
-        #[cfg(not(feature = "g5-bounded-entropy"))]
-        let second_entropy = EntropySearch::Reuse;
+        // Reuse Anchor 1's entropy model for Anchor 2's size probe on both Fast
+        // and Balanced: keeping the two anchors on the same entropy model yields
+        // a cleaner log-log slope while avoiding a thrown-away bounded entropy
+        // training pass (Finalist still trains `EntropySearch::BoundedFinal`).
         let plan = prepared.plan_anchor(
             second_quantizer,
             false,
-            second_entropy,
+            EntropySearch::Reuse,
             AnchorReuse::CoverAndCfl(&anchor),
             None,
         )?;
-        if matches!(second_entropy, EntropySearch::Reuse) {
-            reuse_entropy(plan, &first_entropy_model)?
-        } else {
-            plan
-        }
+        reuse_entropy(plan, &first_entropy_model)?
     };
     let second_entropy_model = second_plan.plan().entropy.clone();
     let (anchor, anchor_entropy_model) = match second_captured {
@@ -1855,7 +1910,6 @@ fn search_frame_two_anchor(
             prepared.stats.structural_builds = 2;
             (fresh, second_entropy_model)
         }
-        None if refresh_bounded_entropy => (anchor, second_entropy_model),
         None => (anchor, first_entropy_model),
     };
     let second_size =
@@ -2189,6 +2243,319 @@ fn search_frame_two_anchor(
         slack,
         false,
     )
+}
+
+/// Bounded high-accuracy `RateSearchPreset::Quality` controller (~0.4-0.7x cjxl -e 7).
+///
+/// Uses 2 fast Count anchors to predict the target rung, then builds ONE fresh
+/// cover+CfL `EntropySearch::Full` finalist (running 2-pass empirical-histogram
+/// §I.4 trellis + custom orders + custom block context + multi-preset) and up
+/// to 2 bounded local corrections reusing that fresh structure so Quality hits
+/// the 1% target band without paying the exhaustive controller's 15-20 probes.
+#[cfg(feature = "anchor-sketch")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors search_frame_two_anchor request-scoped state for bounded Quality search"
+)]
+fn search_frame_quality_bounded(
+    frame: &crate::PreparedFrame,
+    transform_frame: &crate::PreparedFrame,
+    atlas: &crate::AnalysisAtlas,
+    request: &EncodeRequest,
+    target: RateTarget,
+    executor: &jpxl_encode::EncodeExecutor,
+    gaborish_preconditions: u32,
+) -> Result<RateOutcome> {
+    diagnostics::reset_search_diag();
+    let target_bytes = target.bytes_for(frame.width(), frame.height());
+    let start =
+        smart_anchor_start_rung(atlas, request, target_bytes, frame.width(), frame.height());
+    let slack = request
+        .rate_preset
+        .tolerance(request.tolerance)
+        .bytes_for(target_bytes);
+    let within_target =
+        |bytes: u64| bytes <= target_bytes && target_bytes.saturating_sub(bytes) <= slack;
+
+    let stats = RateProbeStats {
+        gaborish_preconditions,
+        ..RateProbeStats::default()
+    };
+    let mut prepared = PreparedSearch {
+        frame,
+        transform_frame,
+        atlas,
+        request,
+        executor,
+        fwd_cache: CandidateForwardCache::with_pixel_cap(6_000_000),
+        quant_workspace: crate::QuantizationWorkspace::new(),
+        stats,
+    };
+
+    // Anchor 1: fast fresh cover+CfL Count price.
+    let first_quantizer = QuantizerChoice::at(start, request.quant_lf)?;
+    let mut captured = None;
+    let first_plan = prepared.plan_anchor(
+        first_quantizer,
+        true,
+        EntropySearch::Fast,
+        AnchorReuse::None,
+        Some(&mut captured),
+    )?;
+    let first_entropy_model = first_plan.plan().entropy.clone();
+    prepared.stats.structural_builds = 1;
+    let anchor = captured.ok_or(PolicyError::Unsupported {
+        what: "a Quality anchor search that failed to capture its structure",
+    })?;
+    let first_size =
+        diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Fast, || {
+            diagnostics::with_count_kind(
+                jpxl_encode::vardct::diagnostics::CountEmissionKind::Outer,
+                || price_codestream_with(&first_plan, prepared.executor),
+            )
+        })?;
+    prepared.stats.fast_prices = 1;
+    prepared.stats.exact_candidates = 1;
+    drop(first_plan);
+
+    // Anchor 2: fast Count price at second_anchor_rung reusing cover+CfL.
+    let second_rung = second_anchor_rung(start, first_size.total, target_bytes);
+    let second_quantizer = QuantizerChoice::at(second_rung, request.quant_lf)?;
+    let second_plan_raw = prepared.plan_anchor(
+        second_quantizer,
+        false,
+        EntropySearch::Reuse,
+        AnchorReuse::CoverAndCfl(&anchor),
+        None,
+    )?;
+    let second_plan = reuse_entropy(second_plan_raw, &first_entropy_model)?;
+    let second_size =
+        diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Fast, || {
+            diagnostics::with_count_kind(
+                jpxl_encode::vardct::diagnostics::CountEmissionKind::Outer,
+                || price_codestream_with(&second_plan, prepared.executor),
+            )
+        })?;
+    prepared.stats.fast_prices = 2;
+    prepared.stats.exact_candidates = 2;
+    drop(second_plan);
+
+    let mut trace = vec![
+        RateStep {
+            phase: RatePhase::Bracket,
+            quantizer: first_quantizer,
+            bytes: first_size.total,
+            feasible: first_size.total <= target_bytes,
+        },
+        RateStep {
+            phase: RatePhase::Bracket,
+            quantizer: second_quantizer,
+            bytes: second_size.total,
+            feasible: second_size.total <= target_bytes,
+        },
+    ];
+
+    // Full entropy + 2-pass empirical trellis typically shrinks ~5-6% below
+    // Fast Count anchors; aim slightly above raw anchor crossing so the fresh
+    // Quality finalist lands cleanly inside [target - slack, target] on shot 1.
+    let full_aim_target = if request.use_empirical_trellis() {
+        target_bytes.saturating_add(target_bytes / 18)
+    } else {
+        target_bytes.saturating_add(target_bytes / 48)
+    };
+    let finalist_rung = two_anchor_target_rung(
+        (first_quantizer.rung, first_size.total),
+        (second_quantizer.rung, second_size.total),
+        full_aim_target,
+    )
+    .unwrap_or(second_quantizer.rung);
+
+    // Fresh cover+CfL Quality finalist with Full entropy (+ 2-pass empirical trellis).
+    prepared.fwd_cache.clear();
+    let finalist_quantizer = QuantizerChoice::at(finalist_rung, request.quant_lf)?;
+    let mut finalist_anchor = None;
+    let finalist_plan = prepared.plan_anchor(
+        finalist_quantizer,
+        true,
+        EntropySearch::Full,
+        AnchorReuse::None,
+        Some(&mut finalist_anchor),
+    )?;
+    let finalist_entropy_model = finalist_plan.plan().entropy.clone();
+    prepared.stats.structural_builds = 2;
+    let finalist_emission =
+        diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Full, || {
+            emit_codestream_with_executor(&finalist_plan, prepared.executor)
+        })?;
+    let finalist_bytes = finalist_emission.sizing.total;
+    prepared.stats.full_prices = 1;
+    prepared.stats.anchor_first_finalist_bytes = finalist_bytes;
+    trace.push(RateStep {
+        phase: RatePhase::Final,
+        quantizer: finalist_quantizer,
+        bytes: finalist_bytes,
+        feasible: finalist_bytes <= target_bytes,
+    });
+
+    if within_target(finalist_bytes) {
+        return finish_bounded_outcome(
+            &mut prepared,
+            trace,
+            (finalist_quantizer, finalist_plan, finalist_emission),
+            target_bytes,
+            slack,
+            false,
+        );
+    }
+
+    let mut best_feasible: Option<(QuantizerChoice, ValidatedEmissionPlan, Emission)> =
+        if finalist_bytes <= target_bytes {
+            Some((finalist_quantizer, finalist_plan, finalist_emission))
+        } else {
+            drop(finalist_plan);
+            drop(finalist_emission);
+            None
+        };
+
+    let finalist_anchor = finalist_anchor.ok_or(PolicyError::Unsupported {
+        what: "a Quality finalist that failed to capture its structure",
+    })?;
+    let mut previous = (finalist_quantizer.rung, finalist_bytes);
+    let mut last: Option<(Rung, u64)> = None;
+    let correction_target = target_bytes.saturating_sub(slack / 2);
+
+    // Up to 2 bounded local corrections reusing the fresh finalist's cover+CfL.
+    for attempt in 0..2u32 {
+        let correction_rung = match last {
+            None => two_anchor_correction_rung(
+                (first_quantizer.rung, first_size.total),
+                (second_quantizer.rung, second_size.total),
+                previous,
+                correction_target,
+            ),
+            Some(exact) => two_anchor_correction_rung(exact, previous, previous, correction_target)
+                .or_else(|| {
+                    two_anchor_correction_rung(
+                        (first_quantizer.rung, first_size.total),
+                        (second_quantizer.rung, second_size.total),
+                        previous,
+                        correction_target,
+                    )
+                }),
+        };
+        let Some(correction_rung) = correction_rung else {
+            break;
+        };
+        if trace.iter().any(|s| s.quantizer.rung == correction_rung) {
+            break;
+        }
+        let correction_quantizer = QuantizerChoice::at(correction_rung, request.quant_lf)?;
+        // When the finalist already landed within ±8% of target, reuse its
+        // Full-trained entropy model on the local correction (fast, keeps the
+        // finalist's custom orders/block-context/presets); otherwise retrain
+        // Full entropy cleanly at the moved rung.
+        let close_to_finalist =
+            previous.1.abs_diff(target_bytes).saturating_mul(100) <= target_bytes.saturating_mul(8);
+        let correction_plan = if close_to_finalist && !request.use_empirical_trellis() {
+            let raw = prepared.plan_anchor(
+                correction_quantizer,
+                false,
+                EntropySearch::Reuse,
+                AnchorReuse::CoverAndCfl(&finalist_anchor),
+                None,
+            )?;
+            reuse_entropy(raw, &finalist_entropy_model)?
+        } else {
+            #[cfg(feature = "g5-bounded-entropy")]
+            let corr_tier = if close_to_finalist {
+                EntropySearch::BoundedFinal
+            } else {
+                EntropySearch::Full
+            };
+            #[cfg(not(feature = "g5-bounded-entropy"))]
+            let corr_tier = EntropySearch::Full;
+            prepared.plan_anchor(
+                correction_quantizer,
+                false,
+                corr_tier,
+                AnchorReuse::CoverAndCfl(&finalist_anchor),
+                None,
+            )?
+        };
+        let correction_emission =
+            diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Full, || {
+                emit_codestream_with_executor(&correction_plan, prepared.executor)
+            })?;
+        let correction_bytes = correction_emission.sizing.total;
+        prepared.stats.full_prices = 2 + attempt;
+        prepared.stats.anchor_correction_bytes = correction_bytes;
+        trace.push(RateStep {
+            phase: RatePhase::Final,
+            quantizer: correction_quantizer,
+            bytes: correction_bytes,
+            feasible: correction_bytes <= target_bytes,
+        });
+        if within_target(correction_bytes) {
+            return finish_bounded_outcome(
+                &mut prepared,
+                trace,
+                (correction_quantizer, correction_plan, correction_emission),
+                target_bytes,
+                slack,
+                false,
+            );
+        }
+        if correction_bytes <= target_bytes
+            && best_feasible
+                .as_ref()
+                .is_none_or(|(_, _, prev)| correction_bytes > prev.sizing.total)
+        {
+            best_feasible = Some((correction_quantizer, correction_plan, correction_emission));
+        }
+        last = Some(previous);
+        previous = (correction_quantizer.rung, correction_bytes);
+    }
+
+    // Safety net: if all probes overshot, test Rung::FLOOR before reporting unreachable.
+    if best_feasible.is_none() && !trace.iter().any(|s| s.quantizer.rung == Rung::FLOOR) {
+        let floor_quantizer = QuantizerChoice::at(Rung::FLOOR, request.quant_lf)?;
+        let floor_plan = prepared.plan_anchor(
+            floor_quantizer,
+            false,
+            EntropySearch::Full,
+            AnchorReuse::CoverAndCfl(&finalist_anchor),
+            None,
+        )?;
+        let floor_emission =
+            diagnostics::with_search_phase(diagnostics::SearchDiagnosticPhase::Full, || {
+                emit_codestream_with_executor(&floor_plan, prepared.executor)
+            })?;
+        let floor_bytes = floor_emission.sizing.total;
+        prepared.stats.full_prices = prepared.stats.full_prices.saturating_add(1);
+        trace.push(RateStep {
+            phase: RatePhase::Final,
+            quantizer: floor_quantizer,
+            bytes: floor_bytes,
+            feasible: floor_bytes <= target_bytes,
+        });
+        if floor_bytes <= target_bytes {
+            best_feasible = Some((floor_quantizer, floor_plan, floor_emission));
+        } else {
+            return Err(PolicyError::TargetUnreachable {
+                target: target_bytes,
+                floor: floor_bytes,
+            });
+        }
+    }
+
+    let Some(chosen) = best_feasible else {
+        let floor = trace.iter().map(|s| s.bytes).min().unwrap_or(0);
+        return Err(PolicyError::TargetUnreachable {
+            target: target_bytes,
+            floor,
+        });
+    };
+    finish_bounded_outcome(&mut prepared, trace, chosen, target_bytes, slack, false)
 }
 
 /// Exact target controller retained as the explicit Quality reference path.

@@ -259,6 +259,24 @@ impl<'e> PlanRenderEvaluator<'e> {
         premultiplied: bool,
         executor: &'e EncodeExecutor,
     ) -> Result<Self, EvaluatorError> {
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        if pixels >= LOW_MEMORY_PIXELS {
+            let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(rgba);
+            let reference = PrecomputedReference::from_rgba8_compact(
+                width,
+                height,
+                std::sync::Arc::clone(&arc),
+                premultiplied,
+                executor,
+            )?;
+            let alpha: Vec<f32> = rgba
+                .chunks_exact(4)
+                .map(|px| f32::from(px.get(3).copied().unwrap_or(255)) / 255.0)
+                .collect();
+            let mut eval = Self::from_precomputed_reference(width, height, reference, 8, executor)?;
+            eval.alpha_linear = Some((alpha, premultiplied));
+            return Ok(eval);
+        }
         let lut = jpxl_core::color::srgb8_to_linear_lut();
         let (planes, alpha) = deinterleave_rgba_checkerboard_with(
             width,
@@ -284,6 +302,31 @@ impl<'e> PlanRenderEvaluator<'e> {
     ) -> Result<Self, EvaluatorError> {
         let clamped_bits = bits_per_sample.clamp(1, 16);
         let max = f32::from(u16::MAX).min(((1u32 << clamped_bits) - 1) as f32);
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        if pixels >= LOW_MEMORY_PIXELS {
+            let arc: std::sync::Arc<[u16]> = std::sync::Arc::from(rgba);
+            let reference = PrecomputedReference::from_rgba16_compact(
+                width,
+                height,
+                std::sync::Arc::clone(&arc),
+                bits_per_sample,
+                premultiplied,
+                executor,
+            )?;
+            let alpha: Vec<f32> = rgba
+                .chunks_exact(4)
+                .map(|px| (f32::from(px.get(3).copied().unwrap_or(u16::MAX)) / max).clamp(0.0, 1.0))
+                .collect();
+            let mut eval = Self::from_precomputed_reference(
+                width,
+                height,
+                reference,
+                bits_per_sample,
+                executor,
+            )?;
+            eval.alpha_linear = Some((alpha, premultiplied));
+            return Ok(eval);
+        }
         let owned_lut: Vec<f32>;
         let lut: &[f32] = if clamped_bits == 16 {
             jpxl_core::color::srgb16_to_linear_lut()
@@ -889,7 +932,7 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
     }
 
     fn supports_surrogate(&self) -> bool {
-        self.metric_kind == PerceptualMetric::Ssimulacra2 && self.alpha_linear.is_none()
+        self.metric_kind == PerceptualMetric::Ssimulacra2
     }
 
     fn evaluate_surrogate_owned(
@@ -940,6 +983,142 @@ impl PerceptualEvaluator for PlanRenderEvaluator<'_> {
             // Keep the (usually full-capacity) plane allocations circulating
             // for whichever render runs next.
             self.renderer.recycle_planes(half);
+        }
+        self.evaluations = self.evaluations.saturating_add(1);
+        Ok(Some(PerceptualObservation {
+            score: result.score,
+            surrogate_score: Some(result.score),
+            surrogate_millis: Some(millis),
+            render_millis: None,
+            metric_millis: None,
+            partial_errors: None,
+        }))
+    }
+
+    fn evaluate_surrogate(
+        &mut self,
+        candidate: &ValidatedPixelPlan,
+    ) -> jpxl_encode_policy::Result<Option<PerceptualObservation>> {
+        let has_render_ext = candidate.plan().extensions.as_ref().is_some_and(|ext| {
+            ext.effective_upsampling() > 1
+                || !ext.patches.is_empty()
+                || !ext.splines.is_empty()
+                || ext.noise.is_some()
+        });
+        if self.hybrid.is_some() || has_render_ext {
+            return Ok(None);
+        }
+        let start = std::time::Instant::now();
+        let w = usize::try_from(self.reference.width()).unwrap_or(usize::MAX);
+        let h = usize::try_from(self.reference.height()).unwrap_or(usize::MAX);
+        if w < 16 || h < 16 {
+            return Ok(None);
+        }
+        let hw = w.div_ceil(2);
+        let hh = h.div_ceil(2);
+        let hlen = hw.saturating_mul(hh);
+        let mut scale1: [Vec<f32>; 3] =
+            [vec![0.0f32; hlen], vec![0.0f32; hlen], vec![0.0f32; hlen]];
+        let renderer = &mut self.renderer;
+        let bits = self.bits_per_sample;
+        let executor = self.executor;
+        let alpha_ref = self.alpha_linear.as_ref();
+        let mut comp_strip: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        // Stream full-res 256-row linear-RGB strips directly into exact
+        // linear-light 2x2 box-downscaled Scale-1 planes, skipping all 15
+        // Scale-0 recursive IIR blurs while avoiding the XYB-space Jensen
+        // distortion of coefficient-domain decimation.
+        let rendered = renderer
+            .render_linear_at_depth_streamed_with(
+                candidate,
+                bits,
+                executor,
+                |y0, b| -> jpxl_encode_policy::Result<()> {
+                    let planes_ref: [&[f32]; 3] = if let Some((alpha, premul)) = alpha_ref {
+                        let len = b[0].len();
+                        for (dst, src) in comp_strip.iter_mut().zip(b) {
+                            dst.resize(len, 0.0);
+                            dst.copy_from_slice(src);
+                        }
+                        composite_strip_over_checkerboard(w, y0, &mut comp_strip, alpha, *premul);
+                        [
+                            comp_strip[0].as_slice(),
+                            comp_strip[1].as_slice(),
+                            comp_strip[2].as_slice(),
+                        ]
+                    } else {
+                        b
+                    };
+                    let strip_rows = planes_ref[0].len() / w.max(1);
+                    let last_local_y = strip_rows.saturating_sub(1);
+                    let last_x = w.saturating_sub(1);
+                    let out_y0 = y0 / 2;
+                    let out_rows = strip_rows.div_ceil(2);
+                    for (ch, src) in planes_ref.iter().enumerate() {
+                        let Some(dst) = scale1.get_mut(ch) else {
+                            continue;
+                        };
+                        for dy in 0..out_rows {
+                            let oy = out_y0 + dy;
+                            if oy >= hh {
+                                break;
+                            }
+                            let ry0 = (dy * 2).min(last_local_y);
+                            let ry1 = (dy * 2 + 1).min(last_local_y);
+                            let row0 = ry0.saturating_mul(w);
+                            let row1 = ry1.saturating_mul(w);
+                            let out_base = oy.saturating_mul(hw);
+                            let full_pairs = w / 2;
+                            if let (Some(s0), Some(s1), Some(o)) = (
+                                src.get(row0..row0.saturating_add(full_pairs * 2)),
+                                src.get(row1..row1.saturating_add(full_pairs * 2)),
+                                dst.get_mut(out_base..out_base.saturating_add(full_pairs)),
+                            ) {
+                                for ((p0, p1), slot) in
+                                    s0.chunks_exact(2).zip(s1.chunks_exact(2)).zip(o.iter_mut())
+                                {
+                                    if let (&[a, b0], &[c, d]) = (p0, p1) {
+                                        *slot = (a + b0 + c + d) * 0.25;
+                                    }
+                                }
+                            }
+                            if full_pairs < hw {
+                                let v0 = src.get(row0 + last_x).copied().unwrap_or(0.0);
+                                let v1 = src.get(row1 + last_x).copied().unwrap_or(0.0);
+                                if let Some(slot) = dst.get_mut(out_base + full_pairs) {
+                                    *slot = (v0 + v0 + v1 + v1) * 0.25;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|_| PolicyError::Unsupported {
+                what: "a candidate plan the renderer could not reconstruct",
+            })?;
+        rendered?;
+        if self.low_memory {
+            self.renderer.release_scratch();
+        }
+        let hw_u32 = u32::try_from(hw).unwrap_or(u32::MAX);
+        let hh_u32 = u32::try_from(hh).unwrap_or(u32::MAX);
+        let result = {
+            let [r, g, b] = &scale1;
+            let view = LinearRgbView::new(hw_u32, hh_u32, r, g, b).map_err(|_| {
+                PolicyError::Unsupported {
+                    what: "a rendered frame whose planes do not match its dimensions",
+                }
+            })?;
+            self.metric
+                .score_surrogate_prescaled(&self.reference, view, self.executor)
+                .map_err(|_| PolicyError::Unsupported {
+                    what: "a candidate whose reference pyramid has no surrogate scale",
+                })?
+        };
+        let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if self.low_memory {
+            self.metric.release_scratch();
         }
         self.evaluations = self.evaluations.saturating_add(1);
         Ok(Some(PerceptualObservation {

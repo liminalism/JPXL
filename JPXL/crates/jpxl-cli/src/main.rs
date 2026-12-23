@@ -1052,6 +1052,10 @@ fn cmd_encode(args: &[String]) -> u8 {
     let mut dead_zone_scale: Option<f32> = None;
     let mut dead_zone_hi_scale: Option<f32> = None;
     let mut zero_token_bits: Option<f32> = None;
+    let mut empirical_trellis: Option<bool> = None;
+    let mut trellis_lambda_scale: Option<f32> = None;
+    let mut trellis_lambda_hi_scale: Option<f32> = None;
+    let mut exhaustive_rate = false;
     let mut tolerance: Option<f64> = None;
     let mut background = None;
     let mut sections = false;
@@ -1178,6 +1182,7 @@ fn cmd_encode(args: &[String]) -> u8 {
                     "edge-masked" => jpxl_encode_policy::AqMode::EdgeMasked,
                     "compact-masked" => jpxl_encode_policy::AqMode::CompactMasked,
                     "psychovisual-masked" => jpxl_encode_policy::AqMode::PsychovisualMasked,
+                    "multiscale-masked" => jpxl_encode_policy::AqMode::MultiScaleMasked,
                     _ => {
                         fail(
                             "`--aq-mode` needs one of: off, masking, uniform, fine-masking, edge-masked, compact-masked",
@@ -1522,6 +1527,31 @@ fn cmd_encode(args: &[String]) -> u8 {
                 }
                 zero_token_bits = Some(v);
             }
+            "--empirical-trellis" => empirical_trellis = Some(true),
+            "--no-empirical-trellis" => empirical_trellis = Some(false),
+            "--trellis-lambda-scale" => {
+                let Some(v) = rest.next().and_then(|v| v.parse::<f32>().ok()) else {
+                    fail("`--trellis-lambda-scale` needs a positive finite multiplier");
+                    return EXIT_ERROR;
+                };
+                if !(v.is_finite() && v > 0.0) {
+                    fail("`--trellis-lambda-scale` needs a positive finite multiplier");
+                    return EXIT_ERROR;
+                }
+                trellis_lambda_scale = Some(v);
+            }
+            "--trellis-lambda-hi-scale" => {
+                let Some(v) = rest.next().and_then(|v| v.parse::<f32>().ok()) else {
+                    fail("`--trellis-lambda-hi-scale` needs a positive finite multiplier");
+                    return EXIT_ERROR;
+                };
+                if !(v.is_finite() && v > 0.0) {
+                    fail("`--trellis-lambda-hi-scale` needs a positive finite multiplier");
+                    return EXIT_ERROR;
+                }
+                trellis_lambda_hi_scale = Some(v);
+            }
+            "--exhaustive-rate" => exhaustive_rate = true,
             "--tolerance" => {
                 let Some(v) = rest.next().and_then(|v| v.parse::<f64>().ok()) else {
                     fail("`--tolerance` needs a fraction of the target in [0, 1)");
@@ -1785,6 +1815,10 @@ fn cmd_encode(args: &[String]) -> u8 {
                 dead_zone_scale,
                 dead_zone_hi_scale,
                 zero_token_bits,
+                empirical_trellis,
+                trellis_lambda_scale,
+                trellis_lambda_hi_scale,
+                exhaustive_rate,
                 tolerance,
                 rate_preset,
             },
@@ -3512,6 +3546,10 @@ struct LossyOverrides {
     dead_zone_scale: Option<f32>,
     dead_zone_hi_scale: Option<f32>,
     zero_token_bits: Option<f32>,
+    empirical_trellis: Option<bool>,
+    trellis_lambda_scale: Option<f32>,
+    trellis_lambda_hi_scale: Option<f32>,
+    exhaustive_rate: bool,
     /// Requested undershoot tolerance as a fraction of the target (the preset
     /// still applies its own floor).
     tolerance: Option<f64>,
@@ -3553,7 +3591,11 @@ fn encode_lossy_to_target(
         || overrides.lambda_scale.is_some()
         || overrides.dead_zone_scale.is_some()
         || overrides.dead_zone_hi_scale.is_some()
-        || overrides.zero_token_bits.is_some();
+        || overrides.zero_token_bits.is_some()
+        || overrides.empirical_trellis.is_some()
+        || overrides.trellis_lambda_scale.is_some()
+        || overrides.trellis_lambda_hi_scale.is_some()
+        || overrides.exhaustive_rate;
 
     let mut request = jpxl_encode_policy::EncodeRequest::for_target(target);
     request.resources = options.resources;
@@ -3643,6 +3685,21 @@ fn encode_lossy_to_target(
     }
     if let Some(bits) = overrides.zero_token_bits {
         request.zero_token_bits = bits;
+    }
+    if let Some(et) = overrides.empirical_trellis {
+        request.empirical_trellis = Some(et);
+    }
+    if let Some(tls) = overrides.trellis_lambda_scale {
+        request.empirical_trellis_lambda_scale = tls;
+        if overrides.trellis_lambda_hi_scale.is_none() {
+            request.empirical_trellis_lambda_hi_scale = tls;
+        }
+    }
+    if let Some(tlh) = overrides.trellis_lambda_hi_scale {
+        request.empirical_trellis_lambda_hi_scale = tlh;
+    }
+    if overrides.exhaustive_rate {
+        request.exhaustive_rate = true;
     }
     if let Some(fraction) = overrides.tolerance {
         request.tolerance = jpxl_encode_policy::RateTolerance {

@@ -1223,18 +1223,89 @@ impl PlanRenderer {
                                 };
                                 let mut any_nz = false;
                                 let target_slice = target.as_mut_slice();
-                                for y in 0..rows {
-                                    let row_base = y * cols;
-                                    for x in 0..cols {
-                                        let q = quant.get(row_base + x).unwrap_or(0);
-                                        if q == 0 {
-                                            continue;
+                                let mat_slice = matrix.as_slice();
+                                let total_cells = rows.saturating_mul(cols);
+                                match quant {
+                                    jpxl_encode::vardct::CoeffSlice::Wide(s) => {
+                                        for ((&q, d), &m) in s
+                                            .iter()
+                                            .take(total_cells)
+                                            .zip(target_slice.iter_mut())
+                                            .zip(mat_slice.iter())
+                                        {
+                                            if q != 0 {
+                                                any_nz = true;
+                                                let adjusted = bias_adjust(
+                                                    q,
+                                                    bias,
+                                                    DEFAULT_QUANT_BIAS_NUMERATOR,
+                                                );
+                                                *d = adjusted * scale * m;
+                                            }
                                         }
-                                        any_nz = true;
-                                        let adjusted =
-                                            bias_adjust(q, bias, DEFAULT_QUANT_BIAS_NUMERATOR);
-                                        if let Some(d) = target_slice.get_mut(row_base + x) {
-                                            *d = adjusted * scale * matrix.at(x, y);
+                                    }
+                                    jpxl_encode::vardct::CoeffSlice::Compact {
+                                        values,
+                                        overflow,
+                                        start,
+                                    } => {
+                                        if overflow.is_empty() {
+                                            for ((&raw, d), &m) in values
+                                                .iter()
+                                                .take(total_cells)
+                                                .zip(target_slice.iter_mut())
+                                                .zip(mat_slice.iter())
+                                            {
+                                                if raw != 0 {
+                                                    any_nz = true;
+                                                    let adjusted = bias_adjust(
+                                                        i32::from(raw),
+                                                        bias,
+                                                        DEFAULT_QUANT_BIAS_NUMERATOR,
+                                                    );
+                                                    *d = adjusted * scale * m;
+                                                }
+                                            }
+                                        } else {
+                                            for (idx, ((&raw, d), &m)) in values
+                                                .iter()
+                                                .take(total_cells)
+                                                .zip(target_slice.iter_mut())
+                                                .zip(mat_slice.iter())
+                                                .enumerate()
+                                            {
+                                                if raw != 0 {
+                                                    any_nz = true;
+                                                    let q = if raw
+                                                        != jpxl_encode::vardct::COMPACT_OVERFLOW_SENTINEL
+                                                    {
+                                                        i32::from(raw)
+                                                    } else {
+                                                        let key = u32::try_from(
+                                                            start.saturating_add(idx),
+                                                        )
+                                                        .unwrap_or(u32::MAX);
+                                                        overflow
+                                                            .binary_search_by_key(
+                                                                &key,
+                                                                |&(k, _)| k,
+                                                            )
+                                                            .ok()
+                                                            .and_then(|p| {
+                                                                overflow.get(p).map(|&(_, v)| v)
+                                                            })
+                                                            .unwrap_or(i32::from(
+                                                                jpxl_encode::vardct::COMPACT_OVERFLOW_SENTINEL,
+                                                            ))
+                                                    };
+                                                    let adjusted = bias_adjust(
+                                                        q,
+                                                        bias,
+                                                        DEFAULT_QUANT_BIAS_NUMERATOR,
+                                                    );
+                                                    *d = adjusted * scale * m;
+                                                }
+                                            }
                                         }
                                     }
                                 }

@@ -1168,13 +1168,19 @@ fn vertical_strip(
     vertical_strip_impl(input, out, width, height, x0, cols);
 }
 
-/// [`vertical_strip`] compiled for AVX2.
+/// [`vertical_strip`] compiled for AVX2: feeds [`BAND_ROWS`]-row batches into
+/// [`vertical_batch_avx2`] so pole registers stay in `ymm` across each batch
+/// (zero stack scratch, bit-identical to [`vertical_strip_impl`]).
 ///
 /// Calling it is `unsafe` unless the host supports AVX2 (see
 /// [`crate::cpu::has_avx2`]); that is the whole contract.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn vertical_strip_avx2(
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_code,
+    reason = "AVX2 batch vertical blur on disjoint column windows"
+)]
+unsafe fn vertical_strip_avx2(
     input: &[f32],
     out: &DisjointColumns,
     width: usize,
@@ -1182,7 +1188,52 @@ fn vertical_strip_avx2(
     x0: usize,
     cols: usize,
 ) {
-    vertical_strip_impl(input, out, width, height, x0, cols);
+    let zeros = [0.0f32; STRIP];
+    let zero_slice = zeros.get(..cols).unwrap_or(&[]);
+    let mut state = StripState::new(cols);
+    let h = isize::try_from(height).unwrap_or(isize::MAX);
+    let row = |i: isize| -> &[f32] {
+        if i < 0 || i >= h {
+            return zero_slice;
+        }
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| input.get(i * width + x0..i * width + x0 + cols))
+            .unwrap_or(zero_slice)
+    };
+    let mut tops: [&[f32]; BAND_ROWS] = [&[]; BAND_ROWS];
+    let mut bots: [&[f32]; BAND_ROWS] = [&[]; BAND_ROWS];
+    let mut outs: [Option<&mut [f32]>; BAND_ROWS] = core::array::from_fn(|_| None);
+    let mut n = 1 - RADIUS;
+    while n < h {
+        let mut count = 0usize;
+        while n < h && count < BAND_ROWS {
+            if let Some(slot) = tops.get_mut(count) {
+                *slot = row(n - RADIUS - 1);
+            }
+            if let Some(slot) = bots.get_mut(count) {
+                *slot = row(n + RADIUS - 1);
+            }
+            if let Some(slot) = outs.get_mut(count) {
+                *slot = usize::try_from(n).ok().and_then(|nr| {
+                    // SAFETY: this strip's `x0 .. x0 + cols` columns are disjoint
+                    // across workers and `nr < height`.
+                    unsafe { out.window(nr * width + x0, cols) }
+                });
+            }
+            count += 1;
+            n += 1;
+        }
+        // SAFETY: AVX2 is enabled by `#[target_feature]` and all slices are valid.
+        unsafe {
+            vertical_batch_avx2(
+                tops.get(..count).unwrap_or(&[]),
+                bots.get(..count).unwrap_or(&[]),
+                outs.get_mut(..count).unwrap_or(&mut []),
+                &mut state,
+            );
+        }
+    }
 }
 
 #[inline(always)]

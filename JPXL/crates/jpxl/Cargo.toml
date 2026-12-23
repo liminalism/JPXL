@@ -32,6 +32,7 @@ default = [
     "flagged-median-start",
     "reserve-coupled-band",
     "case-predictor",
+    "s8-cover-prune",
 ]
 parallel = ["jpxl-encode/parallel", "jpxl-encode-policy/parallel"]
 simd = ["jpxl-core/simd", "jpxl-encode/simd", "jpxl-encode-policy/simd"]
@@ -44,6 +45,7 @@ corrected-stop = ["jpxl-encode-policy/corrected-stop"]
 flagged-median-start = ["jpxl-encode-policy/flagged-median-start"]
 reserve-coupled-band = ["jpxl-encode-policy/reserve-coupled-band"]
 case-predictor = ["jpxl-encode-policy/case-predictor"]
+s8-cover-prune = ["jpxl-encode-policy/s8-cover-prune"]
 # Expose the exhaustive-reference `Effort::Quality` lossy effort. Off by
 # default; the internal `RateSearchPreset::Quality` is unaffected either way.
 quality-effort = []
