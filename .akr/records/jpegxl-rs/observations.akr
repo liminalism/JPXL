@@ -3939,6 +3939,36 @@ record jpegxl-rs.observation.two-probe-corrected-stop-replay-2026-09-02/2 : obse
     }
 }
 
+record jpegxl-rs.observation.v050-rd-and-p4-closure-2026-12-23/1 : observation {
+    title "Pre-0.5.0 R-D overhaul, perceptual AVX2, qpv2 retrain, and 5-pair ABBA P0/P5 closure"
+    state verified
+    statement """
+        Pre-0.5.0 R-D overhaul, perceptual AVX2 optimization, post-Phase-A qpv2 retrain, and 5-pair ABBA P0/P5 closure (commit af631be0540ac9baff498c5c2468a2c038bf0699) measured on Colab High-RAM AMD EPYC 7B12 (AVX2-only, 51 GB RAM, 4 pinned physical cores via taskset -c 0-3, 4 threads) against cjxl v0.13.0 -e 7, djxl v0.13.0, jxl-oxide 0.12.6, jpxl-score (external rust-av SSIMULACRA2 + Butteraugli 3-norm), and jixel 0.5.17. Frozen report: JPXL/docs/experiments/2026-12-23-v050-rd-and-p4-closure.md; raw JSON/logs under .agent/scratch/v050rd/.
+
+        1. Phase A (VarDCT R-D overhaul on 53-image blind holdout: 18 Kodak + 35 test-set, PCHIP 10k-bootstrap 95% CI, 6/6 3-decoder interop across jpxl-decode, djxl 0.13.0, jxl-oxide 0.12.6): combined n=53 BD-rate vs cjxl -e 7: pa-fast SSIM2 -10.03% [-11.08, -8.64] (53/53) | BA3 -4.39% [-5.39, -3.00] (51/53); pa-bal SSIM2 -9.82% [-11.08, -9.21] (53/53) | BA3 -4.67% [-5.59, -2.78] (49/53); pa-qual SSIM2 -10.52% [-11.59, -9.68] (53/53) | BA3 -4.73% [-5.71, -4.33] (50/53). Improvement over prior p4c: pa-fast -0.80% SSIM2 / -0.90% BA3; pa-bal -0.77% SSIM2 / -1.24% BA3; pa-qual -1.25% SSIM2 / -2.20% BA3. vs jixel 0.5.17: pa-qual SSIM2 +8.02% | BA3 +1.34% (18/53; +0.83% [-0.15, +2.14] on 35 test-set paintings, overlapping zero).
+        2. Phase B (perceptual bit-identical AVX2 kernels, compact RGBA + Scale-1 Moments cap 2.5M px, zero-Jensen linear-light borrowing surrogate on Fast, post-Phase-A qpv2 retrain on 64 strictly cal+dev images with k=3 neighbour-ratio 3.0 giving -14.4% blind ext-holdout error vs k=2, single-dispatch HF unpack, fast 8x8 walk, Anchor-2 Reuse on Balanced, s8-cover-prune forwarded in jpxl/Cargo.toml). Negative result reverted: dual-chain 8-col vertical and fused dual-chain horizontal AVX2 blur regressed AMD Zen 2 by ~5-8% via ymm spills.
+        3. Phase C1 (5-pair ABBA P0 matched-score closure, 32/32 x 4 modes, 4t vs cjxl v0.13.0 -e 7): b-fast-1.0 1.288x [1.121, 1.457] (gm 1.218x, p95 1029.7 ms, med RSS 0.756x, gm bytes 0.960x); b-balanced-1.0 1.142x [0.968, 1.323] (gm 1.042x, p95 1213.7 ms, med RSS 0.794x, gm bytes 0.964x); q-fast-85 1.227x [1.112, 1.329] (gm 1.184x, p95 1106.1 ms, med RSS 1.022x, gm bytes 0.745x, 0/24 P0 and 1/18 Kodak external Q85 misses, 21/32 P0 and 18/18 Kodak surrogate-verified); q-balanced-85 0.960x [0.849, 1.029] (gm 0.904x, p95 1504.9 ms, med RSS 1.142x, gm bytes 0.704x, 100% canonical Scale-0 verified, 0/24 P0 and 0/18 Kodak external Q85 misses, 28/32 P0 in 0-1 probe). Bounded Effort::Quality 4t spot check (--bpp 1.0, 3-pair ABBA): median 0.329x vs cjxl -e 7 (RSS 0.934x-1.091x).
+        4. Phase C1 P5+ Modular lossless 32-image replay (3-pair ABBA vs cjxl -d 0 -e 7): 64/64 (32/32 adaptive + 32/32 e=7) 100% sample-exact across djxl 0.13.0 and jpxl-decode (including 8-bit RGB, 8-bit gray, 16-bit native/expanded RGB, and 8/16-bit RGBA); Effort::ADAPTIVE med speedup 1.048x (gm 1.021x), gm bytes 0.8273x, med RSS 0.706x, all 8 classes <= 1.0421x; --effort 7 gm bytes 0.8148x.
+        5. Bit-identity matrix and local release gates: 15/15 SHA-256 EXACT across 1/4/8/16t AVX2 and 4t JPXL_DISABLE_AVX2=1 across b-fast, b-balanced, b-quality, q-fast, q-balanced, modular-adaptive, and modular-e7. All four local release gates (cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo build --workspace, cargo test --workspace --release) passed on Rust 1.97.1.
+        6. Milestone @jpegxl-rs.milestone.enc-p4-throughput/1 standing: #identity and #memory pass cleanly; #speed clears b-fast-1.0 (1.288x [1.121, 1.457]) and lifts q-fast-85 (+43.3% to 1.227x [1.112, 1.329], lower CI > 1.0) and q-balanced-85 (+19.3% to 0.960x), while minor residuals remain on q-fast-85 (1.227x vs 1.25x), q-balanced-85 (0.960x vs 1.00x), and b-balanced-1.0 lower CI (0.968); milestone remains proposed.
+        """
+    observed_at git:af631be0540ac9baff498c5c2468a2c038bf0699
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-core/src/forward.rs",
+        "JPXL/crates/jpxl-encode/src/vardct/**",
+        "JPXL/crates/jpxl-encode-policy/src/**",
+        "JPXL/crates/jpxl-entropy/src/encode/tape.rs",
+        "JPXL/crates/jpxl-perceptual/src/**",
+        "JPXL/crates/jpxl-plan-render/src/lib.rs",
+        "JPXL/crates/jpxl/Cargo.toml",
+        "JPXL/crates/jpxl/src/lib.rs",
+        "JPXL/crates/jpxl-cli/src/main.rs"
+    ]
+    confidence high
+    author "dk"
+}
+
 record jpegxl-rs.observation.vardct-extra-channels-blending/1 : observation {
     title "Extra channels in VarDCT frames and F.8 blending"
     state superseded
