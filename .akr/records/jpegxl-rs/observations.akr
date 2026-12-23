@@ -3002,6 +3002,36 @@ record jpegxl-rs.observation.pqc-wall-quiet-host-attribution-2026-08-25/1 : obse
     ]
 }
 
+record jpegxl-rs.observation.pre-v050-full-optimization-2026-12-23/1 : observation {
+    title "Pre-0.5.0 full optimization pass: alpha --bpp, Modular P5+, VarDCT R-D 53-image holdout, and P4 5-pair ABBA verification"
+    state verified
+    statement """
+        Pre-0.5.0 full optimization pass (Phases 1A, 1B, 2, 3, 4; commit a75247dd2f0d5af15925873b872218e374edc6f8) measured on Colab High-RAM Xeon (8 vCPU AVX-512, 50 GiB RAM, 4 pinned physical cores via taskset -c 0,1,2,3, 4 threads) against cjxl v0.13.0 -e 7, djxl v0.13.0, jxl-oxide 0.12.6, jpxl-score (external rust-av SSIMULACRA2 + Butteraugli 3-norm), and jixel 0.5.17. Frozen report: JPXL/docs/experiments/2026-12-23-pre-v050-full-optimization.md; raw JSON/logs under .agent/scratch/v050/.
+
+        1. Phase 1A (alpha --bpp closure): 32/32 ok on b-fast-1.0 and b-balanced-1.0 (rgba16_transparent_rgb fixed via alpha==0 invisible RGB silencing, upgraded/cached extra-channel Modular writing, and closed-loop exact-endpoint DPCM fallback only when lossless alpha > 0.60 * target_bytes; TargetUnreachable preserved).
+        2. Phase 1B (Modular P5+ polish, 32 P0 images, 3-pair ABBA): 32/32 djxl sample-exact; Table H.4 previous-channel properties 16..19 verified sample-exact across jpxl-decode, djxl 0.13.0, and jxl-oxide 0.12.6; e=7 density 0.8171x (<= 0.95x); Effort::ADAPTIVE geomean bytes 0.8293x (<= 1.00x), all 9 classes <= 1.0421x (<= 1.05x), median speed 1.010x (>= 1.00x), median RSS <= 1.000x (0.708x isolated subprocess, <= 1.25x).
+        3. Phase 2 (VarDCT R-D on 53-image blind holdout: 18 Kodak + 35 test-set, PCHIP 10k-bootstrap 95% CI): promoted VarDCT LF Predictor::Weighted + property 15 (verified across jpxl-decode, djxl 0.13.0, jxl-oxide 0.12.6), 17-config per-cluster HybridUint polish, trim_block_context >= 1024 blocks, and Quality Gaborish fix. Combined n=53 BD-rate vs cjxl -e 7: v050-fast SSIM2 -10.01% [-10.87, -8.11] (53/53) | BA3 -3.07% [-4.31, -2.40] (46/53); v050-bal SSIM2 -9.68% [-11.11, -8.07] (52/53) | BA3 -2.80% [-4.55, -2.16] (43/53); vs jixel 0.5.17: v050-fast SSIM2 +9.97% | BA3 +3.95%, v050-bal SSIM2 +10.65% | BA3 +3.76%. Rejected MaskingCoupled EPF, PsychovisualMasked AQ, lazy rect DCTs, ZeroDensityTrellis, custom dequant matrices, and lambda=8.0/dz_hi=1.80 (failed blind holdout BA3).
+        4. Phase 3/4 (P4 32-image matched-score 5-pair ABBA vs cjxl -e 7): b-fast-1.0 32/32 med 1.250x [1.100, 1.401] RSS 0.758x (max 1.03x); b-balanced-1.0 32/32 med 1.080x [0.899, 1.174] RSS 0.769x (p95 1.03x); q-fast-85 32/32 med 0.966x [0.848, 1.046] RSS 1.125x gm_bytes 0.663x (0/24 external rust-av Q85 misses, 26/32 in 0-1 probe); q-balanced-85 32/32 med 0.919x [0.771, 0.970] RSS 1.130x gm_bytes 0.657x (0/24 external rust-av Q85 misses, 26/32 in 0-1 probe). Bit-identity: 16/16 EXCT + 3/3 EXCT final b-balanced-1.0 across 1/4/8/16t + JPXL_NO_AVX2=1. Local workspace gates (fmt, clippy --all-targets -D warnings, build, test --release): all pass (0 failures).
+        5. Milestone @jpegxl-rs.milestone.enc-p4-throughput/1 standing: #identity and #memory pass cleanly; #speed passes on b-fast-1.0 (1.250x [1.100, 1.401]) and b-balanced-1.0 median (1.080x), while q-fast-85 (0.966x) and q-balanced-85 (0.919x) remain below 1.25x/1.00x on AVX-512 Xeon due to full-resolution PlanRenderer + StreamedScale0Scorer verification overhead (~35-45% of 1-probe wall); milestone stays proposed.
+        """
+    observed_at git:a75247dd2f0d5af15925873b872218e374edc6f8
+    method instrumented
+    watches [
+        "JPXL/crates/jpxl-bitstream/src/writer.rs",
+        "JPXL/crates/jpxl-core/src/color.rs",
+        "JPXL/crates/jpxl-encode/src/lossless.rs",
+        "JPXL/crates/jpxl-encode/src/modular/mod.rs",
+        "JPXL/crates/jpxl-encode/src/vardct/**",
+        "JPXL/crates/jpxl-encode-policy/src/**",
+        "JPXL/crates/jpxl-perceptual/src/**",
+        "JPXL/crates/jpxl-plan-render/src/lib.rs",
+        "JPXL/crates/jpxl/src/lib.rs",
+        "JPXL/crates/jpxl-cli/src/main.rs"
+    ]
+    confidence high
+    author "dk"
+}
+
 record jpegxl-rs.observation.preopt-encode-baseline-2026-08-06/1 : observation {
     title "Pre-optimization encode wall-time ladder (release jpxl bench)"
     state superseded

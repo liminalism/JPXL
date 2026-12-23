@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:cd0d916c681d202b3eb8cc1401d834626aae895920f5c13fd22e190386ffdcd1"
+    source_graph "sha256:cd2727d49e88ea1adbb57599ee80f849e5306e3e8e73e143ed4d49004c082669"
 }
 
 source ".akr/project.akr" {
@@ -39,8 +39,8 @@ source ".akr/records/jpegxl-rs/milestones.akr" {
 }
 
 source ".akr/records/jpegxl-rs/observations.akr" {
-    hash "sha256:393b78c2243ec5970a5c8424af702125970109ee2b6942a7e3707ce1200bac14"
-    records 169
+    hash "sha256:840d759ba66851432423917dcd9e4fb0c57014915d9939d9e1c4f698a1b7b8b1"
+    records 170
 }
 
 source ".akr/records/jpegxl-rs/papercuts.akr" {
@@ -10375,6 +10375,11 @@ seal @jpegxl-rs.observation.pqc-wall-attribution-post-s2-2026-08-30/2 {
 seal @jpegxl-rs.observation.pqc-wall-quiet-host-attribution-2026-08-25/1 {
     state verified
     hash "sha256:7cc5c06e34773ef0692dacc6763c8e677730dd1172aede7d96d744eceec361ec"
+}
+
+seal @jpegxl-rs.observation.pre-v050-full-optimization-2026-12-23/1 {
+    state verified
+    hash "sha256:2e1b5b7741c3f52166f9e01d811ce2f09e6be06784cc2cb80db1444d46e058ff"
 }
 
 seal @jpegxl-rs.observation.preopt-encode-baseline-2026-08-06/1 {
