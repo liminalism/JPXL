@@ -21,10 +21,10 @@ categories.workspace = true
 # by jp2lam. `jpxl-core` is only for the JXL plan-render evaluator (sRGB
 # linearisation); AVX2 dispatch uses this crate's own `cpu` module.
 [dependencies]
-jpxl-core = { path = "../jpxl-core", version = "0.4.1", optional = true, default-features = false }
-jpxl-encode = { path = "../jpxl-encode", version = "0.4.1", optional = true, default-features = false }
-jpxl-encode-policy = { path = "../jpxl-encode-policy", version = "0.4.1", optional = true, default-features = false }
-jpxl-plan-render = { path = "../jpxl-plan-render", version = "0.4.1", optional = true }
+jpxl-core = { path = "../jpxl-core", version = "0.5.0", optional = true, default-features = false }
+jpxl-encode = { path = "../jpxl-encode", version = "0.5.0", optional = true, default-features = false }
+jpxl-encode-policy = { path = "../jpxl-encode-policy", version = "0.5.0", optional = true, default-features = false }
+jpxl-plan-render = { path = "../jpxl-plan-render", version = "0.5.0", optional = true }
 ssimulacra2 = { workspace = true, optional = true }
 
 [features]
