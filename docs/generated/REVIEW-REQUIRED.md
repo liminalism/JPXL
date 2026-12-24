@@ -7,7 +7,7 @@
 
 What should not be trusted without re-checking: records the build flagged `stale` or `at_risk`. Neither flag means a record is wrong (D-003); both mean look at it. This view is generated on every successful build, including one that exits 0 with a long queue (D-024). An empty file on an active project is more often a sign the `watches` globs are wrong than a sign the knowledge is perfect.
 
-## Stale (70)
+## Stale (71)
 
 ### The cover/CfL objective misprices Y-channel error by 2.65x across DCT8x8 frequency; the mispricing is in the ruler, not the lever
 
@@ -404,6 +404,12 @@ What should not be trusted without re-checking: records the build flagged `stale
 `verified` · `@jpegxl-rs.observation.pre-v050-full-optimization-2026-12-23/1` · observation · **stale** · [Pre-0.5.0 full optimization pass: alpha --bpp, Modular P5+, VarDCT R-D 53-image holdout, and P4 5-pair ABBA verification](CURRENT-STATE.md#pre-050-full-optimization-pass-alpha---bpp-modular-p5-vardct-r-d-53-image-holdout-and-p4-5-pair-abba-verification)
 
 **Cause** — `watches "JPXL/crates/jpxl-encode/src/vardct/**"` was matched by `af631be0`, which touched `JPXL/crates/jpxl-encode/src/vardct/plan.rs`.
+
+### Pre-0.5.0 R-D overhaul, perceptual AVX2, qpv2 retrain, and 5-pair ABBA P0/P5 closure
+
+`verified` · `@jpegxl-rs.observation.v050-rd-and-p4-closure-2026-12-23/1` · observation · **stale** · [Pre-0.5.0 R-D overhaul, perceptual AVX2, qpv2 retrain, and 5-pair ABBA P0/P5 closure](CURRENT-STATE.md#pre-050-r-d-overhaul-perceptual-avx2-qpv2-retrain-and-5-pair-abba-p0p5-closure)
+
+**Cause** — `watches "JPXL/crates/jpxl/Cargo.toml"` was matched by `bcde41ce`, which touched `JPXL/crates/jpxl/Cargo.toml`.
 
 ### P1 stream identity across Colab sessions did not ensure external score identity
 

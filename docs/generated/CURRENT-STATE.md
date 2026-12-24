@@ -1492,6 +1492,8 @@ Pre-0.5.0 R-D overhaul, perceptual AVX2 optimization, post-Phase-A qpv2 retrain,
 5. Bit-identity matrix and local release gates: 15/15 SHA-256 EXACT across 1/4/8/16t AVX2 and 4t JPXL_DISABLE_AVX2=1 across b-fast, b-balanced, b-quality, q-fast, q-balanced, modular-adaptive, and modular-e7. All four local release gates (cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings, cargo build --workspace, cargo test --workspace --release) passed on Rust 1.97.1.
 6. Milestone @jpegxl-rs.milestone.enc-p4-throughput/1 standing: #identity and #memory pass cleanly; #speed clears b-fast-1.0 (1.288x [1.121, 1.457]) and lifts q-fast-85 (+43.3% to 1.227x [1.112, 1.329], lower CI > 1.0) and q-balanced-85 (+19.3% to 0.960x), while minor residuals remain on q-fast-85 (1.227x vs 1.25x), q-balanced-85 (0.960x vs 1.00x), and b-balanced-1.0 lower CI (0.968); milestone remains proposed.
 
+> **Stale** — `watches "JPXL/crates/jpxl/Cargo.toml"` was matched by `bcde41ce`, which touched `JPXL/crates/jpxl/Cargo.toml`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#pre-050-r-d-overhaul-perceptual-avx2-qpv2-retrain-and-5-pair-abba-p0p5-closure).
+
 ### Extra channels in VarDCT frames and F.8 blending
 
 `verified` · `@jpegxl-rs.observation.vardct-extra-channels-blending/2`
